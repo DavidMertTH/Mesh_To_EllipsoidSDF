@@ -1,0 +1,997 @@
+"""Direct fit of the joint-driven primitive functions.
+
+Today the joint functions (``morph_function.JointFunctionModel``) are a second
+stage: every training pose is first fitted on its own as a morph key, then a
+ridge regression maps joint rotations to the keys' parameter deltas.  The keys
+are independent non-convex fits, so the regression learns from noisy and
+sometimes role-swapped targets, and only in parameter space.
+
+This module fits the same model directly to the geometry.  Each primitive's
+deltas are the same quaternion polynomial of its context joints
+
+    delta_i(pose) = bias_i + W_i · features(context joints of i)
+
+and ``W`` (by default with ``bias`` = 0, so the bind pose stays the base fit)
+minimise the SDF error of the posed primitive union against the skinned mesh
+in many random multi-axis poses at once (Adam over minibatches of poses).  No
+morph keys are fitted.  The result is a ``JointFunctionModel`` with the
+stored-coefficient layout, so primitive sets and Unity read it unchanged.
+
+Neural form (``hidden`` > 0): the same features first pass one tanh layer per
+primitive, ``delta_i = W_i · (tanh(A_i · features + b_i) − tanh(b_i))``, so
+joints can interact and responses can saturate.  The linear form plateaus at
+its capacity after ~1000 steps; the neural one measured about 7 % lower.
+Saved sets then use the curve model ``joint_quaternion_mlp``.
+
+Auto-stop ends the fit once the validation loss stops improving (see
+``DirectFunctionFit.train``); ``steps`` is then the maximum.
+
+In the app it is step 2 of the rig workflow when "Morph method" is "Joint
+functions · direct fit" (``DirectFunctionWorker``); the morph-key fit stays
+available as the other method.
+
+Targets per pose: area-uniform surface points of the skinned mesh plus points
+offset along the normal, each with the exact mesh SDF.  The union is the hard
+minimum over each point's nearest primitives (refreshed during training).
+
+Buried skin: in strongly bent knees, hips and elbows linear blend skinning
+pushes the skin of the inner fold into the neighbouring body part.  Its
+samples say "surface here" inside the body volume, which contradicts the
+outer skin next to it, and the fit compromises (squashed, pointy primitives).
+``build_pose_data(skip_buried=True)`` marks every sample derived from such a
+point (``PoseData.keep`` = 0); the loss and the live errors use visible skin
+only.  It also signs the targets by winding number: the default sign of a
+closed mesh calls ~0.5 % of the offset samples "outside" although they lie
+where two body parts overlap (folds, arms pressed into the chest).  Together
+this lowered the error on visible skin of the T-Pose rig by 26 % (knee 32 %,
+hip 21 %, chest 53 %; 2026-11-26, neural 32, 3500 steps).
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+
+import numpy as np
+from PySide6 import QtCore
+
+from animation_preview import random_multi_axis_poses
+from bone_ellipsoid_mapper import BoneLocalEllipsoids
+from detail_zones import surface_samples
+from morph_function import FEATURES_PER_JOINT, OUTPUTS, joint_features
+from native_morph import _multiply_quats, _pose_rotations, _rotation_logs, _unit_quaternions
+from pose_correctives import PoseCorrectiveLibrary
+from rig_world_transform import RigWorldTransform
+from sdf_compute import SdfComputer
+from skeleton import Pose
+from skinning import deform_mesh
+from superquadric_geometry import EPS_MAX, EPS_MIN
+
+LOG_EPS_LO, LOG_EPS_HI = float(np.log(EPS_MIN)), float(np.log(EPS_MAX))
+VALIDATION_POSES = 30
+# A skin point is buried when the mesh SDF this far outside its own face (in
+# sample-scale units, ~0.3 voxel at grid 256) is negative: it lies inside another body part.
+BURIED_OFFSET = 0.3
+
+
+class DirectFitCanceled(RuntimeError):
+    """Raised inside the fit when a stop was requested."""
+
+
+def default_scale(vertices, margin: float = 0.1, grid: int = 256) -> float:
+    """Sample offset unit: about one voxel of a ``grid``³ SDF with ``margin`` around the mesh."""
+    extent = float(np.max(np.ptp(np.asarray(vertices, np.float64), axis=0)))
+    return max(extent, 1e-9) * (1 + 2 * margin) / grid
+
+
+def training_pose_set(skeleton, count: int = 300, *, coverage: float = 0.9, seed: int = 100,
+                      base_pose: Pose | None = None) -> list:
+    """The base pose plus random multi-axis poses inside the joint limits.
+
+    Two thirds move every joint, one third about half of them, so poses where
+    neighbouring joints rest are covered too.  Left and right sides move
+    independently.
+    """
+    count = max(1, int(count))
+    full = random_multi_axis_poses(skeleton, count * 2 // 3, move_probability=1.0,
+                                   coverage=coverage, seed=seed)
+    partial = random_multi_axis_poses(skeleton, count - len(full), move_probability=.5,
+                                      coverage=coverage, seed=seed + 1)
+    return [base_pose if base_pose is not None else Pose.t_pose()] + full + partial
+
+
+# ── torch geometry (xyzw quaternions, same conventions as native_morph) ──────
+
+def quat_mul(torch, a, b):
+    ax, ay, az, aw = a.unbind(-1)
+    bx, by, bz, bw = b.unbind(-1)
+    return torch.stack([aw * bx + bw * ax + ay * bz - az * by,
+                        aw * by + bw * ay + az * bx - ax * bz,
+                        aw * bz + bw * az + ax * by - ay * bx,
+                        aw * bw - ax * bx - ay * by - az * bz], -1)
+
+
+def rot_exp(torch, v):
+    """Rotation vector -> unit quaternion (``native_morph._rotation_exp``)."""
+    a = torch.sqrt((v * v).sum(-1, keepdim=True) + 1e-12)
+    return torch.cat([v * (torch.sin(.5 * a) / a), torch.cos(.5 * a)], -1)
+
+
+def quat_matrix(torch, q):
+    """Rotation matrices of xyzw quaternions (``morph_error._rotation_matrices``)."""
+    q = q / q.norm(dim=-1, keepdim=True).clamp_min(1e-15)
+    x, y, z, w = q.unbind(-1)
+    return torch.stack([
+        torch.stack([1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)], -1),
+        torch.stack([2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)], -1),
+        torch.stack([2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)], -1)], -2)
+
+
+def sq_signed_distance(torch, p, r, e, floor: float = 1e-4):
+    """``morph_error.pair_signed_distance`` in torch, with finite gradients in both branches."""
+    r = r.clamp_min(1e-9)
+    e = e.clamp(EPS_MIN, EPS_MAX)
+    e1, e2 = e[..., 0], e[..., 1]
+    safe = torch.maximum(p.abs(), r * floor)
+    log_n = safe.log() - r.log()
+    log_x = (2 / e2) * log_n[..., 0]
+    log_y = (2 / e2) * log_n[..., 1]
+    log_z = (2 / e1) * log_n[..., 2]
+    log_a = torch.logaddexp(log_x, log_y)
+    log_xy = (e2 / e1) * log_a
+    log_f = torch.logaddexp(log_xy, log_z)
+    log_beta = .5 * e1 * log_f
+    w_xy, w_z = torch.exp(log_xy - log_f), torch.exp(log_z - log_f)
+    gx = w_xy * torch.exp(log_x - log_a) * p[..., 0] / safe[..., 0] ** 2
+    gy = w_xy * torch.exp(log_y - log_a) * p[..., 1] / safe[..., 1] ** 2
+    gz = w_z * p[..., 2] / safe[..., 2] ** 2
+    grad_sq = gx * gx + gy * gy + gz * gz
+    r_min = r.min(-1).values
+    metric = 1e-8 / r_min
+    out_lb = log_beta.clamp(0, 80)
+    in_beta = torch.exp(log_beta.clamp(-80, 0))
+    d_out = (1 - torch.exp(-out_lb)) / torch.sqrt(grad_sq + metric ** 2)
+    gate = ((1e-4 - in_beta) / 1e-4).clamp_min(0) / r_min
+    d_in = (in_beta - 1) / torch.sqrt(in_beta ** 2 * grad_sq + gate ** 2 + metric ** 2)
+    return torch.where(log_beta >= 0, d_out, d_in)
+
+
+def union_distance(torch, points, centers, rotations, radii, exponents, candidates=None,
+                   floor: float = 1e-4, chunk: int = 0):
+    """Union SDF at *points* ``(B, P, 3)`` of posed primitives ``(B, N, ...)``.
+
+    ``candidates`` ``(B, P, K)`` restricts each point to K primitives; None
+    evaluates all of them.  Returns ``(B, P)`` and the winning primitive index.
+    """
+    R = quat_matrix(torch, rotations)                                        # (B, N, 3, 3)
+    if candidates is None:
+        out, arg = [], []
+        n = points.shape[1]
+        step = chunk or n
+        for s in range(0, n, step):
+            p = points[:, s:s + step]
+            local = torch.einsum("bpni,bnij->bpnj", p[:, :, None] - centers[:, None], R)
+            d = sq_signed_distance(torch, local, radii[:, None], exponents[:, None], floor)
+            v, a = d.min(-1)
+            out.append(v)
+            arg.append(a)
+        return torch.cat(out, 1), torch.cat(arg, 1)
+    b = torch.arange(points.shape[0], device=points.device)[:, None, None]
+    local = torch.einsum("bpki,bpkij->bpkj", points[:, :, None] - centers[b, candidates], R[b, candidates])
+    d = sq_signed_distance(torch, local, radii[b, candidates], exponents[b, candidates], floor)
+    v, a = d.min(-1)
+    return v, torch.gather(candidates, 2, a[..., None])[..., 0]
+
+
+# ── training data ───────────────────────────────────────────────────────────
+
+@dataclass
+class PoseData:
+    """Per-pose inputs on the device (stacked over poses)."""
+    features: object          # (S, B, 13) joint features of every bone
+    linear: object            # (S, N, 3, 3) local -> world centre map
+    offset: object            # (S, N, 3)
+    prefix: object            # (S, N, 4) rotation prefix
+    points: object | None = None    # (S, P, 3)
+    targets: object | None = None   # (S, P) exact mesh SDF
+    candidates: object | None = None  # (S, P, K)
+    poses: list = field(default_factory=list)
+    seconds: float = 0.0
+    surface: int = 0          # the first ``surface`` points of every pose lie on the mesh
+    keep: object | None = None  # (S, P) 1 = from visible skin, 0 = from buried skin (None: all)
+
+    def __len__(self):
+        return int(self.features.shape[0])
+
+
+def pose_rotation_logs(skeleton, base_pose, pose):
+    """Bind-relative joint rotation vectors ``(B, 3)``, as ``JointFunctionModel.rotation_logs``."""
+    bind_inverse = _unit_quaternions(_pose_rotations(skeleton, base_pose)) * [-1, -1, -1, 1]
+    return _rotation_logs(_multiply_quats(bind_inverse, _pose_rotations(skeleton, pose)))
+
+
+def visible_skin(computer, points, normals, offset) -> np.ndarray:
+    """``True`` where the skin point is not inside another body part.
+
+    *normals* point outward; *computer* holds the posed mesh.  A buried point
+    has negative mesh SDF just outside its own face.
+    """
+    points = np.asarray(points, np.float32)
+    return computer.query_points(points + np.float32(offset) * np.asarray(normals, np.float32)) >= 0
+
+
+def build_pose_data(torch, rigged, base: BoneLocalEllipsoids, base_pose, poses, *, device="cuda",
+                    surface=8000, near=8000, wide=8000, scale=0.0086, seed=0, with_samples=True,
+                    skip_buried=True, winding_sign=None, log=print, should_stop=None,
+                    progress=None) -> PoseData:
+    """Joint features, pose maps and (optionally) SDF samples of *poses*.
+
+    ``scale`` is the length unit of the offsets (about one voxel at grid 256):
+    ``near`` points are offset by N(0, 0.5·scale), ``wide`` ones by N(0, 3·scale).
+    ``skip_buried`` marks the samples of skin that lies inside another body
+    part (``PoseData.keep``), see the module notes.  ``winding_sign`` (default:
+    like ``skip_buried``) signs the targets by winding number, so points where
+    two body parts overlap count as inside (ray parity calls them outside).
+    """
+    started = time.perf_counter()
+    skeleton = rigged.skeleton
+    transform = RigWorldTransform(skeleton, base)
+    features, linear, offset, prefix, points, targets, keep = [], [], [], [], [], [], []
+    winding = skip_buried if winding_sign is None else bool(winding_sign)
+    computer = SdfComputer(device=device, winding_sign=winding) if with_samples else None
+    faces = np.asarray(rigged.faces, np.int32)
+    rng = np.random.default_rng(seed)
+    for k, pose in enumerate(poses):
+        if should_stop is not None and should_stop():
+            raise DirectFitCanceled("stopped while sampling poses")
+        if progress is not None:
+            progress(k, len(poses))
+        features.append(joint_features(pose_rotation_logs(skeleton, base_pose, pose)))
+        lin, off, pre = transform.pose_map(pose)
+        linear.append(lin)
+        offset.append(off)
+        prefix.append(pre)
+        if not with_samples:
+            continue
+        verts = deform_mesh(rigged.vertices, rigged.skin_joints, rigged.skin_weights,
+                            skeleton.compute_skin_matrices(pose))
+        computer.set_mesh(np.asarray(verts, np.float32), faces)
+        total = surface + near + wide
+        pts, nrm = surface_samples(verts, faces, total, seed=int(rng.integers(1 << 30)))
+        tiny = np.float32(1e-4 * float(np.max(np.ptp(pts, axis=0))))
+        outward = computer.query_points(pts + tiny * nrm) - computer.query_points(pts - tiny * nrm)
+        nrm = nrm * np.where(outward >= 0, 1.0, -1.0)[:, None].astype(np.float32)
+        if skip_buried:
+            keep.append(visible_skin(computer, pts, nrm, BURIED_OFFSET * scale).astype(np.float32))
+        shift = np.zeros((total, 1), np.float32)
+        shift[surface:surface + near] = rng.normal(0, .5 * scale, (near, 1))
+        shift[surface + near:] = rng.normal(0, 3.0 * scale, (wide, 1))
+        p = np.ascontiguousarray(pts + shift * nrm, np.float32)
+        points.append(p)
+        targets.append(computer.query_points(p))
+        if log is not None and (k + 1) % 50 == 0:
+            log(f"  samples {k + 1}/{len(poses)} ({time.perf_counter() - started:.1f} s)")
+
+    def t(values, dtype=torch.float32):
+        return torch.tensor(np.asarray(values), dtype=dtype, device=device)
+
+    data = PoseData(t(features), t(linear), t(offset), t(prefix),
+                    t(points) if with_samples else None, t(targets) if with_samples else None,
+                    poses=list(poses))
+    data.seconds = time.perf_counter() - started
+    data.surface = int(surface) if with_samples else 0
+    data.keep = t(keep) if with_samples and skip_buried else None
+    return data
+
+
+# ── progress measures ───────────────────────────────────────────────────────
+
+def body_height(vertices) -> float:
+    """Unit of the reported errors: the rest mesh's Y extent, as in the Pose Error panel."""
+    return float(max(np.ptp(np.asarray(vertices, np.float64)[:, 1]), 1e-9))
+
+
+@dataclass(frozen=True, eq=False)
+class ValidationStats:
+    """Geometry loss and surface error of one set of coefficients on the validation poses."""
+    loss: float               # mean geometry loss (selects the kept coefficients)
+    surface: np.ndarray       # (S,) mean |union SDF| on each pose's surface samples, model units
+    p95: float                # 95th percentile of |union SDF| over all surface samples
+
+    @property
+    def mean(self) -> float:
+        return float(np.mean(self.surface)) if len(self.surface) else float("nan")
+
+
+@dataclass(frozen=True)
+class TrainingReport:
+    """Training measures since the previous report (means over the optimiser steps)."""
+    loss: float               # geometry loss of the minibatches
+    surface: float            # |union SDF| on their surface samples, model units (nan without)
+    best: float               # best validation loss so far (inf before the first validation)
+
+
+def _signed_percent(change: float) -> str:
+    return f"{'−' if change < 0 else '+'}{abs(change):.0f} %"
+
+
+def _duration(seconds: float) -> str:
+    seconds = max(0, int(round(seconds)))
+    return f"{seconds} s" if seconds < 90 else f"{seconds // 60} min {seconds % 60:02d} s"
+
+
+@dataclass(frozen=True)
+class DirectFitReport:
+    """One live report of the app's direct fit; errors are shown in % of the body height."""
+    step: int
+    total: int
+    start: ValidationStats            # all deltas zero: no morph
+    latest: ValidationStats           # the last validated coefficients
+    height: float = 1.0
+    validated: bool = False           # *latest* was measured at this step
+    train_loss: float | None = None
+    train_surface: float | None = None  # model units
+    rate: float = 0.0                 # optimiser steps per second
+    plateau: int | None = None        # auto-stop fired at this validation step (fit is finishing)
+
+    def percent(self, value: float) -> float:
+        return 100.0 * float(value) / self.height
+
+    @property
+    def poses(self) -> int:
+        return len(self.start.surface)
+
+    @property
+    def better(self) -> int:
+        """Validation poses whose surface error is below the one without morph."""
+        return int(np.sum(self.latest.surface < self.start.surface))
+
+    @property
+    def change(self) -> float | None:
+        """Relative change of the mean validation surface error against no morph, in %."""
+        start, now = self.start.mean, self.latest.mean
+        if not (np.isfinite(start) and np.isfinite(now)) or start <= 0:
+            return None
+        return 100.0 * (now / start - 1.0)
+
+    @property
+    def remaining(self) -> float | None:
+        return (self.total - self.step) / self.rate if self.rate > 0 else None
+
+    def _validation_text(self) -> str:
+        none = self.percent(self.start.mean)
+        if self.step == 0 or self.change is None:
+            return f"no morph {none:.3f} % of height on {self.poses} validation poses"
+        return (f"validation {self.percent(self.latest.mean):.3f} % of height "
+                f"(no morph {none:.3f} %, {_signed_percent(self.change)}) · "
+                f"p95 {self.percent(self.latest.p95):.3f} % · "
+                f"{self.better}/{self.poses} poses better")
+
+    def _timing_text(self) -> str:
+        parts = [f"{self.rate:.0f} steps/s"] if self.rate > 0 else []
+        if self.remaining is not None:
+            parts.append(f"~{_duration(self.remaining)} left")
+        return " · ".join(parts)
+
+    def _step_text(self) -> str:
+        text = f"step {self.step:,}/{self.total:,}"
+        return text + (f" (plateau at {self.plateau:,}, finishing)" if self.plateau is not None else "")
+
+    def short_text(self) -> str:
+        """Progress-bar label."""
+        text = f"Joint functions · {self._step_text()}"
+        change = self.change
+        return text if self.step == 0 or change is None else f"{text} · {_signed_percent(change)} vs. no morph"
+
+    def text(self) -> str:
+        """One status-bar line."""
+        parts = [f"Fitting joint functions: {self._step_text()}", self._validation_text()]
+        timing = self._timing_text()
+        return " · ".join(parts + ([timing] if timing else []))
+
+    def live_text(self) -> str:
+        """Two lines for the rig panel."""
+        first = self._validation_text()
+        second = [self._step_text()]
+        if self.train_surface is not None and np.isfinite(self.train_surface):
+            second.append(f"training poses {self.percent(self.train_surface):.3f} %")
+        timing = self._timing_text()
+        if timing:
+            second.append(timing)
+        return f"{first[0].upper()}{first[1:]}\n" + " · ".join(second)
+
+
+# ── the model ───────────────────────────────────────────────────────────────
+
+class DirectFunctionFit:
+    """Per-primitive joint functions fitted directly to the skinned mesh.
+
+    ``hidden`` = 0: the quaternion polynomial, linear in the 13 features of
+    every context joint.  ``hidden`` > 0: a small neural network per primitive
+    on the same features (one tanh layer of ``hidden`` units, then linear),
+    minus its value at the bind pose, so the base stays exact there.
+    """
+
+    def __init__(self, torch, rigged, base: BoneLocalEllipsoids, base_pose: Pose | None, *,
+                 varying=None, optimize_centers=True, optimize_radii=True,
+                 optimize_rotations=True, optimize_exponents=True, radii_trust=6.0,
+                 hidden=0, init_seed=0, device="cuda"):
+        self.torch, self.rigged, self.base, self.device = torch, rigged, base, device
+        self.base_pose = base_pose if base_pose is not None else Pose.t_pose()
+        skeleton = rigged.skeleton
+        count, bones = base.num_ellipsoids, skeleton.num_bones
+        if varying is None:
+            varying = np.array([any(b.joint_dof.enabled) for b in skeleton.bones])
+        assignments = np.asarray(base.bone_assignments, dtype=int)
+        parents = np.array([bone.parent_index for bone in skeleton.bones])
+        self.contexts = []
+        for i in range(count):
+            bone = int(assignments[i])
+            joints = {bone}
+            if parents[bone] >= 0:
+                joints.add(int(parents[bone]))
+            joints.update(int(c) for c in np.flatnonzero(parents == bone))
+            if base.attachment_joints is not None and base.attachment_weights is not None:
+                joints.update(int(j) for j, w in zip(base.attachment_joints[i], base.attachment_weights[i])
+                              if w > 1e-6 and 0 <= j < bones)
+            self.contexts.append(sorted(j for j in joints if varying[j]))
+        width = max(1, max(len(c) for c in self.contexts))
+        index = np.zeros((count, width), np.int64)
+        mask = np.zeros((count, width), np.float32)
+        for i, joints in enumerate(self.contexts):
+            index[i, :len(joints)] = joints
+            mask[i, :len(joints)] = 1
+        self._context_index = torch.tensor(index, device=device)
+        self._context_mask = torch.tensor(mask, device=device)
+        self.width = width * FEATURES_PER_JOINT
+
+        active = np.zeros(OUTPUTS, bool)
+        active[0:3] = optimize_centers
+        active[3:6] = optimize_radii
+        active[6:9] = optimize_rotations
+        exps = None if base.shape_exponents is None else np.asarray(base.shape_exponents)
+        active[9:11] = optimize_exponents and exps is not None and base.primitive_type == "superquadric"
+        self.active = active
+        has_context = np.array([len(c) > 0 for c in self.contexts])
+        self._out_mask = torch.tensor(active[None] & has_context[:, None], dtype=torch.float32, device=device)
+
+        f = lambda a: torch.tensor(np.asarray(a, np.float64), dtype=torch.float32, device=device)  # noqa: E731
+        self.size = np.exp(np.mean(np.log(np.asarray(base.local_radii, np.float64)), axis=1))
+        self._size = f(self.size)
+        self._base_c = f(base.local_centers)
+        self._base_logr = f(np.log(np.asarray(base.local_radii, np.float64)))
+        self._base_q = f(_unit_quaternions(base.local_rotations))
+        exponents = np.ones((count, 2)) if exps is None else exps
+        self._base_loge = f(np.log(np.clip(exponents, EPS_MIN, EPS_MAX)))
+        self.log_trust = float(np.log(radii_trust))
+        base_aspect = self._base_logr.max(-1).values - self._base_logr.min(-1).values
+        self._aspect_limit = torch.clamp(base_aspect, min=float(np.log(8.0)))
+
+        self.hidden = max(0, int(hidden))
+        if self.hidden:
+            # Random first layer on the real context features only (padding rows
+            # stay zero), zero output layer: training starts at "no morph".
+            rows = torch.repeat_interleave(self._context_mask, FEATURES_PER_JOINT, dim=1)
+            gen = torch.Generator(device=device).manual_seed(int(init_seed))
+            first = torch.randn((count, self.width, self.hidden), device=device, generator=gen)
+            self.W1 = (first * rows[..., None]).requires_grad_(True)
+            self.b1 = (torch.randn((count, self.hidden), device=device, generator=gen) * .5).requires_grad_(True)
+            self.W = torch.zeros((count, self.hidden, OUTPUTS), device=device, requires_grad=True)
+        else:
+            self.W1 = self.b1 = None
+            self.W = torch.zeros((count, self.width, OUTPUTS), device=device, requires_grad=True)
+        self.bias = torch.zeros((count, OUTPUTS), device=device, requires_grad=True)
+        self.history = []
+        self.fit_seconds = 0.0
+        self.planned_steps = 0          # last step of the running fit (auto-stop may lower it)
+        self.learning_rates = []
+        self.plateau_step = None        # validation step at which the auto-stop fired
+
+    def parameters(self, fit_bias=False) -> list:
+        """The tensors the optimiser changes (and the checkpoint keeps)."""
+        params = [self.W] + ([self.W1, self.b1] if self.hidden else [])
+        return params + ([self.bias] if fit_bias else [])
+
+    # ── forward ──
+    def context_features(self, features):
+        """``(S, B, 13)`` bone features -> ``(S, N, width)`` per-primitive context features."""
+        gathered = features[:, self._context_index] * self._context_mask[None, :, :, None]
+        return gathered.reshape(features.shape[0], -1, self.width)
+
+    def deltas(self, features, W=None, bias=None):
+        torch = self.torch
+        W = self.W if W is None else W
+        bias = self.bias if bias is None else bias
+        x = self.context_features(features)
+        if self.hidden:
+            h = torch.tanh(torch.einsum("snf,nfh->snh", x, self.W1) + self.b1[None])
+            x = h - torch.tanh(self.b1)[None]            # zero at the bind pose
+            raw = torch.einsum("snh,nho->sno", x, W) + bias[None]
+        else:
+            raw = torch.einsum("snf,nfo->sno", x, W) + bias[None]
+        raw = raw * self._out_mask[None]
+        t = self.log_trust
+        return self.torch.cat([raw[..., :3], raw[..., 3:6].clamp(-t, t), raw[..., 6:]], -1)
+
+    def posed(self, data: PoseData, idx, W=None, bias=None):
+        """World centres, rotations, log radii and exponents ``(S, N, ...)`` for poses *idx*."""
+        torch = self.torch
+        d = self.deltas(data.features[idx], W, bias)
+        c_local = self._base_c[None] + d[..., 0:3] * self._size[None, :, None]
+        log_r = self._base_logr[None] + d[..., 3:6]
+        q_local = quat_mul(torch, self._base_q[None].expand_as(d[..., :4]), rot_exp(torch, d[..., 6:9]))
+        log_e = (self._base_loge[None] + d[..., 9:11]).clamp(LOG_EPS_LO, LOG_EPS_HI)
+        centers = torch.einsum("snij,snj->sni", data.linear[idx], c_local) + data.offset[idx]
+        rotations = quat_mul(torch, data.prefix[idx], q_local)
+        return centers, rotations, log_r, log_e, d
+
+    # ── training ──
+    def refresh_candidates(self, data: PoseData, k=16, chunk=4000):
+        torch = self.torch
+        k = min(int(k), self.base.num_ellipsoids)
+        out = []
+        with torch.no_grad():
+            for s in range(len(data)):
+                idx = torch.tensor([s], device=self.device)
+                c, q, log_r, log_e, _ = self.posed(data, idx)
+                R = quat_matrix(torch, q)
+                rows = []
+                for a in range(0, data.points.shape[1], chunk):
+                    p = data.points[s:s + 1, a:a + chunk]
+                    local = torch.einsum("bpni,bnij->bpnj", p[:, :, None] - c[:, None], R)
+                    dist = sq_signed_distance(torch, local, log_r.exp()[:, None], log_e.exp()[:, None])
+                    # The union is the signed minimum: a point deep inside a big
+                    # primitive must keep it even if small ones have smaller |d|.
+                    rows.append(dist.topk(k, dim=-1, largest=False).indices.to(torch.int16))
+                out.append(torch.cat(rows, 1))
+        # int16 keeps hundreds of poses × tens of thousands of points on the GPU.
+        data.candidates = torch.cat(out, 0)
+
+    def geometry(self, data: PoseData, idx, scale, *, outside_weight=1.0, miss_weight=1.0):
+        """Geometry loss of poses *idx*, the union SDF at their samples and the posed log radii."""
+        torch = self.torch
+        c, q, log_r, log_e, _ = self.posed(data, idx)
+        union, _ = union_distance(torch, data.points[idx], c, q, log_r.exp(), log_e.exp(),
+                                  data.candidates[idx].long())
+        T = data.targets[idx]
+        res = (union - T) / scale
+        weight = torch.where(T.abs() < 3.0 * scale, 1.0, .25)
+        huber = weight * torch.nn.functional.huber_loss(res, torch.zeros_like(res), reduction="none", delta=.25)
+        protrude = torch.relu(-union / scale) * (T > 0)
+        miss = torch.relu(union / scale) * (T < 0)
+        terms = huber + outside_weight * protrude ** 2 + miss_weight * miss ** 2
+        if data.keep is None:
+            geometry = terms.mean()
+        else:                                   # buried skin samples do not count
+            keep = data.keep[idx]
+            geometry = (keep * terms).sum() / keep.sum().clamp_min(1.0)
+        return geometry, union, log_r
+
+    def surface_errors(self, data: PoseData, idx, union):
+        """``|union SDF|`` on the surface samples of poses *idx* and their visibility weights."""
+        errors = union[:, :data.surface].abs()
+        weights = (data.keep[idx, :data.surface] if data.keep is not None
+                   else self.torch.ones_like(errors))
+        return errors, weights
+
+    def regularizer(self, log_r, *, ridge=1e-4, elongation_weight=1.0):
+        torch = self.torch
+        aspect = log_r.max(-1).values - log_r.min(-1).values
+        elong = (torch.relu(aspect - self._aspect_limit[None]) ** 2).mean()
+        reg = sum((p ** 2).sum() for p in self.parameters(fit_bias=True)) / self.W.shape[0]
+        return elongation_weight * elong + ridge * reg
+
+    def loss(self, data: PoseData, idx, scale, *, outside_weight=1.0, miss_weight=1.0,
+             ridge=1e-4, elongation_weight=1.0):
+        geometry, _, log_r = self.geometry(data, idx, scale, outside_weight=outside_weight,
+                                           miss_weight=miss_weight)
+        return geometry + self.regularizer(log_r, ridge=ridge, elongation_weight=elongation_weight), geometry
+
+    def validation_stats(self, data: PoseData, scale, batch=8, **weights) -> ValidationStats:
+        """Geometry loss plus the surface error of every pose (``|union SDF|`` on its visible surface samples)."""
+        torch = self.torch
+        total, surface, visible = 0.0, [], []
+        with torch.no_grad():
+            for s in range(0, len(data), batch):
+                idx = torch.arange(s, min(s + batch, len(data)), device=self.device)
+                geometry, union, _ = self.geometry(data, idx, scale, **weights)
+                total += float(geometry) * len(idx)
+                if data.surface:
+                    errors, keep = self.surface_errors(data, idx, union)
+                    surface.append(errors)
+                    visible.append(keep)
+        if surface:
+            errors = torch.cat(surface).cpu().numpy().astype(np.float64)
+            keep = torch.cat(visible).cpu().numpy() > 0
+            per_pose = (errors * keep).sum(axis=1) / np.maximum(keep.sum(axis=1), 1)
+            p95 = float(np.percentile(errors[keep], 95)) if keep.any() else float("nan")
+        else:
+            per_pose, p95 = np.full(len(data), np.nan), float("nan")
+        return ValidationStats(total / len(data), per_pose, p95)
+
+    def validation(self, data: PoseData, scale, batch=8, **weights):
+        return self.validation_stats(data, scale, batch, **weights).loss
+
+    def train(self, data: PoseData, *, validation: PoseData | None = None, scale=0.0086,
+              steps=3000, batch=8, lr=3e-3, ridge=1e-4, refresh_every=1000, eval_every=250,
+              fit_bias=False, outside_weight=1.0, miss_weight=1.0, seed=0, log=print,
+              should_stop=None, progress=None, evaluated=None, stop_window=0, stop_gain=0.01,
+              stop_tail=0):
+        """Adam over minibatches of poses; keeps the coefficients with the best validation loss.
+
+        ``fit_bias=False`` (default) keeps the base exactly at the bind pose
+        (all features are zero there), so only pose-dependent changes are
+        learned.  A free bias re-fits the rest shape with this sample loss,
+        which is coarser than the base fit's, and made the bind pose and the
+        low-motion regions (torso, hands) worse.  Strong ``outside_weight``
+        values shrink primitives (fewer bulges, more misses); 1/1 measured best.
+
+        Without auto-stop the learning rate follows a cosine from ``lr`` to
+        5 % over ``steps``.  Auto-stop (``stop_window`` > 0, needs
+        *validation*) keeps ``lr`` constant until the best validation loss
+        fell by less than ``stop_gain`` (relative) over the last
+        ``stop_window`` steps; the rate then decays linearly to the floor over
+        ``stop_tail`` more steps and the fit ends there (``planned_steps``;
+        ``plateau_step`` is the validation that fired).  Without a plateau
+        the decay starts ``stop_tail`` steps before ``steps``.  On the T-Pose
+        rig this beat the cosine over a fixed 3000 steps (polynomial 0.0975
+        vs 0.0994 % of height after 3600 steps; neural 0.0916 after 3300
+        steps, like 6000 cosine steps).
+
+        ``progress(step, planned, TrainingReport)`` runs about 100 times;
+        ``evaluated(step, ValidationStats, improved)`` after every validation
+        (``improved``: these coefficients are the kept ones now).
+        """
+        torch = self.torch
+        started = time.perf_counter()
+        params = self.parameters(fit_bias)
+        optimizer = torch.optim.Adam(params, lr=lr)
+        steps = int(steps)
+        floor = lr * .05
+        gen = np.random.default_rng(seed)
+        for target in (data, validation):
+            if target is not None and target.candidates is None:
+                self.refresh_candidates(target)
+        self.planned_steps, self.plateau_step = steps, None
+        self.learning_rates = []        # the rate of every step (schedule check)
+        auto_stop = int(stop_window) > 0 and validation is not None
+        tail_start, tail_lr = None, lr
+        best = (np.inf, None)
+        best_curve = []                 # (step, best validation loss so far)
+        # Means since the last report stay on the device: no sync per step.
+        window_loss = window_surface = None
+        window_steps = 0
+        report_every = max(1, steps // 100)      # about 100 reports at the maximum length
+        step = 0
+        while step < self.planned_steps:
+            step += 1
+            if should_stop is not None and should_stop():
+                raise DirectFitCanceled(f"stopped at step {step}")
+            if auto_stop and tail_start is None and step > steps - int(stop_tail):
+                # No plateau: decay over the last stop_tail steps anyway.
+                tail_start, tail_lr = step - 1, lr
+            if tail_start is None:
+                rate = lr if auto_stop else floor + (lr - floor) * .5 * (1 + np.cos(np.pi * (step - 1) / steps))
+            else:
+                left = (self.planned_steps - step + 1) / max(1, self.planned_steps - tail_start)
+                rate = floor + (tail_lr - floor) * left
+            self.learning_rates.append(float(rate))
+            for group in optimizer.param_groups:
+                group["lr"] = rate
+            idx = torch.tensor(gen.choice(len(data), size=min(batch, len(data)), replace=False),
+                               device=self.device)
+            geometry, union, log_r = self.geometry(data, idx, scale, outside_weight=outside_weight,
+                                                   miss_weight=miss_weight)
+            loss = geometry + self.regularizer(log_r, ridge=ridge)
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            optimizer.step()
+            if progress is not None:
+                with torch.no_grad():
+                    if data.surface:
+                        errors, keep = self.surface_errors(data, idx, union)
+                        batch_surface = (errors * keep).sum() / keep.sum().clamp_min(1.0)
+                    else:
+                        batch_surface = geometry.new_tensor(float("nan"))
+                    window_loss = geometry.detach() + (0 if window_loss is None else window_loss)
+                    window_surface = batch_surface + (0 if window_surface is None else window_surface)
+                window_steps += 1
+            if refresh_every and step % refresh_every == 0 and step < self.planned_steps:
+                self.refresh_candidates(data)
+                if validation is not None:
+                    self.refresh_candidates(validation)
+            if step % eval_every == 0 or step == self.planned_steps:
+                train_loss = float(geometry.detach())
+                stats = (self.validation_stats(validation, scale, outside_weight=outside_weight,
+                                               miss_weight=miss_weight)
+                         if validation is not None else None)
+                val = stats.loss if stats is not None else train_loss
+                self.history.append((step, train_loss, val))
+                improved = val < best[0]
+                if improved:
+                    best = (val, [p.detach().clone() for p in params])
+                best_curve.append((step, best[0]))
+                if auto_stop and tail_start is None and step < self.planned_steps:
+                    earlier = [b for s_, b in best_curve if s_ <= step - int(stop_window)]
+                    if earlier and np.isfinite(earlier[-1]) and earlier[-1] > 0 \
+                            and 1.0 - best[0] / earlier[-1] < float(stop_gain):
+                        self.plateau_step = step
+                        tail_start, tail_lr = step, rate
+                        self.planned_steps = min(steps, step + max(0, int(stop_tail)))
+                if log is not None:
+                    log(f"  step {step:5d}  train {train_loss:.5f}  val {val:.5f}  "
+                        f"({time.perf_counter() - started:.1f} s)"
+                        + ("  plateau: stopping" if self.plateau_step == step else ""))
+                if evaluated is not None and stats is not None:
+                    evaluated(step, stats, improved)
+            if progress is not None and window_steps and (step % report_every == 0
+                                                          or step == self.planned_steps):
+                report = TrainingReport(float(window_loss) / window_steps,
+                                        float(window_surface) / window_steps, best[0])
+                window_loss = window_surface = None
+                window_steps = 0
+                progress(step, self.planned_steps, report)
+        if best[1] is not None:
+            with torch.no_grad():
+                for param, kept in zip(params, best[1]):
+                    param.copy_(kept)
+        self.fit_seconds = time.perf_counter() - started
+        return best[0]
+
+    # ── export ──
+    def to_model(self, data: PoseData):
+        """A ``JointFunctionModel`` (stored-coefficient layout) with clip ranges from *data*."""
+        from primitive_set_io import _function_model_from_state
+        torch = self.torch
+        with torch.no_grad():
+            seen = torch.cat([self.deltas(data.features[s:s + 16]) for s in range(0, len(data), 16)])
+            seen = seen.cpu().numpy().astype(np.float64)                         # (S, N, 11)
+            W = self.W.detach().cpu().numpy().astype(np.float64)
+            bias = (self.bias.detach() * self._out_mask).cpu().numpy().astype(np.float64)
+            if self.hidden:
+                W1 = self.W1.detach().cpu().numpy().astype(np.float64)
+                b1 = self.b1.detach().cpu().numpy().astype(np.float64)
+        count = self.base.num_ellipsoids
+        lo, hi = seen.min(axis=0), seen.max(axis=0)
+        span = hi - lo
+        low, high = np.minimum(lo - .1 * span, 0), np.maximum(hi + .1 * span, 0)
+        low[:, 3:6] = np.maximum(low[:, 3:6], -self.log_trust)
+        high[:, 3:6] = np.minimum(high[:, 3:6], self.log_trust)
+        active = np.flatnonzero(self.active)
+        contexts, outputs, weights, hidden = [], [], [], []
+        for i, joints in enumerate(self.contexts):
+            contexts.append(list(joints))
+            outs = active if joints else np.zeros(0, np.int64)
+            outputs.append(np.asarray(outs, np.int64))
+            rows = len(joints) * FEATURES_PER_JOINT
+            if self.hidden and joints:
+                # Stored as a plain tanh layer: the bind-pose offset
+                # tanh(b1)·W moves into the constant term.
+                weights.append(W[i][:, outs])
+                hidden.append((W1[i, :rows], b1[i]))
+                bias[i, outs] -= np.tanh(b1[i]) @ W[i][:, outs]
+            else:
+                weights.append(W[i, :rows][:, outs])
+                hidden.append(None)
+            off = np.setdiff1d(np.arange(OUTPUTS), outs)
+            low[i, off] = high[i, off] = 0
+        library = PoseCorrectiveLibrary(base=self.base, keys=[], base_pose=self.base_pose)
+        model = _function_model_from_state(self.rigged.skeleton, library, contexts, outputs, weights,
+                                           low, high, self.size, bias,
+                                           hidden=hidden if self.hidden else None)
+        model.sample_count = len(data)
+        model.fit_seconds = self.fit_seconds
+        return model
+
+
+# ── app worker ──────────────────────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class DirectFitSettings:
+    """Settings of one direct fit (rig panel + persisted pose-fit settings)."""
+    poses: int = 1000
+    steps: int = 6000          # the maximum with auto-stop (most fits stop at ~3000-3600)
+    coverage: float = 0.9
+    batch: int = 8
+    lr: float = 3e-3
+    ridge: float = 1e-4
+    samples_per_kind: int = 6000
+    seed: int = 100
+    optimize_centers: bool = True
+    optimize_radii: bool = True
+    optimize_rotations: bool = True
+    optimize_exponents: bool = True
+    radii_trust: float = 6.0
+    # Validation cadence: also the live error readout and the checkpoint choice
+    # (30 validation poses forward only, a few percent of the training time).
+    eval_every: int = 50
+    # Function form: 0 = quaternion polynomial, > 0 = neural (tanh units per primitive).
+    # Neural measured ~8 % lower error on random poses (T-Pose, 2026-11-26).
+    hidden: int = 32
+    # Auto-stop: constant learning rate until the best validation loss fell by
+    # less than stop_gain (relative) over stop_window steps, then it decays
+    # over stop_tail steps and the fit ends.  ``steps`` is the maximum.
+    auto_stop: bool = True
+    # Ignore samples of skin that skinning pushed inside another body part.
+    ignore_buried: bool = True
+    stop_window: int = 500
+    stop_gain: float = 0.01
+    stop_tail: int = 500
+
+    def __post_init__(self):
+        if not 1 <= int(self.poses) <= 100000 or not 1 <= int(self.steps) <= 1000000:
+            raise ValueError("Direct fit needs at least one pose and one step")
+        if int(self.eval_every) < 1:
+            raise ValueError("Validate at least every step count of one")
+        if not 0 <= int(self.hidden) <= 1024:
+            raise ValueError("Hidden units must be between 0 (polynomial) and 1024")
+        if int(self.stop_window) < 1 or int(self.stop_tail) < 0 or not 0 <= float(self.stop_gain) < 1:
+            raise ValueError("Auto-stop needs a window of at least one step and a gain below 100 %")
+        if not 0.05 <= float(self.coverage) <= 1.0:
+            raise ValueError("Range coverage must be between 5% and 100%")
+        if not float(self.radii_trust) > 1.0:
+            raise ValueError("The radius trust factor must be above 1")
+
+
+class DirectFunctionWorker(QtCore.QThread):
+    """Fit the joint functions directly in a background thread.
+
+    ``progress(done, total, message)`` reports sampling (first 10 %) and
+    training; ``metrics(DirectFitReport)`` the live errors (step 0 = no
+    morph, then every validation and about 100 training reports);
+    ``failed(message)`` reports errors; ``QThread.finished`` ends every run.
+    On success ``result`` is the ``JointFunctionModel`` and ``library`` the
+    morph library it belongs to: the given one when it shares the base (its
+    keys stay available for comparison), else a key-less one.
+    """
+
+    progress = QtCore.Signal(int, int, str)
+    metrics = QtCore.Signal(object)
+    failed = QtCore.Signal(str)
+
+    TOTAL = 1000
+
+    def __init__(self, *, rigged_mesh, base: BoneLocalEllipsoids, base_pose: Pose | None,
+                 settings: DirectFitSettings | None = None, library: PoseCorrectiveLibrary | None = None,
+                 device: str | None = None, parent=None):
+        super().__init__(parent)
+        self._rigged = rigged_mesh
+        self._base = base
+        self._base_pose = base_pose if base_pose is not None else Pose.t_pose()
+        self.settings = settings or DirectFitSettings()
+        self._library = library
+        self._device = device or "cuda"
+        self._stop = False
+        self.stop_reason: str | None = None
+        self.result = None
+        self.library: PoseCorrectiveLibrary | None = None
+        self.start_loss = self.best_loss = None
+        # Validation errors without morph, of the last validated and of the kept coefficients.
+        self.start_stats = self.latest_stats = self.best_stats = None
+        self.height = body_height(rigged_mesh.vertices)
+        self.pose_count = 0
+        self.seconds = 0.0
+        self.steps_done = 0
+        self.plateau_step: int | None = None
+
+    def request_stop(self, reason: str | None = None) -> None:
+        self._stop = True
+        if self.stop_reason is None:
+            self.stop_reason = reason or "request_stop called"
+
+    def _stopped(self) -> bool:
+        return self._stop
+
+    def run(self) -> None:
+        try:
+            self._run()
+        except DirectFitCanceled:
+            self.result = None
+        except Exception as exc:  # noqa: BLE001 - reported to the GUI
+            import traceback
+            traceback.print_exc()
+            self.result = None
+            self.failed.emit(str(exc) or exc.__class__.__name__)
+
+    def summary(self) -> str:
+        if self.result is None or not self.start_loss:
+            return ""
+        steps = self.steps_done or self.settings.steps
+        kept = self.report(steps, steps, latest=self.best_stats)
+        if kept.change is not None:
+            quality = (f"validation error {kept.percent(kept.latest.mean):.3f} % of height "
+                       f"({_signed_percent(kept.change)} vs. no morph, "
+                       f"{kept.better}/{kept.poses} poses better)")
+        else:
+            gain = 100.0 * (1.0 - float(self.best_loss) / float(self.start_loss))
+            quality = f"validation error {gain:.0f} % below no morph"
+        form = (f"neural joint functions ({self.result.hidden_units} units)" if self.result.hidden_units
+                else "polynomial joint functions")
+        stopped = (f" (auto-stop: plateau at {self.plateau_step:,})" if self.plateau_step is not None else "")
+        return (f"direct fit of {form} on {self.pose_count} random poses · {steps:,} steps{stopped} · "
+                f"{quality} · {self.result.coefficient_count:,} coefficients · {self.seconds:.0f} s")
+
+    def report(self, step: int, total: int, *, latest: ValidationStats | None = None,
+               **fields) -> DirectFitReport:
+        """A ``DirectFitReport`` of the current state (*latest* defaults to the last validation)."""
+        latest = latest or self.latest_stats or self.start_stats
+        return DirectFitReport(int(step), int(total), self.start_stats, latest, height=self.height, **fields)
+
+    def _run(self) -> None:
+        import torch
+        started = time.perf_counter()
+        device = self._device
+        if str(device).startswith("cuda") and not torch.cuda.is_available():
+            device = "cpu"
+        s = self.settings
+        rigged, base, base_pose = self._rigged, self._base, self._base_pose
+        skeleton = rigged.skeleton
+        poses = training_pose_set(skeleton, s.poses, coverage=s.coverage, seed=s.seed, base_pose=base_pose)
+        validation_poses = random_multi_axis_poses(skeleton, VALIDATION_POSES, move_probability=1.0,
+                                                   coverage=s.coverage, seed=s.seed + 455)
+        scale = default_scale(rigged.vertices)
+        n = int(s.samples_per_kind)
+        sampled = len(poses) + len(validation_poses)
+        share = self.TOTAL // 10
+
+        def sampling(offset):
+            def report(k, _total):
+                done = offset + k
+                if done % 10 == 0:
+                    self.progress.emit(int(share * done / sampled), self.TOTAL,
+                                       f"Sampling the skinned mesh: pose {done}/{sampled}")
+            return report
+
+        data = build_pose_data(torch, rigged, base, base_pose, poses, device=device, surface=n, near=n,
+                               wide=n, scale=scale, seed=1, skip_buried=s.ignore_buried, log=None,
+                               should_stop=self._stopped, progress=sampling(0))
+        validation = build_pose_data(torch, rigged, base, base_pose, validation_poses, device=device,
+                                     surface=n, near=n, wide=n, scale=scale, seed=2,
+                                     skip_buried=s.ignore_buried, log=None, should_stop=self._stopped,
+                                     progress=sampling(len(poses)))
+        fit = DirectFunctionFit(torch, rigged, base, base_pose, optimize_centers=s.optimize_centers,
+                                optimize_radii=s.optimize_radii, optimize_rotations=s.optimize_rotations,
+                                optimize_exponents=s.optimize_exponents, radii_trust=s.radii_trust,
+                                hidden=s.hidden, init_seed=s.seed, device=device)
+        self.progress.emit(share, self.TOTAL, "Finding the nearby primitives of every sample…")
+        fit.refresh_candidates(data)
+        fit.refresh_candidates(validation)
+        if self._stop:
+            raise DirectFitCanceled("stopped before training")
+        self.start_stats = fit.validation_stats(validation, scale)
+        self.start_loss = self.start_stats.loss
+        self.metrics.emit(self.report(0, s.steps, validated=True))
+        training_started = time.perf_counter()
+
+        def rate(step):
+            elapsed = time.perf_counter() - training_started
+            return step / elapsed if step and elapsed > 0 else 0.0
+
+        def evaluated(step, stats, improved):
+            self.latest_stats = stats
+            if improved:
+                self.best_stats = stats
+            self.metrics.emit(self.report(step, fit.planned_steps, validated=True, rate=rate(step),
+                                          plateau=fit.plateau_step))
+
+        def training(step, total, train):
+            report = self.report(step, total, train_loss=train.loss, train_surface=train.surface,
+                                 rate=rate(step), plateau=fit.plateau_step)
+            self.progress.emit(share + int((self.TOTAL - share) * step / max(1, total)), self.TOTAL,
+                               report.short_text())
+            self.metrics.emit(report)
+
+        self.best_loss = fit.train(data, validation=validation, scale=scale, steps=s.steps, batch=s.batch,
+                                   lr=s.lr, ridge=s.ridge, eval_every=s.eval_every, log=None,
+                                   should_stop=self._stopped, progress=training, evaluated=evaluated,
+                                   stop_window=s.stop_window if s.auto_stop else 0,
+                                   stop_gain=s.stop_gain, stop_tail=s.stop_tail)
+        self.steps_done, self.plateau_step = fit.planned_steps, fit.plateau_step
+        model = fit.to_model(data)
+        library = self._library
+        if library is None or library.base is not base:
+            library = PoseCorrectiveLibrary(base=base, keys=[], base_pose=base_pose)
+        model.library = library
+        self.pose_count = len(poses)
+        self.seconds = time.perf_counter() - started
+        self.result, self.library = model, library

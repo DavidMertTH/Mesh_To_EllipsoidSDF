@@ -120,8 +120,10 @@ class MorphErrorPanel(QtWidgets.QWidget):
             weight = "b" if key == self._active else "span"
             parts.append(f"<{weight} style='color:{color_}'>{label}: {value:.4f} %{gain}</{weight}>")
         p95 = current.p95_percent
+        buried = getattr(current, "buried_share", 0.0)
+        skipped = f" · {buried:.1%} buried skin left out" if buried > 0 else ""
         self._details.setText(" · ".join(parts) + f"<br><span style='color:gray'>95th percentile "
-                              f"({LABELS[self._active]}): {p95:.3f} %</span>")
+                              f"({LABELS[self._active]}): {p95:.3f} %{skipped}</span>")
         if playback_time is None:
             return
         for key in errors:

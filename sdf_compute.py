@@ -668,8 +668,12 @@ class SdfComputer:
         val    = comp.query_point([0.0, 0.0, 0.0])
     """
 
-    def __init__(self, device: str | None = None):
+    def __init__(self, device: str | None = None, *, winding_sign: bool = False):
         self.device = device or ("cuda" if wp.is_cuda_available() else "cpu")
+        # Winding-number sign even for closed meshes.  Ray parity counts a point
+        # inside two overlapping parts of a self-intersecting mesh (an LBS fold)
+        # as outside; the winding number (2 there) keeps it inside.
+        self._force_winding = bool(winding_sign)
         self._warp_mesh: Optional[wp.Mesh] = None
         self._points_wp = None
         self._indices_wp = None
@@ -791,7 +795,7 @@ class SdfComputer:
         new_warp_mesh = wp.Mesh(
             points=new_points_wp,
             indices=new_indices_wp,
-            support_winding_number=not new_watertight,
+            support_winding_number=not new_watertight or self._force_winding,
         )
 
         self._verts = vertices
@@ -846,8 +850,8 @@ class SdfComputer:
 
     @property
     def _winding_flag(self) -> int:
-        """0 = fast normal-based sign (watertight), 1 = robust winding number."""
-        return 0 if self._watertight else 1
+        """0 = fast ray-parity sign (watertight), 1 = robust winding number."""
+        return 0 if self._watertight and not self._force_winding else 1
 
     def clear(self) -> None:
         self._warp_mesh = None

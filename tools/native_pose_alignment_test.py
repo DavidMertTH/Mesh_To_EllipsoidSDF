@@ -124,6 +124,10 @@ class NativePoseAlignmentTest(unittest.TestCase):
                     mock.patch("main_window.default_morph_fit_path",
                         side_effect=lambda name: Path(tmp) / "morph_fit.json"):
                 window = MainWindow(mesh_dir=Path(tmp))
+                # This test is about pose alignment; detail-zone refits per
+                # morph pose (tools/detail_zone_pose_test.py) would multiply
+                # the optimizer runs of the 60-pose sweep.
+                window._settings = dict(window._settings, detail_zone_morph_poses=False)
                 if full_sweep:
                     window._spin_max_steps.setMinimum(1)
                     window._spin_max_steps.setValue(1)
@@ -234,7 +238,15 @@ class NativePoseAlignmentTest(unittest.TestCase):
                     self.assertEqual(len(window._morph_curves._series.samples), support_count + 1)
                     refit_options = [options for options in optimizer_options
                         if options["parameter_linear_np"] is not None]
-                    self.assertEqual(len(refit_options), support_count - first_target)
+                    # one refit per target pose, plus one per detail zone when
+                    # the base fit's zones are used in the morph poses
+                    record = getattr(window, "_detail_zone_record", None)
+                    parts = 1
+                    if (record is not None and window._mesh_settings.blowup_fraction() == 0
+                            and window._settings.get("detail_zone_morph_poses", True)
+                            and record.usable_for(library.base.num_ellipsoids, len(rig.vertices))):
+                        parts += len(record.zone_indices())
+                    self.assertEqual(len(refit_options), (support_count - first_target) * parts)
                     if not initial_posed_fit:
                         neutral = library.keys[0]
                         np.testing.assert_array_equal(neutral.delta_centers, 0)

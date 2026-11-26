@@ -1,4 +1,4 @@
-/__pycache__
+__pycache__/
 /.idea
 /.venv
 
@@ -9,3 +9,12 @@
 
 # Local junction to the Unity project; keep Unity files in that project.
 /clothSimulation/
+
+# Built Blender extension zips (blender --command extension build).
+/blender/dist/
+
+# ApproxBench user settings (column list, window layout).
+/approx_bench/bench_settings.json
+
+# Clone of github.com/HIRO-group/MorphIt-1 used by "MorphIt (original code)".
+/approx_bench/third_party/

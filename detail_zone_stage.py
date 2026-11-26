@@ -16,10 +16,21 @@ A full-object fit with detail zones runs like this:
    process-global; the GPU is shared.  Previews of all zones are merged into
    the live viewport.
 4. When the main fit and all zones are done, the zone primitives (mirrored
-   where paired) are added to the main fit's primitives, and the usual
-   follow-ups (bone assignment, morph fitting) continue.  A zone whose process
+   where paired) are added to the main fit's primitives.  A zone whose process
    failed is refitted in this process before merging, so no region is ever
    left without primitives.
+5. Seam refit (``detail_zone_stitch``): the primitives touching each seam are
+   refitted against the exact full-mesh SDF for a few hundred steps in a
+   worker thread, everything else frozen.  Then the usual follow-ups (bone
+   assignment, morph fitting) continue.
+6. ``window._detail_zone_record`` keeps which primitive belongs to which zone,
+   so the morph-pose fits split every pose the same way (``detail_zone_pose``).
+
+Seams: each zone's crop overlaps the main fit by ``detail_zone_pad_vox``
+voxels, and each zone fits the full mesh clipped by its crop box
+(``detail_zone_closed_target``) rather than the open cropped mesh.  All
+seam measures (also the seam band and the seam refits) follow the master
+switch ``detail_zone_seams``; read them through ``seam_settings``.
 
 Stopping cancels the zones and keeps the main fit's result.
 """
@@ -37,6 +48,9 @@ from pathlib import Path
 import numpy as np
 from PySide6 import QtCore
 
+import detail_zone_pose as dzp
+import bone_motion
+import detail_zone_stitch as dzs
 import detail_zones as dz
 from ellipsoid import EllipsoidSet
 from optimization import OptimizationWorker
@@ -50,8 +64,70 @@ SEAM_BAND_VOX = 3.0          # free band inside each core face (main-fit voxels)
 SETTING_KEYS = (
     "detail_zones", "detail_zone_threshold_vox", "detail_zone_budget",
     "detail_zone_voxels_per_feature", "detail_zone_max_grid", "detail_zone_processes",
-    "detail_zone_growth", "detail_zone_seam_vox",
+    "detail_zone_growth", "detail_zone_seam_vox", "detail_zone_pad_vox",
+    "detail_zone_closed_target", "detail_zone_stitch_steps", "detail_zone_morph_poses",
+    "detail_zone_relative", "detail_zone_morph_stitch_steps", "detail_zone_reuse_unchanged",
+    "detail_zone_seams",
 )
+DEFAULT_PAD_VOX = 4.0
+DEFAULT_RELATIVE = 0.24
+DEFAULT_STITCH_STEPS = 300
+
+
+def _setting(settings: dict, key: str, default):
+    value = settings.get(key)
+    return default if value is None else value
+
+
+DEFAULT_MORPH_STITCH_STEPS = 100
+
+
+def zone_bone_motion(window, plan, job):
+    """The running base fit's rig motion in this zone's frame, and the size of
+    one main-grid voxel there; ``(None, 0)`` when the fit is not bone-aware."""
+    data = getattr(window, "_last_bone_motion_data", None)
+    if data is None:
+        return None, 0.0
+    try:
+        zone_data = data.transformed(job["center"], job["scale"])
+    except Exception as exc:          # the zone still fits, just without it
+        print(f"[DetailZones] zone fit without bone awareness: {exc}")
+        return None, 0.0
+    return zone_data, float(plan.dx) * float(job["scale"])
+
+
+def elongation_cap(settings: dict) -> float:
+    """Needle limit the seam refit must respect (0 = none): the optimizer's
+    ``elongation_max_ratio`` while its ``elongation_weight`` is on."""
+    settings = settings or {}
+    if float(settings.get("elongation_weight") or 0.0) <= 0.0:
+        return 0.0
+    return float(settings.get("elongation_max_ratio") or 0.0)
+
+
+def seam_settings(settings: dict) -> dict:
+    """Effective seam handling, all of it off when ``detail_zone_seams`` is off.
+
+    The seam measures are: the zone overlap beyond the minimal crop pad, the
+    free band where main-fit samples next to a core are dropped, the closed
+    zone target, and the seam refit after the base fit and in morph poses
+    (which also decides the frozen seam primitives of a pose's zone fits).
+    """
+    settings = settings or {}
+    on = bool(_setting(settings, "detail_zone_seams", True))
+    if not on:
+        return dict(enabled=False, pad_vox=0.0, band_vox=0.0, closed_target=False,
+                    stitch_steps=0, morph_stitch_steps=0)
+    return dict(
+        enabled=True,
+        pad_vox=float(_setting(settings, "detail_zone_pad_vox", DEFAULT_PAD_VOX)),
+        # 0 switches the free seam band off (``or`` used to turn it back into 3)
+        band_vox=max(0.0, float(_setting(settings, "detail_zone_seam_vox", SEAM_BAND_VOX))),
+        closed_target=bool(_setting(settings, "detail_zone_closed_target", True)),
+        stitch_steps=max(0, int(_setting(settings, "detail_zone_stitch_steps",
+                                         DEFAULT_STITCH_STEPS) or 0)),
+        morph_stitch_steps=max(0, int(_setting(settings, "detail_zone_morph_stitch_steps",
+                                               DEFAULT_MORPH_STITCH_STEPS) or 0)))
 
 
 # ── planning ─────────────────────────────────────────────────────────────────
@@ -97,6 +173,7 @@ def plan_full_fit(window, num: int, max_count: int) -> tuple[int, int, object]:
     are disabled, unsupported for this fit, or not needed.
     """
     settings = getattr(window, "_settings", {}) or {}
+    window._detail_zone_record = None      # the next base fit decides anew
     if not bool(settings.get("detail_zones", True)):
         return num, max_count, None
     if window._api_job_id is not None or getattr(window, "_api_batch_pipeline", False):
@@ -122,9 +199,12 @@ def plan_full_fit(window, num: int, max_count: int) -> tuple[int, int, object]:
         diameters = dz.exact_vertex_diameters(vertices, faces, query)
         zones = dz.detect_detail_zones(
             vertices, faces, diameters, float(result.dx),
-            threshold_vox=float(settings.get("detail_zone_threshold_vox", 1.5)))
+            threshold_vox=float(settings.get("detail_zone_threshold_vox", 1.5)),
+            relative=float(_setting(settings, "detail_zone_relative", DEFAULT_RELATIVE)),
+            pad_vox=seam_settings(settings)["pad_vox"])
         if not zones:
             return num, max_count, None
+        dz.narrow_thick_seams(zones, query, float(result.dx))
         if window._effective_symmetry_enabled():
             dz.find_mirror_pairs(zones, vertices, faces, query, float(result.dx))
         plan = dz.allocate_detail_zones(
@@ -163,9 +243,24 @@ def _zone_jobs(window, plan) -> list:
             n_max=int(settings.get("detail_zone_max_grid") or 320))
         partners = [z for z in plan.zones if z.mirror_of == zone.index]
         budget = max(8, int(zone.reserve))
-        jobs.append(dict(zone=zone, partners=partners, center=center, scale=scale, n=n,
-                         num=max(4, int(round(0.67 * budget))), max=budget,
-                         vertices=norm_v, faces=sub_f.astype(np.int32)))
+        job = dict(zone=zone, partners=partners, center=center, scale=scale, n=n,
+                   num=max(4, int(round(0.67 * budget))), max=budget,
+                   vertices=norm_v, faces=sub_f.astype(np.int32))
+        job["crop_faces"] = dz.face_indices_in_box(plan.vertices, plan.faces, zone.lo, zone.hi)
+        if seam_settings(settings)["closed_target"] and zone.limb_seam:
+            # The mesh around the zone + crop box in the zone frame: the zone
+            # fits that mesh clipped by its crop instead of the open cropped
+            # submesh.  Not next to a thick body: the closed crop would make
+            # the zone fill a block of that body (see narrow_thick_seams).
+            source = dz.closed_source_faces(plan.vertices, plan.faces, zone, plan.dx)
+            src_v, src_f = dz.submesh(plan.vertices, plan.faces, source)
+            job.update(
+                source_faces=source,
+                full_vertices=((src_v - center) * np.float32(scale)).astype(np.float32),
+                full_faces=src_f.astype(np.int32),
+                crop_lo=((zone.lo - center) * np.float32(scale)).astype(np.float32),
+                crop_hi=((zone.hi - center) * np.float32(scale)).astype(np.float32))
+        jobs.append(job)
     # Zones whose crop is empty fall back to the main fit: do not carve them.
     fitted = {job["zone"].index for job in jobs}
     for job in jobs:
@@ -174,17 +269,42 @@ def _zone_jobs(window, plan) -> list:
     return jobs
 
 
-def carve_global_target(plan, grid: np.ndarray, origin, dx: float, samples):
-    """Main-fit target with every zone core removed (copies; caches untouched)."""
+def main_zone_cores(plan) -> list:
+    """Zone cores for the main fit's intrusion penalty: [(frame, lo, hi, allowance)].
+
+    The base main fit runs in the zones' own (fit) space, so the frame is the
+    identity; ``carve_global_target`` sets the per-face allowance.
+    """
+    allowance = getattr(plan, "face_allowance", None) or {}
+    band = SEAM_BAND_VOX * float(getattr(plan, "dx", 0.0) or 0.0)
+    return [(np.eye(4), np.asarray(z.core_lo, np.float32), np.asarray(z.core_hi, np.float32),
+             np.asarray(allowance.get(int(z.index), np.full(6, band)), np.float32))
+            for z in plan.zones]
+
+
+def carve_global_target(plan, grid: np.ndarray, origin, dx: float, samples, joints=None):
+    """Main-fit target with every zone core removed (copies; caches untouched).
+
+    ``joints``: mobile rig joints in the fit frame.  The free seam band never
+    reaches past one (a wrist at the hand core), so main-fit primitives end at
+    the joint instead of crossing it into the zone.
+    """
     zones = plan.zones
     carved_grid = dz.carve_grid(grid, origin, float(dx), zones)
-    if samples is None:
-        return carved_grid, None
     # Seam band: samples just inside a core face are dropped, so the main fit's
     # primitives can run past the seam and overlap the zone's primitives.
-    band = float(plan.settings.get("detail_zone_seam_vox") or SEAM_BAND_VOX) * float(dx)
+    band = seam_settings(plan.settings)["band_vox"] * float(dx)
+    # How deep main-fit primitives may reach behind each core face (the zone
+    # intrusion penalty and the pose fits use the same allowance).
+    plan.face_allowance = {int(z.index): dz.joint_face_limits(z, joints, band) for z in zones}
+    if samples is None:
+        return carved_grid, None
+    if joints is not None and band > 0.0:
+        jointed = sum(int(np.sum(dz.joint_face_limits(z, joints, band) < band)) for z in zones)
+        if jointed:
+            print(f"[DetailZones] seam band stops at the joint on {jointed} core face(s)")
     drop = dz.seam_band_mask(samples.points, samples.values, zones, band,
-                             vertices=getattr(plan, "vertices", None))
+                             vertices=getattr(plan, "vertices", None), joints=joints)
     keep = ~drop
     values, changed = dz.carve_values(samples.points[keep], samples.values[keep], zones)
     normals = None
@@ -233,10 +353,18 @@ class ZoneProcess(QtCore.QObject):
             use_sparse_sdf=bool(settings.get("use_sparse_sdf", True)),
             thickness_sampling_power=float(settings.get("thickness_sampling_power", 1.0)),
             seed=os.environ.get("DETAIL_ZONE_SEED"), kwargs=kwargs,
-            median_diameter=float(job["zone"].median_diameter * job["scale"]))
+            median_diameter=float(job["zone"].median_diameter * job["scale"]),
+            closed_target="full_vertices" in job)
         self._job_path = os.path.join(self._dir, "job.npz")
-        np.savez(self._job_path, vertices=job["vertices"], faces=job["faces"],
-                 job=np.array(json.dumps(payload)))
+        arrays = dict(vertices=job["vertices"], faces=job["faces"])
+        for key in ("full_vertices", "full_faces", "crop_lo", "crop_hi"):
+            if key in job:
+                arrays[key] = job[key]
+        motion, global_voxel = zone_bone_motion(window, plan, job)
+        if motion is not None:
+            payload["bone_motion_voxel"] = global_voxel
+            arrays.update(motion.to_arrays())
+        np.savez(self._job_path, job=np.array(json.dumps(payload)), **arrays)
         self._process = QtCore.QProcess(self)
         self._process.setProcessChannelMode(QtCore.QProcess.ProcessChannelMode.MergedChannels)
         self._process.setWorkingDirectory(str(WORKER_SCRIPT.parent))
@@ -343,12 +471,22 @@ class InProcessZoneFit(QtCore.QObject):
                 n=int(result.n), margin=margin, thickness_result=result,
                 offsets_vox=sparse_band_offsets(0.0),
                 thickness_sampling_power=float(w._settings.get("thickness_sampling_power", 1.0)))
+        grid = np.asarray(result.grid, dtype=np.float32)
+        if "full_vertices" in job:
+            full = SdfComputer(device=w._device)
+            full.set_mesh(job["full_vertices"], job["full_faces"])
+            grid, samples = dz.close_zone_target(
+                grid, result.origin, float(result.dx), samples,
+                lambda pts: full.query_points(np.ascontiguousarray(pts, np.float32)),
+                job["crop_lo"], job["crop_hi"])
         kwargs = dict(self._plan.worker_kwargs)
         kwargs.update(num_ellipsoids=int(job["num"]), max_ellipsoids=int(job["max"]),
-                      sdf_target_np=np.asarray(result.grid, dtype=np.float32), sdf_samples=samples,
+                      sdf_target_np=grid, sdf_samples=samples,
                       origin=result.origin, dx=result.dx, n=result.n,
                       thickness_np=getattr(result, "thickness", None), sdf_blowup_fraction=0.0,
                       sdf_computer=self._computer, parent=self)
+        motion, global_voxel = zone_bone_motion(w, self._plan, job)
+        bone_motion.zone_fit_kwargs(kwargs, motion, global_voxel, float(result.dx))
         self._worker = OptimizationWorker(**kwargs)
         self._worker.step_visual.connect(self._on_step)
         self._worker.finished.connect(self._on_finished)
@@ -380,6 +518,45 @@ class InProcessZoneFit(QtCore.QObject):
         self.done.emit()
 
 
+# ── seam refit thread ────────────────────────────────────────────────────────
+
+class SeamStitchThread(QtCore.QThread):
+    """Runs ``detail_zone_stitch.solve`` (torch only) off the GUI thread."""
+
+    progress = QtCore.Signal(int, int)
+
+    def __init__(self, params, problems, dx: float, steps: int, device: str, parent=None,
+                 elongation_max_ratio: float = 0.0):
+        super().__init__(parent)
+        self._elongation_max_ratio = float(elongation_max_ratio or 0.0)
+        self._params = params
+        self._problems = problems
+        self._dx = float(dx)
+        self._steps = int(steps)
+        self._device = str(device)
+        self._stop = False
+        self.result = None
+        self.error: str | None = None
+        self.seams = len(problems)
+        self.seconds = 0.0
+
+    def request_stop(self) -> None:
+        self._stop = True
+
+    def run(self) -> None:
+        t0 = time.perf_counter()
+        try:
+            result = dzs.solve(self._params, self._problems, self._dx, steps=self._steps,
+                               device=self._device, should_stop=lambda: self._stop,
+                               elongation_max_ratio=self._elongation_max_ratio,
+                               progress=lambda done, total: self.progress.emit(int(done), int(total)))
+            if not self._stop:
+                self.result = result
+        except Exception as exc:          # reported to the GUI thread
+            self.error = f"{type(exc).__name__}: {exc}"
+        self.seconds = time.perf_counter() - t0
+
+
 # ── controller ───────────────────────────────────────────────────────────────
 
 class DetailZoneRun(QtCore.QObject):
@@ -402,6 +579,10 @@ class DetailZoneRun(QtCore.QObject):
         self._fallback_results: list = []      # (job, normalized params)
         self._failed_zones: list = []
         self._fallback_scheduled: set = set()  # zone indices
+        self._stitch: SeamStitchThread | None = None
+        self._merged = None                    # merged params before the seam refit
+        self._merged_any = False
+        self._zones_fitted = 0
 
     @property
     def active(self) -> bool:
@@ -431,10 +612,17 @@ class DetailZoneRun(QtCore.QObject):
             self._fallback.stop()
         self._fallback = None
         self._fallback_queue = []
+        if self._stitch is not None:
+            self._stitch.request_stop()
+            self._stitch.wait()
+        self._stitch = None
         self._w._viewer.clear_region_box()
 
     # ── live preview ────────────────────────────────────────────────────
-    def _entries(self, final: bool):
+    def _entries(self, final: bool, labels: list | None = None):
+        """World params of every fitted zone (mirror partners reflected).
+
+        ``labels`` (optional) receives the zone index of every entry."""
         entries = []
         sources = [(p.job, p.result if final else p.latest) for p in self._processes]
         sources += list(self._fallback_results)
@@ -443,8 +631,12 @@ class DetailZoneRun(QtCore.QObject):
                 continue
             world = dz.from_normalized(params, job["center"], job["scale"])
             entries.append(world)
+            if labels is not None:
+                labels.append(int(job["zone"].index))
             for partner in job["partners"]:
                 entries.append(dz.mirror_params(world, partner.mirror_axis, partner.mirror_plane))
+                if labels is not None:
+                    labels.append(int(partner.index))
         return entries
 
     def preview(self, global_params):
@@ -552,18 +744,109 @@ class DetailZoneRun(QtCore.QObject):
         if failed:
             print(f"[DetailZones] zones {sorted(failed)} have no zone fit; the main fit "
                   "did not cover them — refit without detail zones if this persists")
-        entries = self._entries(final=True)
+        entry_zones: list = []
+        entries = self._entries(final=True, labels=entry_zones)
         keep = ~dz.inside_any_core(self._global[0], self._plan.zones)
         merged = dz.merge_zone_results(self._global, keep, entries)
-        self._apply(merged)
+        self._labels = np.concatenate(
+            [np.full(int(keep.sum()), -1, np.int32)]
+            + [np.full(len(e[0]), z, np.int32) for z, e in zip(entry_zones, entries)])
+        self._merged = merged
+        self._merged_any = bool(entries)
+        self._zones_fitted = len(self._plan.zones) - len(failed)
+        if not self._start_stitch(merged):
+            self._complete(merged, seams=0)
+
+    def _record_for_poses(self):
+        """Zone ownership of every primitive, so the morph-pose fits use the zones too."""
+        w, plan = self._w, self._plan
+        jobs = {}
+        for job in plan.jobs:
+            jobs[job["zone"].index] = dict(
+                n=int(job["n"]), scale=float(job["scale"]),
+                margin=required_relative_sdf_margin(w._slider_margin.value() / 100.0, 0.0, int(job["n"])))
+        rig = getattr(getattr(w, "_rig_panel", None), "rigged_mesh", None)
+        skeleton = joints = weights = None
+        if rig is not None and len(rig.vertices) == len(plan.vertices):
+            skeleton, joints, weights = rig.skeleton, rig.skin_joints, rig.skin_weights
+        angles = (getattr(w, "_fitted_primitive_rotation", (0.0, 0.0, 0.0))
+                  if w._api_job_id is None else (0.0, 0.0, 0.0))
+        return dzp.build_record(
+            plan.zones, self._labels, float(plan.dx), jobs, plan.vertices, plan.faces,
+            dzp.fit_from_rig(angles, getattr(w, "_mesh_rot_center", np.zeros(3))),
+            margin=0.1, closed=seam_settings(plan.settings)["closed_target"],
+            skeleton=skeleton, skin_joints=joints, skin_weights=weights,
+            face_allowance=getattr(plan, "face_allowance", None))
+
+    def _complete(self, params, seams: int) -> None:
+        w = self._w
+        self._apply(params)
+        w._detail_zone_record = None
+        if self._merged_any:
+            try:
+                w._detail_zone_record = self._record_for_poses()
+            except Exception as exc:          # the base fit stays usable without it
+                print(f"[DetailZones] morph poses will not use the zones: {exc}")
         self._active = False
         w._viewer.clear_region_box()
         w._progress_end()
-        zones = len(self._plan.zones) - len(failed)
+        refit = f" · {seams} seam(s) refitted" if seams else ""
         w._status.showMessage(
-            f"Fit finished with {zones} detail zone(s) in parallel "
-            f"({time.perf_counter() - self._started:.0f} s) · {len(merged[0])} primitives")
-        self.finished.emit(bool(entries))
+            f"Fit finished with {self._zones_fitted} detail zone(s) in parallel "
+            f"({time.perf_counter() - self._started:.0f} s) · {len(params[0])} primitives{refit}")
+        self.finished.emit(self._merged_any)
+
+    # ── seam refit ──────────────────────────────────────────────────────
+    def _start_stitch(self, merged) -> bool:
+        """Refit the primitives at every seam in a worker thread; False when skipped."""
+        w = self._w
+        steps = seam_settings(self._plan.settings)["stitch_steps"]
+        if steps <= 0 or not self._merged_any:
+            return False
+        kind = getattr(w._shape, "id", "ellipsoid")
+        if kind not in dzs.SUPPORTED_SHAPES:
+            print(f"[DetailZones] seam refit skipped: not supported for {kind} primitives")
+            return False
+        sdf = w._sdf
+        if sdf is None or not sdf.is_ready:
+            return False
+        query = lambda points: sdf.query_points(np.ascontiguousarray(points, np.float32))  # noqa: E731
+        try:
+            problems = dzs.prepare(merged, self._plan.zones, self._plan.vertices,
+                                   self._plan.faces, float(self._plan.dx), query)
+        except Exception as exc:          # never lose the merged result
+            print(f"[DetailZones] seam refit skipped: {exc}")
+            return False
+        if not problems:
+            return False
+        self._render(merged)
+        thread = SeamStitchThread(merged, problems, float(self._plan.dx), steps,
+                                  str(w._device), parent=self,
+                                  elongation_max_ratio=elongation_cap(getattr(w, "_settings", {})))
+        thread.progress.connect(self._on_stitch_progress)
+        thread.finished.connect(lambda: self._on_stitch_finished(thread))
+        self._stitch = thread
+        w._status.showMessage(f"Detail zones merged · refitting {len(problems)} seam(s) …")
+        thread.start()
+        return True
+
+    @QtCore.Slot(int, int)
+    def _on_stitch_progress(self, done: int, total: int) -> None:
+        if self._active and self._stitch is not None:
+            pct = 100.0 * done / max(1, total)
+            self._w._progress_set(pct, f"Seam refit · {pct:.0f} %")
+
+    def _on_stitch_finished(self, thread) -> None:
+        if thread is not self._stitch or not self._active:
+            return
+        self._stitch = None
+        thread.wait()
+        if thread.error is not None or thread.result is None:
+            print(f"[DetailZones] seam refit failed, keeping the merged fit: {thread.error}")
+            self._complete(self._merged, seams=0)
+            return
+        print(f"[DetailZones] {thread.seams} seam(s) refitted in {thread.seconds:.1f} s")
+        self._complete(thread.result, seams=thread.seams)
 
     # ── output ──────────────────────────────────────────────────────────
     def _render(self, params) -> None:

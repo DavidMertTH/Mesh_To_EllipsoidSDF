@@ -48,6 +48,12 @@ class RunRecord:
     # Indices into ``steps`` where an independent optimisation starts (e.g. the
     # next pose of a corrective run); the curve is not connected across them.
     segment_starts: list[int] = field(default_factory=list)
+    # Optional held-out curve (validation poses of the direct joint-function
+    # fit), drawn dashed, and a horizontal reference level (e.g. "no morph").
+    val_steps: list[int] = field(default_factory=list)
+    val_losses: list[float] = field(default_factory=list)
+    reference_loss: float | None = None
+    reference_label: str = ""
 
     # ── serialisation ─────────────────────────────────────────────────
 
@@ -91,6 +97,10 @@ class RunRecord:
     def best_loss(self) -> float | None:
         return min(self.losses) if self.losses else None
 
+    @property
+    def best_val_loss(self) -> float | None:
+        return min(self.val_losses) if self.val_losses else None
+
 
 # ── Colour cycle for plot lines ───────────────────────────────────────────────
 
@@ -120,6 +130,8 @@ class RunTrackerPanel(QtWidgets.QWidget):
         self._runs: list[RunRecord] = []
         self._current_run: RunRecord | None = None
         self._plot_items: dict[str, pg.PlotDataItem] = {}
+        self._val_items: dict[str, pg.PlotDataItem] = {}
+        self._ref_items: dict[str, pg.InfiniteLine] = {}
         self._run_colors: dict[str, tuple] = {}
 
         self._build_ui()
@@ -135,11 +147,13 @@ class RunTrackerPanel(QtWidgets.QWidget):
         method: str = "adam",
         num_ellipsoids: int = 10,
         grid_n: int = 128,
+        label: str = "",
     ) -> RunRecord:
-        """Start tracking a new run."""
+        """Start tracking a new run (*label*, e.g. the plotted quantity, follows the run id)."""
         run_id = time.strftime("%Y-%m-%d_%H-%M-%S")
         rec = RunRecord(
             run_id=run_id,
+            name=f"{run_id} · {label}" if label else "",
             mesh_name=mesh_name,
             method=method,
             num_ellipsoids=num_ellipsoids,
@@ -170,6 +184,27 @@ class RunTrackerPanel(QtWidgets.QWidget):
         rec.steps.append(int(step))
         rec.losses.append(float(loss))
         self._update_plot_curve(rec)
+
+    def record_validation(self, step: int, loss: float) -> None:
+        """Append a held-out (step, loss) point to the current run's dashed curve."""
+        rec = self._current_run
+        if rec is None or rec.finished or not np.isfinite(loss):
+            return
+        if rec.val_steps and int(step) <= rec.val_steps[-1]:
+            return
+        rec.val_steps.append(int(step))
+        rec.val_losses.append(float(loss))
+        self._update_val_curve(rec)
+        self._update_info()
+
+    def set_reference(self, loss: float, label: str = "") -> None:
+        """Draw a horizontal reference level for the current run (e.g. the error without morph)."""
+        rec = self._current_run
+        if rec is None or rec.finished or not np.isfinite(loss):
+            return
+        rec.reference_loss, rec.reference_label = float(loss), str(label)
+        self._update_reference(rec)
+        self._update_info()
 
     def begin_segment(self) -> None:
         """Start an independent part of the current run (no connecting line)."""
@@ -352,6 +387,33 @@ class RunTrackerPanel(QtWidgets.QWidget):
             self._set_curve_data(curve, rec)
         self._refresh_plot_visibility()
 
+    def _update_val_curve(self, rec: RunRecord):
+        """Dashed held-out curve with point markers (validations are sparse)."""
+        curve = self._val_items.get(rec.run_id)
+        if curve is None:
+            label = rec.name if rec.name else rec.run_id
+            color = self._get_run_color(rec)
+            curve = self._plot.plot([], [], name=f"{label} (validation)",
+                                    pen=pg.mkPen(color=color, width=2, style=QtCore.Qt.DashLine),
+                                    symbol="o", symbolSize=5, symbolPen=None,
+                                    symbolBrush=pg.mkBrush(color))
+            self._val_items[rec.run_id] = curve
+        curve.setData(rec.val_steps, rec.val_losses)
+        self._refresh_plot_visibility()
+
+    def _update_reference(self, rec: RunRecord):
+        line = self._ref_items.get(rec.run_id)
+        if rec.reference_loss is None:
+            return
+        if line is None:
+            line = pg.InfiniteLine(angle=0, movable=False, label=rec.reference_label or None,
+                                   labelOpts={"position": 0.04, "color": self._get_run_color(rec),
+                                              "anchors": [(0, 1), (0, 1)]})
+            self._plot.addItem(line)
+            self._ref_items[rec.run_id] = line
+        line.setValue(rec.reference_loss)
+        self._refresh_plot_visibility()
+
     def _refresh_plot_visibility(self):
         show_all = self._chk_show_all.isChecked()
         selected = self._selected_run()
@@ -380,6 +442,15 @@ class RunTrackerPanel(QtWidgets.QWidget):
             curve.setOpacity(opacity)
             curve.setPen(pg.mkPen(color=color, width=width))
             curve.setZValue(z_value)
+            extras = ((self._val_items.get(run_id), QtCore.Qt.DashLine, width),
+                      (self._ref_items.get(run_id), QtCore.Qt.DotLine, max(1.0, width - 1.0)))
+            for item, style, item_width in extras:
+                if item is None:
+                    continue
+                item.setVisible(visible)
+                item.setOpacity(opacity)
+                item.setPen(pg.mkPen(color=color, width=item_width, style=style))
+                item.setZValue(z_value)
 
     # ══════════════════════════════════════════════════════════════════
     # INFO PANEL
@@ -397,7 +468,7 @@ class RunTrackerPanel(QtWidgets.QWidget):
             f"Mesh:           {rec.mesh_name or '—'}",
             f"Method:         {rec.method}",
             f"Ellipsoids:     {rec.num_ellipsoids}",
-            f"Grid N:         {rec.grid_n}",
+            f"Grid N:         {rec.grid_n or '—'}",
             f"Started:        {rec.started}",
             f"Steps:          {len(rec.steps)}",
         ]
@@ -405,6 +476,12 @@ class RunTrackerPanel(QtWidgets.QWidget):
             lines.append(f"Last loss:      {rec.final_loss:.6f}")
         if rec.best_loss is not None:
             lines.append(f"Best loss:      {rec.best_loss:.6f}")
+        if rec.val_losses:
+            lines.append(f"Last val:       {rec.val_losses[-1]:.6f}")
+            lines.append(f"Best val:       {rec.best_val_loss:.6f}")
+        if rec.reference_loss is not None:
+            label = rec.reference_label or "Reference"
+            lines.append(f"{label + ':':<16}{rec.reference_loss:.6f}")
         if rec.saved:
             lines.append("Saved:          ✓")
 
@@ -445,8 +522,9 @@ class RunTrackerPanel(QtWidgets.QWidget):
             if fp.exists():
                 fp.unlink()
 
-        if rec.run_id in self._plot_items:
-            self._plot.removeItem(self._plot_items.pop(rec.run_id))
+        for items in (self._plot_items, self._val_items, self._ref_items):
+            if rec.run_id in items:
+                self._plot.removeItem(items.pop(rec.run_id))
         self._run_colors.pop(rec.run_id, None)
 
         self._runs = [r for r in self._runs if r.run_id != rec.run_id]
@@ -463,10 +541,18 @@ class RunTrackerPanel(QtWidgets.QWidget):
         rec = self._selected_run()
         if rec is None or not rec.steps:
             return
-        lines = ["step,loss"]
-        for s, l in zip(rec.steps, rec.losses):
-            lines.append(f"{s},{l:.8f}")
-        QtWidgets.QApplication.clipboard().setText("\n".join(lines))
+        QtWidgets.QApplication.clipboard().setText(self.csv_text(rec))
+
+    @staticmethod
+    def csv_text(rec: RunRecord) -> str:
+        """``step,loss`` rows; runs with validation get a third column (empty where not validated)."""
+        if not rec.val_steps:
+            return "\n".join(["step,loss"] + [f"{s},{l:.8f}" for s, l in zip(rec.steps, rec.losses)])
+        train = dict(zip(rec.steps, rec.losses))
+        val = dict(zip(rec.val_steps, rec.val_losses))
+        cell = lambda table, s: f"{table[s]:.8f}" if s in table else ""  # noqa: E731
+        return "\n".join(["step,loss,validation"] + [f"{s},{cell(train, s)},{cell(val, s)}"
+                                                     for s in sorted(set(train) | set(val))])
 
     # ══════════════════════════════════════════════════════════════════
     # PERSISTENCE — load saved runs on startup
@@ -484,6 +570,9 @@ class RunTrackerPanel(QtWidgets.QWidget):
                 if rec.steps and rec.losses:
                     self._set_curve_data(curve, rec)
                     curve.setVisible(False)
+                if rec.val_steps:
+                    self._update_val_curve(rec)
+                self._update_reference(rec)
             except Exception as e:
                 print(f"[RunTracker] Could not load {fp.name}: {e}")
         self._refresh_plot_visibility()

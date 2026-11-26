@@ -32,7 +32,7 @@ from sdf_blowup import (
     relative_blowup_extent_voxels,
 )
 from sdf_compute import _sample_voxel_field_trilinear
-from sdf_samples import SdfSampleSet, UploadedSdfSamples, sdf_grid_normals
+from sdf_samples import SdfSampleSet, UploadedSdfSamples, sdf_grid_normals, sdf_grid_normals_wp
 from thin_sampling import thickness_sampling_probabilities
 from fit_validation import (
     BestCheckpoint,
@@ -42,6 +42,8 @@ from fit_validation import (
     stratified_validation_from_grid,
     stratified_validation_from_samples,
 )
+import bone_motion
+from bone_motion import _primitive_probe as _bm_primitive_probe
 from superquadric_geometry import (
     interior_points as _sq_interior_points,
     signed_distance_batch as _sq_signed_distance_batch,
@@ -386,6 +388,34 @@ def _coarse_far_field_loss_kernel(
 
 
 @wp.kernel
+def _elongation_penalty_kernel(
+    radii: wp.array(dtype=wp.vec3),
+    loss: wp.array(dtype=wp.float32),
+    count: int,
+    offset: int,
+    weight: float,
+    log_max_ratio: float,
+):
+    # Counterpart of the flatness term for needles: penalise the longest axis
+    # running away from the MEDIAN axis beyond ``exp(log_max_ratio)``.  In log
+    # space, so the penalty is scale-invariant and symmetric in how far past
+    # the limit a primitive goes.  Below the limit it is exactly zero.
+    e = offset + wp.tid()
+    r = radii[e]
+    a = wp.abs(r[0])
+    b = wp.abs(r[1])
+    c = wp.abs(r[2])
+    rmax = wp.max(a, wp.max(b, c))
+    rmin = wp.min(a, wp.min(b, c))
+    rmid = wp.max(a + b + c - rmax - rmin, 1.0e-9)
+    excess = wp.log(wp.max(rmax, 1.0e-9) / rmid) - log_max_ratio
+    pen = float(0.0)
+    if excess > float(0.0):
+        pen = excess * excess
+    wp.atomic_add(loss, 0, weight * pen / float(count))
+
+
+@wp.kernel
 def _flatness_penalty_kernel(
     radii: wp.array(dtype=wp.vec3),
     loss: wp.array(dtype=wp.float32),
@@ -413,62 +443,6 @@ def _flatness_penalty_kernel(
     if d > float(0.0):
         pen = d * d
     wp.atomic_add(loss, 0, flat_weight * pen / float(count))
-
-
-@wp.kernel
-def _bone_membership_kernel(
-    centers: wp.array(dtype=wp.vec3),
-    radii: wp.array(dtype=wp.vec3),
-    rot_flat: wp.array(dtype=wp.float32),
-    bone_centers: wp.array(dtype=wp.vec3),
-    num_bones: int,
-    soft: float,
-    soft_count: wp.array(dtype=wp.float32),   # per-ellipsoid accumulator
-):
-    # One thread per (ellipsoid, bone) pair.  Adds a smooth membership (≈1 well
-    # inside the ellipsoid, ≈0 outside) to the ellipsoid's accumulator.  Using a
-    # *single* atomic-add into an array (instead of a mutated scalar in a dynamic
-    # for-loop) keeps the operation differentiable — Warp cannot backprop through
-    # a scalar accumulated across a runtime-bounded loop.
-    gid = wp.tid()
-    e = gid // num_bones
-    b = gid % num_bones
-    base = e * 4
-    q = wp.normalize(wp.quat(
-        rot_flat[base + 0], rot_flat[base + 1],
-        rot_flat[base + 2], rot_flat[base + 3]))
-    c = centers[e]
-    r = radii[e]
-    rx = wp.max(r[0], 1.0e-6)
-    ry = wp.max(r[1], 1.0e-6)
-    rz = wp.max(r[2], 1.0e-6)
-    local_p = wp.quat_rotate_inv(q, bone_centers[b] - c)
-    sx = local_p[0] / rx
-    sy = local_p[1] / ry
-    sz = local_p[2] / rz
-    k0 = wp.sqrt(sx * sx + sy * sy + sz * sz + 1.0e-12)
-    # tanh form of the logistic — no exp overflow for far bones.
-    m = 0.5 * (1.0 - wp.tanh((k0 - 1.0) / (2.0 * soft)))
-    wp.atomic_add(soft_count, e, m)
-
-
-@wp.kernel
-def _bone_penalty_kernel(
-    soft_count: wp.array(dtype=wp.float32),
-    loss: wp.array(dtype=wp.float32),
-    count: int,
-    weight: float,
-    tol: float,
-):
-    # Penalise enclosing more than ~1 bone: the soft count's excess over
-    # (1 + tol) is squared.  Covering one bone (plus a little slack) is free;
-    # spanning two or more is pushed back.  Differentiable through soft_count.
-    e = wp.tid()
-    excess = soft_count[e] - 1.0 - tol
-    pen = float(0.0)
-    if excess > 0.0:
-        pen = excess * excess
-    wp.atomic_add(loss, 0, weight * pen / float(count))
 
 
 @wp.kernel
@@ -535,6 +509,137 @@ def _containment_penalty_kernel(
     if t > 0.0:
         wp.atomic_add(loss, 0, weight * t * t / float(count))
 
+
+
+@wp.func
+def _target_trilinear(target: wp.array(dtype=wp.float32), origin: wp.vec3, dx: float,
+                      nx: int, ny: int, nz: int, p: wp.vec3) -> float:
+    # Same lookup as the containment penalty: clamped base corner, clamped
+    # weights (no extrapolation), differentiable in ``p`` inside the grid.
+    gx = (p[0] - origin[0]) / dx - 0.5
+    gy = (p[1] - origin[1]) / dx - 0.5
+    gz = (p[2] - origin[2]) / dx - 0.5
+    ix0 = wp.clamp(int(wp.floor(gx)), 0, nx - 2)
+    iy0 = wp.clamp(int(wp.floor(gy)), 0, ny - 2)
+    iz0 = wp.clamp(int(wp.floor(gz)), 0, nz - 2)
+    fx = wp.clamp(gx - float(ix0), 0.0, 1.0)
+    fy = wp.clamp(gy - float(iy0), 0.0, 1.0)
+    fz = wp.clamp(gz - float(iz0), 0.0, 1.0)
+    nynx = ny * nx
+    b = iz0 * nynx + iy0 * nx + ix0
+    c00 = target[b] * (1.0 - fx) + target[b + 1] * fx
+    c10 = target[b + nx] * (1.0 - fx) + target[b + nx + 1] * fx
+    c01 = target[b + nynx] * (1.0 - fx) + target[b + nynx + 1] * fx
+    c11 = target[b + nynx + nx] * (1.0 - fx) + target[b + nynx + nx + 1] * fx
+    c0 = c00 * (1.0 - fy) + c10 * fy
+    c1 = c01 * (1.0 - fy) + c11 * fy
+    return c0 * (1.0 - fz) + c1 * fz
+
+
+@wp.kernel
+def _surface_protrusion_kernel(
+    centers: wp.array(dtype=wp.vec3),
+    radii: wp.array(dtype=wp.vec3),
+    rot_flat: wp.array(dtype=wp.float32),
+    eps: wp.array(dtype=wp.float32),
+    bend: wp.array(dtype=wp.float32),
+    use_eps: int,
+    use_bend: int,
+    capsule: int,
+    dirs: wp.array(dtype=wp.vec4),
+    num_dirs: int,
+    offset: int,
+    target: wp.array(dtype=wp.float32),   # flat (nz*ny*nx) mesh SDF
+    origin: wp.vec3,
+    dx: float,
+    nx: int,
+    ny: int,
+    nz: int,
+    tol: float,
+    coeff: float,
+    loss: wp.array(dtype=wp.float32),
+):
+    # Samples ON the primitives: one thread per (primitive, surface probe).
+    # A point of a primitive's own surface that lies outside the mesh is a
+    # protrusion of the union, wherever it is; the space samples around the
+    # mesh surface rarely land on a thin tip.  Squared excess beyond ``tol``.
+    tid = wp.tid()
+    k = tid % num_dirs
+    i = offset + tid // num_dirs
+    x = _bm_primitive_probe(i, k, centers, radii, rot_flat, eps, bend,
+                            use_eps, use_bend, capsule, dirs)
+    t = _target_trilinear(target, origin, dx, nx, ny, nz, x)
+    excess = wp.max(t - tol, 0.0)
+    wp.atomic_add(loss, 0, coeff * excess * excess)
+
+
+@wp.kernel
+def _zone_intrusion_kernel(
+    centers: wp.array(dtype=wp.vec3),
+    radii: wp.array(dtype=wp.vec3),
+    rot_flat: wp.array(dtype=wp.float32),
+    eps: wp.array(dtype=wp.float32),
+    bend: wp.array(dtype=wp.float32),
+    use_eps: int,
+    use_bend: int,
+    capsule: int,
+    dirs: wp.array(dtype=wp.vec4),
+    num_dirs: int,
+    num_boxes: int,
+    offset: int,
+    box_rot: wp.array(dtype=wp.mat33),      # fit space -> box frame (rigid)
+    box_trans: wp.array(dtype=wp.vec3),
+    box_lo: wp.array(dtype=wp.vec3),
+    box_hi: wp.array(dtype=wp.vec3),
+    box_allow: wp.array(dtype=wp.float32),  # 6 per box: free depth behind each face
+    subject: wp.array(dtype=wp.int32),      # per primitive: 1 = must stay out
+    use_subject: int,
+    coeff: float,
+    loss: wp.array(dtype=wp.float32),
+):
+    # One thread per (primitive, surface probe, detail-zone core).  A main-fit
+    # primitive whose surface reaches deeper into a core than the free seam
+    # band of the nearest face (cut at a joint there) is penalised.  The
+    # carved target alone barely samples the core interior, so a thin
+    # primitive could otherwise cross a wrist into the hand for free.
+    tid = wp.tid()
+    b = tid % num_boxes
+    rest = tid // num_boxes
+    k = rest % num_dirs
+    i = offset + rest // num_dirs
+    if use_subject != 0:
+        if subject[i] == 0:
+            return
+    x = _bm_primitive_probe(i, k, centers, radii, rot_flat, eps, bend,
+                            use_eps, use_bend, capsule, dirs)
+    p = box_rot[b] * x + box_trans[b]
+    lo = box_lo[b]
+    hi = box_hi[b]
+    # faces (-x, -y, -z, +x, +y, +z): depth behind each, the smallest wins
+    depth = p[0] - lo[0]
+    face = int(0)
+    d = p[1] - lo[1]
+    if d < depth:
+        depth = d
+        face = 1
+    d = p[2] - lo[2]
+    if d < depth:
+        depth = d
+        face = 2
+    d = hi[0] - p[0]
+    if d < depth:
+        depth = d
+        face = 3
+    d = hi[1] - p[1]
+    if d < depth:
+        depth = d
+        face = 4
+    d = hi[2] - p[2]
+    if d < depth:
+        depth = d
+        face = 5
+    excess = wp.max(depth - box_allow[6 * b + face], 0.0)
+    wp.atomic_add(loss, 0, coeff * excess * excess)
 
 @wp.kernel
 def _exp_radii_kernel(
@@ -1737,6 +1842,31 @@ def _population_adam_step_vec3(
 
 
 @wp.kernel
+def _zero_frozen_gradients(
+    frozen: wp.array(dtype=wp.int32),
+    grad_centers: wp.array(dtype=wp.vec3),
+    grad_log_radii: wp.array(dtype=wp.vec3),
+    grad_rot_flat: wp.array(dtype=wp.float32),
+    grad_eps: wp.array(dtype=wp.float32),
+    grad_bend: wp.array(dtype=wp.float32),
+    zero_shape: int,
+):
+    """Frozen primitives keep their parameters: Adam sees zero gradients."""
+    i = wp.tid()
+    if frozen[i] == 0:
+        return
+    grad_centers[i] = wp.vec3(0.0, 0.0, 0.0)
+    grad_log_radii[i] = wp.vec3(0.0, 0.0, 0.0)
+    for k in range(4):
+        grad_rot_flat[4 * i + k] = 0.0
+    if zero_shape != 0:
+        grad_eps[2 * i + 0] = 0.0
+        grad_eps[2 * i + 1] = 0.0
+    grad_bend[2 * i + 0] = 0.0
+    grad_bend[2 * i + 1] = 0.0
+
+
+@wp.kernel
 def _population_adam_step_f32(
     param: wp.array(dtype=wp.float32),
     grad: wp.array(dtype=wp.float32),
@@ -2478,9 +2608,14 @@ class OptimizationWorker(QtCore.QThread):
         bone_expected_counts_np: np.ndarray | None = None,
         spatial_budget_centers_np: np.ndarray | None = None,
         spatial_budget_caps_np: np.ndarray | None = None,
-        bone_span_weight: float = 0.4,
-        bone_span_tol: float = 0.35,
-        bone_span_soft: float = 0.15,
+        bone_motion_data=None,
+        bone_motion_weight: float = 1.0,
+        bone_motion_tol_vox: float = 1.0,
+        bone_motion_split_vox: float = 2.0,
+        bone_motion_surface: bool = True,
+        bone_motion_split_overlap: float = 0.5,
+        bone_motion_end_factor: float = 1.0,
+        bone_motion_fade_start: float = 0.75,
         lr_init: float = 0.01,
         lr_final: float = 0.0002,
         lr_decay_k: float = 7.0,
@@ -2505,6 +2640,13 @@ class OptimizationWorker(QtCore.QThread):
         thin_sample_bias: float | None = 1.0,
         flat_weight: float = 0.5,
         flat_min_ratio: float = 0.35,
+        elongation_weight: float = 0.0,
+        elongation_max_ratio: float = 8.0,
+        surface_probe_weight: float = 0.0,
+        surface_probe_tol_vox: float = 0.5,
+        zone_intrusion_weight: float = 0.0,
+        zone_cores=None,
+        zone_intrusion_mask=None,
         degenerate_flat_ratio: float = 0.12,
         degenerate_spike_ratio: float = 8.0,
         sdf_computer=None,
@@ -2552,6 +2694,7 @@ class OptimizationWorker(QtCore.QThread):
         parameter_bound_radii: np.ndarray | None = None,
         parameter_bound_center_radius_factor: float = 0.0,
         parameter_bound_radii_factor: float = 0.0,
+        frozen_primitives: np.ndarray | None = None,
         emit_intermediate_progress: bool = True,
         parent: QtCore.QObject | None = None,
         thin_surface_fraction: float | None = None,
@@ -2686,6 +2829,20 @@ class OptimizationWorker(QtCore.QThread):
         self._parameter_bound_log_radius_limit = (
             float(np.log(bound_radius)) if bound_radius > 1.0 else 0.0)
         self.optimized_parameter_result: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+        # Primitives that stay exactly as initialised (still part of the
+        # union).  Only meaningful for a fixed population: a maintenance pass
+        # that changes the population drops the mask.
+        self._frozen_np = None
+        if frozen_primitives is not None:
+            frozen = np.asarray(frozen_primitives).reshape(-1)
+            if frozen.dtype != bool:
+                mask = np.zeros(int(self._num_ellipsoids), dtype=bool)
+                mask[frozen.astype(np.int64)] = True
+                frozen = mask
+            if len(frozen) != int(self._num_ellipsoids):
+                raise ValueError("frozen_primitives must match num_ellipsoids")
+            if frozen.any():
+                self._frozen_np = frozen.astype(np.int32)
 
         self._maintenance_every = maintenance_every
         self._miss_penalty_weight = miss_penalty_weight
@@ -2812,9 +2969,27 @@ class OptimizationWorker(QtCore.QThread):
         self._merge_sphere_pts = None   # cached unit-sphere surface points
         self._sq_unit_moment_cache: dict[tuple[float, float], np.ndarray] = {}
         # ── bone-awareness: penalise ellipsoids spanning multiple bones ──
-        self._bone_span_weight = float(bone_span_weight)
-        self._bone_span_tol = float(bone_span_tol)
-        self._bone_span_soft = float(bone_span_soft)
+        # Motion-consistent bone awareness (see bone_motion.py): penalise
+        # primitive surface that would drift off the skin when joints bend,
+        # and split primitives that straddle a mobile joint.
+        self._bone_motion_data = bone_motion_data if bone_aware else None
+        self._bone_motion_weight = max(0.0, float(bone_motion_weight))
+        self._bone_motion_tol_vox = max(0.0, float(bone_motion_tol_vox))
+        self._bone_motion_split_vox = max(0.0, float(bone_motion_split_vox))
+        # "surface": shape drift against the posed skin (buried probes may move
+        # as deep as they lie); "material": the earlier |rigid - skin| measure.
+        self._bone_motion_measure = (bone_motion.MEASURE_SURFACE if bool(bone_motion_surface)
+                                     else bone_motion.MEASURE_MATERIAL)
+        # Joint-split children reach this many cross-section radii past the cut.
+        self._bone_motion_split_overlap = max(0.0, float(bone_motion_split_overlap))
+        # Weight schedule: full weight while the population is laid out (splits
+        # at joints, merge vetoes), then a short cosine fade to ``end_factor`` x
+        # the weight, so the refinement can let neighbouring ends overlap again
+        # near the skin and smooth the joint seams.  1.0 = constant weight.
+        self._bone_motion_end_factor = float(np.clip(float(bone_motion_end_factor), 0.0, 1.0))
+        self._bone_motion_fade_start = float(np.clip(float(bone_motion_fade_start), 0.0, 1.0))
+        self._fit_step = 0
+        self._bone_motion_rig_cache = None
         self._bone_centers_np = None
         self._bone_expected_weights_np = None
         self._num_bones = 0
@@ -2924,6 +3099,47 @@ class OptimizationWorker(QtCore.QThread):
         self._thickness_margin_source_id = None
         self._flat_weight = flat_weight
         self._flat_min_ratio = flat_min_ratio
+        # Needle limit: longest / median axis.  Capsules are long by design
+        # (segment + radius), so they are exempt.
+        self._elong_weight = max(0.0, float(elongation_weight))
+        self._elong_log_max = float(np.log(max(float(elongation_max_ratio), 1.0)))
+        # Samples on the primitives' own surfaces: penalise the parts that lie
+        # outside the mesh (tips, needles), in addition to the space samples.
+        if float(surface_probe_weight) < 0.0 or float(surface_probe_tol_vox) < 0.0:
+            raise ValueError("surface_probe_weight and surface_probe_tol_vox must be non-negative")
+        self._protrusion_weight = float(surface_probe_weight)
+        self._protrusion_tol_vox = float(surface_probe_tol_vox)
+        self._protrusion_dirs = None
+        self._protrusion_key = None
+        self._protrusion_grid_wp = None
+        # Detail-zone cores this (main) fit must stay out of, beyond the free
+        # seam band: [(frame 4x4 fit -> box, lo, hi, allowance per face (6))].
+        if float(zone_intrusion_weight) < 0.0:
+            raise ValueError("zone_intrusion_weight must be non-negative")
+        self._zone_intrusion_weight = float(zone_intrusion_weight)
+        self._zone_cores_wp = None
+        self._num_zone_cores = 0
+        if zone_cores:
+            frames = np.asarray([np.asarray(c[0], np.float64).reshape(4, 4) for c in zone_cores])
+            self._zone_cores_wp = (
+                wp.array(frames[:, :3, :3].astype(np.float32), dtype=wp.mat33, device=device),
+                wp.array(frames[:, :3, 3].astype(np.float32), dtype=wp.vec3, device=device),
+                wp.array(np.asarray([c[1] for c in zone_cores], np.float32).reshape(-1, 3),
+                         dtype=wp.vec3, device=device),
+                wp.array(np.asarray([c[2] for c in zone_cores], np.float32).reshape(-1, 3),
+                         dtype=wp.vec3, device=device),
+                wp.array(np.asarray([c[3] for c in zone_cores], np.float32).reshape(-1),
+                         dtype=wp.float32, device=device))
+            self._num_zone_cores = len(zone_cores)
+        # Which primitives the cores apply to (None: all, e.g. a main fit).  A
+        # zone's own stub primitives on the forearm must stay out of the hand,
+        # its hand and finger primitives not.
+        self._zone_subject_wp = None
+        if zone_intrusion_mask is not None:
+            mask = np.asarray(zone_intrusion_mask, dtype=bool).reshape(-1)
+            self._zone_subject_wp = wp.array(mask.astype(np.int32), dtype=wp.int32, device=device)
+            if not mask.any():
+                self._zone_cores_wp = None
         # Axis-ratio thresholds for degenerate shapes during SuperFit. Flat
         # collapses are hard-deleted; elongated SQs are routed to splitting.
         self._degenerate_flat_ratio = degenerate_flat_ratio
@@ -3232,6 +3448,276 @@ class OptimizationWorker(QtCore.QThread):
             eps=eps, bend=bend)
         self._last_metric_emit_step = int(step)
         self.ellipsoid_metrics.emit(step, {metric: metrics.get(metric)})
+
+    # ── Motion-consistent bone awareness ────────────────────────────────
+
+    def _bone_motion_rig(self):
+        """Lazily uploaded rig data for the motion term (``None`` when off)."""
+        if self._bone_motion_data is None:
+            return None
+        if self._bone_motion_rig_cache is None:
+            self._bone_motion_rig_cache = bone_motion.BoneMotionRig(
+                self._bone_motion_data, device)
+        return self._bone_motion_rig_cache
+
+    def _bone_motion_shape_kind(self) -> int:
+        if self._superquadric:
+            return (bone_motion.SHAPE_BENT if self._bent
+                    else bone_motion.SHAPE_SUPERQUADRIC)
+        if self._capsule:
+            return bone_motion.SHAPE_CAPSULE
+        return bone_motion.SHAPE_ELLIPSOID
+
+    def _new_bone_motion_field(self):
+        """Fresh per-population state, or ``None`` when the term is inactive."""
+        if self._bone_motion_weight <= 0.0 and self._bone_motion_split_vox <= 0.0:
+            return None
+        rig = self._bone_motion_rig()
+        if rig is None:
+            return None
+        return self._bone_motion_field(rig)
+
+    def _bone_motion_field(self, rig):
+        """A drift field on ``rig`` with this fit's shape kind and drift measure.
+
+        Probes deeper than ``2`` voxels below the skin no longer count as
+        visible for the retreat part of the surface measure.
+        """
+        return bone_motion.BoneMotionField(
+            rig, shape_kind=self._bone_motion_shape_kind(),
+            measure=self._bone_motion_measure,
+            visible_band=2.0 * float(self._dx))
+
+    def _elongation_penalty(self, radii, loss, *, offset: int, count: int) -> None:
+        """Inside the tape: needle penalty for primitives ``[offset, offset+count)``."""
+        if self._elong_weight <= 0.0 or self._capsule or int(count) <= 0:
+            return
+        wp.launch(
+            _elongation_penalty_kernel,
+            dim=int(count),
+            inputs=[radii, loss, int(count), int(offset),
+                    float(self._elong_weight), float(self._elong_log_max)],
+            device=device,
+        )
+
+    def _protrusion_grid(self):
+        """The dense target on the device (re-uploaded when the grid changes).
+
+        Sparse training keeps only sample values on the device; the dense grid
+        it was built from still describes the mesh everywhere.
+        """
+        grid = self._sdf_target_np
+        if grid is None:
+            return None
+        key = (id(grid), tuple(grid.shape), float(self._dx),
+               tuple(np.asarray(self._origin, np.float64).ravel().tolist()))
+        if key != self._protrusion_key:
+            self._protrusion_grid_wp = wp.array(
+                np.ascontiguousarray(grid, dtype=np.float32).reshape(-1),
+                dtype=wp.float32, device=device, requires_grad=False)
+            self._protrusion_key = key
+        return self._protrusion_grid_wp
+
+    def _surface_protrusion_penalty(self, centers, radii, rot_flat, eps, bend,
+                                    loss, *, offset: int, count: int) -> None:
+        """Inside the tape: surface probes of ``[offset, offset+count)`` outside the mesh."""
+        if self._protrusion_weight <= 0.0 or int(count) <= 0:
+            return
+        grid = self._protrusion_grid()
+        if grid is None:
+            return
+        if self._protrusion_dirs is None:
+            self._protrusion_dirs = wp.array(
+                bone_motion._direction_params(bone_motion.PROBE_DIRECTIONS),
+                dtype=wp.vec4, device=device)
+        kind = self._bone_motion_shape_kind()
+        use_eps = int(kind in (bone_motion.SHAPE_SUPERQUADRIC, bone_motion.SHAPE_BENT))
+        use_bend = int(kind == bone_motion.SHAPE_BENT)
+        capsule = int(kind == bone_motion.SHAPE_CAPSULE)
+        num_dirs = int(self._protrusion_dirs.shape[0])
+        nz, ny, nx = (int(v) for v in self._sdf_target_np.shape)
+        dx = float(self._dx)
+        origin = np.asarray(self._origin, np.float32).ravel()
+        coeff = self._protrusion_weight / (float(count) * num_dirs * dx)
+        wp.launch(
+            _surface_protrusion_kernel,
+            dim=int(count) * num_dirs,
+            inputs=[centers, radii, rot_flat, eps, bend, use_eps, use_bend, capsule,
+                    self._protrusion_dirs, num_dirs, int(offset), grid,
+                    wp.vec3(float(origin[0]), float(origin[1]), float(origin[2])), dx,
+                    nx, ny, nz, float(self._protrusion_tol_vox) * dx, float(coeff), loss],
+            device=device,
+        )
+
+    def _zone_intrusion_penalty(self, centers, radii, rot_flat, eps, bend,
+                                loss, *, offset: int, count: int) -> None:
+        """Inside the tape: surface probes of ``[offset, offset+count)`` deep in a zone core."""
+        if (self._zone_intrusion_weight <= 0.0 or self._zone_cores_wp is None
+                or int(count) <= 0):
+            return
+        if self._protrusion_dirs is None:
+            self._protrusion_dirs = wp.array(
+                bone_motion._direction_params(bone_motion.PROBE_DIRECTIONS),
+                dtype=wp.vec4, device=device)
+        kind = self._bone_motion_shape_kind()
+        use_eps = int(kind in (bone_motion.SHAPE_SUPERQUADRIC, bone_motion.SHAPE_BENT))
+        use_bend = int(kind == bone_motion.SHAPE_BENT)
+        capsule = int(kind == bone_motion.SHAPE_CAPSULE)
+        num_dirs = int(self._protrusion_dirs.shape[0])
+        boxes = self._num_zone_cores
+        coeff = self._zone_intrusion_weight / (float(count) * num_dirs * float(self._dx))
+        rot, trans, lo, hi, allow = self._zone_cores_wp
+        subject = self._zone_subject_wp
+        use_subject = int(subject is not None and int(subject.shape[0]) >= int(offset) + int(count))
+        if subject is None or not use_subject:
+            subject = wp.zeros(1, dtype=wp.int32, device=device)
+        wp.launch(
+            _zone_intrusion_kernel,
+            dim=int(count) * num_dirs * boxes,
+            inputs=[centers, radii, rot_flat, eps, bend, use_eps, use_bend, capsule,
+                    self._protrusion_dirs, num_dirs, boxes, int(offset),
+                    rot, trans, lo, hi, allow, subject, use_subject, float(coeff), loss],
+            device=device,
+        )
+
+    def _bone_motion_refresh(self, field, centers, radii, rot_flat, eps, bend,
+                             count, *, force=False):
+        """Outside the tape: skin weights under every probe point."""
+        # The schedule only decreases: once faded out, the lookups are unused.
+        if field is None or self._bone_motion_weight_at(self._fit_step) <= 0.0:
+            return
+        field.refresh(centers, radii, rot_flat, eps, bend, int(count), force=force)
+
+    BONE_MOTION_FADE_SPAN = 0.1     # share of the steps the fade takes
+
+    def _bone_motion_weight_at(self, step: int) -> float:
+        """Drift weight at main-loop ``step`` (see ``bone_motion_end_factor``)."""
+        weight = self._bone_motion_weight
+        end = self._bone_motion_end_factor
+        if end >= 1.0 or weight <= 0.0:
+            return weight
+        t = float(step) / max(1, int(self._num_steps))
+        u = (t - self._bone_motion_fade_start) / self.BONE_MOTION_FADE_SPAN
+        u = min(max(u, 0.0), 1.0)
+        return weight * (end + (1.0 - end) * 0.5 * (1.0 + np.cos(np.pi * u)))
+
+    def _bone_motion_penalty(self, field, centers, radii, rot_flat, eps, bend,
+                             loss, *, offset, count):
+        """Inside the tape: drift penalty for ``[offset, offset+count)``."""
+        if field is None or self._bone_motion_weight <= 0.0:
+            return
+        weight = self._bone_motion_weight_at(self._fit_step)
+        if weight <= 0.0:
+            return
+        dx = float(self._dx)
+        field.launch_penalty(
+            centers, radii, rot_flat, eps, bend, loss,
+            offset=int(offset), count=int(count),
+            weight=weight,
+            tol=self._bone_motion_tol_vox * dx, dx=dx)
+
+    def _detect_joint_straddling(self, centers, radii, rotations, eps=None,
+                                 bend=None) -> tuple[np.ndarray, dict]:
+        """Primitives whose surface drifts off the skin because they span a
+        mobile joint, worst first, with the cut ``(axis, offset)`` for each.
+
+        A primitive qualifies when the mean drift of its worst probe exceeds
+        ``bone_motion_split_vox`` voxels and a mobile joint lies inside its
+        inner cross-section.  Cutting there lets each half follow its own bone.
+        """
+        empty = (np.empty(0, dtype=int), {})
+        if self._bone_motion_split_vox <= 0.0:
+            return empty
+        rig = self._bone_motion_rig()
+        n = len(centers)
+        if rig is None or n == 0:
+            return empty
+        eps_np, bend_np = self._shape_state_np(n, eps, bend)
+        field = self._bone_motion_field(rig)
+        radii_np = np.abs(np.asarray(radii, dtype=np.float32).reshape(n, 3))
+        drift = field.probe_drift(centers, radii_np, rotations, eps_np, bend_np)
+        worst = drift.max(axis=1) / max(float(self._dx), 1.0e-12)
+        min_r = float(self._min_split_radius_vox) * float(self._dx)
+        cuts = {}
+        for i in np.argsort(-worst):
+            if worst[i] <= self._bone_motion_split_vox:
+                break
+            if self._primitive_bound_radius(radii_np[i], bend_np[i]) < min_r:
+                continue
+            matrix = _quat_to_rot_matrix(np.asarray(rotations[i], np.float32))
+            cut = field.joint_split(centers[i], radii_np[i], matrix)
+            if cut is not None:
+                cuts[int(i)] = cut
+        order = np.array(list(cuts.keys()), dtype=int)
+        return order, cuts
+
+    def _merge_straddles_joint(self, i, j, c_m, r_m, q_m, e_m, b_m,
+                               centers, radii, rotations, eps, bend) -> bool:
+        """Veto a merge that would rebuild a primitive spanning a mobile joint.
+
+        Without it, the two halves of a joint split tile a straight limb in the
+        base pose and the next merge pass would fuse them right back.
+        """
+        if self._bone_motion_split_vox <= 0.0:
+            return False
+        rig = self._bone_motion_rig()
+        if rig is None:
+            return False
+        field = self._bone_motion_field(rig)
+        eps_np, bend_np = self._shape_state_np(len(centers), eps, bend)
+        idx = [int(i), int(j)]
+        cc = np.vstack([np.asarray(centers, np.float32)[idx], np.asarray(c_m, np.float32)[None]])
+        rr = np.vstack([np.abs(np.asarray(radii, np.float32))[idx], np.abs(np.asarray(r_m, np.float32))[None]])
+        qq = np.vstack([np.asarray(rotations, np.float32)[idx], np.asarray(q_m, np.float32)[None]])
+        ee = np.vstack([eps_np[idx], np.asarray(e_m, np.float32)[None]])
+        bb = np.vstack([bend_np[idx], np.asarray(b_m, np.float32)[None]])
+        worst = field.probe_drift(cc, rr, qq, ee, bb).max(axis=1) / max(float(self._dx), 1.0e-12)
+        return bool(worst[2] > self._bone_motion_split_vox
+                    and worst[2] > 1.25 * max(float(worst[0]), float(worst[1])))
+
+    def _split_primitive_at(self, c, r, q, eps, bend, axis: int, s: float):
+        """Split perpendicular to local ``axis`` at offset ``s`` from the centre.
+
+        The two children cover the parent's extent ``[-r, s + o]`` and
+        ``[s - o, r]`` along that axis, so the cut lands on the joint instead
+        of the middle.  ``o`` = ``bone_motion_split_overlap`` x the parent's
+        cross-section radius: the ends overlap inside the joint instead of
+        meeting tip to tip, which would pinch the surface there (0 = tile).
+        Bent superquadrics cut along their curved z-axis keep the centred split.
+        """
+        c = np.asarray(c, dtype=np.float32).reshape(3)
+        r = np.abs(np.asarray(r, dtype=np.float32).reshape(3))
+        q = np.asarray(q, dtype=np.float32).reshape(4)
+        axis = int(axis)
+        ra = float(r[axis])
+        min_half = 0.5 * float(self._min_split_radius_vox) * float(self._dx)
+        s = float(np.clip(s, -ra + 2.0 * min_half, ra - 2.0 * min_half)) if ra > 4.0 * min_half else 0.0
+        if (self._bent and axis == 2) or abs(s) < 1.0e-9:
+            return self._split_primitive(c, r, q, eps, bend)
+        e = (self._init_eps(1)[0] if eps is None
+             else np.asarray(eps, dtype=np.float32).reshape(2))
+        b = (self._init_bend(1)[0] if bend is None
+             else np.asarray(bend, dtype=np.float32).reshape(2))
+        direction = _quat_to_rot_matrix(q).astype(np.float32)[:, axis]
+        cross = np.delete(r, axis)
+        overlap = float(self._bone_motion_split_overlap) * float(np.sqrt(cross[0] * cross[1]))
+        o_lo = min(overlap, ra - s)          # child 0 reaches past the cut ...
+        o_hi = min(overlap, ra + s)          # ... and child 1 back over it
+        lo_half, hi_half = 0.5 * (s + o_lo + ra), 0.5 * (ra - s + o_hi)
+        child_c = np.stack([
+            c + direction * (0.5 * (s + o_lo - ra)),
+            c + direction * (0.5 * (s - o_hi + ra)),
+        ]).astype(np.float32)
+        child_r = np.repeat(r[None, :], 2, axis=0).astype(np.float32)
+        child_r[0, axis] = lo_half
+        child_r[1, axis] = hi_half
+        child_q = np.repeat(q[None, :], 2, axis=0).astype(np.float32)
+        child_e = np.repeat(e[None, :], 2, axis=0).astype(np.float32)
+        child_b = np.repeat(b[None, :], 2, axis=0).astype(np.float32)
+        rz = np.maximum(child_r[:, 2:3], 1.0e-8)
+        child_b = np.clip(child_b * rz, -self._bend_kappa_max,
+                          self._bend_kappa_max) / rz
+        return child_c, child_r, child_q, child_e, child_b
 
     def _bone_assignments_np(self, centers: np.ndarray) -> np.ndarray | None:
         """Assign each ellipsoid to the nearest bind-pose bone centre."""
@@ -7074,6 +7560,10 @@ class OptimizationWorker(QtCore.QThread):
                     c_m[None, :], r_m[None, :], q_m[None, :],
                     e_m[None, :], b_m[None, :], eps=eps, bend=bend):
                 continue
+            if self._merge_straddles_joint(
+                    i, j, c_m, r_m, q_m, e_m, b_m,
+                    centers, radii, rotations, eps, bend):
+                continue
             consumed.add(i)
             consumed.add(j)
             merged_c.append(c_m)
@@ -7237,6 +7727,36 @@ class OptimizationWorker(QtCore.QThread):
         flat, spiky = self._degenerate_axis_flags(radii)
         return np.where(flat | spiky)[0]
 
+    def _removable_primitives(
+        self, centers, radii, rotations, candidates, eps=None, bend=None,
+    ) -> np.ndarray:
+        """The subset of ``candidates`` that can be deleted without harm.
+
+        Candidates are tested smallest-volume-first against the survivors
+        (as in :meth:`_detect_redundant_ellipsoids`), so of two overlapping
+        candidates at most the redundant one goes.  A candidate stays when
+        its removal worsens the critical local samples it covers
+        (:meth:`_critical_replacement_worse`).  A collapsed sliver covers no
+        grid sample and is always removable.
+        """
+        candidates = np.asarray(candidates, dtype=int).reshape(-1)
+        if candidates.size == 0:
+            return candidates
+        eps, bend = self._shape_state_np(len(centers), eps, bend)
+        vols = self._primitive_volume_proxies(radii[candidates], eps[candidates])
+        alive = np.ones(len(centers), dtype=bool)
+        removed = []
+        for i in candidates[np.argsort(vols, kind="stable")]:
+            rows = np.flatnonzero(alive)
+            if self._critical_replacement_worse(
+                    centers[rows], radii[rows], rotations[rows],
+                    np.flatnonzero(rows == int(i)),
+                    eps=eps[rows], bend=bend[rows]):
+                continue
+            alive[int(i)] = False
+            removed.append(int(i))
+        return np.sort(np.asarray(removed, dtype=int))
+
     def _degenerate_axis_flags(
         self, radii: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray]:
@@ -7285,9 +7805,8 @@ class OptimizationWorker(QtCore.QThread):
         self._ensure_thickness_wp(total)
         wp_target_normals = None
         if self._normal_loss_weight > 0.0:
-            wp_target_normals = wp.array(
-                sdf_grid_normals(self._sdf_target_np, float(dx)).reshape(-1, 3),
-                dtype=wp.vec3, device=device, requires_grad=False)
+            wp_target_normals = sdf_grid_normals_wp(
+                self._sdf_target_np, float(dx), device=device)
         num_e = len(centers)
         eps, bend = self._shape_state_np(num_e, eps, bend)
         n_active = num_e - offset
@@ -7335,6 +7854,7 @@ class OptimizationWorker(QtCore.QThread):
         shape_offset = offset * 2
         report_every = max(1, self._local_steps // 20)
         normal_weight = self._normal_weight_at(gstep, dx=float(dx))
+        motion_field = self._new_bone_motion_field()
 
         for li in range(self._local_steps):
             if self._stop_flag:
@@ -7344,6 +7864,9 @@ class OptimizationWorker(QtCore.QThread):
             lr = float(lr_peak * anneal)
             batch = self._rng.choice(pool_flat, size=bs, replace=True).astype(np.int32)
             wp_indices.assign(np.ascontiguousarray(batch))
+            self._bone_motion_refresh(
+                motion_field, pred_centers, pred_radii, pred_rot_flat,
+                pred_eps, pred_bend, num_e, force=(li == 0))
 
             tape = wp.Tape()
             with tape:
@@ -7436,6 +7959,16 @@ class OptimizationWorker(QtCore.QThread):
                                 float(self._flat_weight), float(self._flat_min_ratio)],
                         device=device,
                     )
+                self._elongation_penalty(pred_radii, loss, offset=offset, count=n_active)
+                self._bone_motion_penalty(
+                    motion_field, pred_centers, pred_radii, pred_rot_flat,
+                    pred_eps, pred_bend, loss, offset=offset, count=n_active)
+                self._surface_protrusion_penalty(
+                    pred_centers, pred_radii, pred_rot_flat,
+                    pred_eps, pred_bend, loss, offset=offset, count=n_active)
+                self._zone_intrusion_penalty(
+                    pred_centers, pred_radii, pred_rot_flat,
+                    pred_eps, pred_bend, loss, offset=offset, count=n_active)
 
             tape.backward(loss)
 
@@ -8424,6 +8957,9 @@ class OptimizationWorker(QtCore.QThread):
             steps_this_cycle = cycle_steps[cycle]
             report_every = max(1, steps_this_cycle // 3)
             executed_steps = 0
+            if 'motion_field' not in state:
+                state['motion_field'] = self._new_bone_motion_field()
+            motion_field = state['motion_field']
 
             for li in range(steps_this_cycle):
                 if self._stop_flag:
@@ -8438,6 +8974,9 @@ class OptimizationWorker(QtCore.QThread):
                 step_lr = float(lr0 * anneal)
                 batch = local_sampler.next_batch()
                 wp_indices.assign(np.ascontiguousarray(batch))
+                self._bone_motion_refresh(
+                    motion_field, pred_centers, pred_radii, pred_rot_flat,
+                    pred_eps, pred_bend, num_e, force=(li == 0))
 
                 tape = wp.Tape()
                 with tape:
@@ -8523,6 +9062,16 @@ class OptimizationWorker(QtCore.QThread):
                             inputs=[pred_radii, loss, n_train, offset,
                                     float(self._flat_weight), float(self._flat_min_ratio)],
                             device=device)
+                    self._elongation_penalty(pred_radii, loss, offset=offset, count=n_train)
+                    self._bone_motion_penalty(
+                        motion_field, pred_centers, pred_radii, pred_rot_flat,
+                        pred_eps, pred_bend, loss, offset=offset, count=n_train)
+                    self._surface_protrusion_penalty(
+                        pred_centers, pred_radii, pred_rot_flat,
+                        pred_eps, pred_bend, loss, offset=offset, count=n_train)
+                    self._zone_intrusion_penalty(
+                        pred_centers, pred_radii, pred_rot_flat,
+                        pred_eps, pred_bend, loss, offset=offset, count=n_train)
 
                 tape.backward(loss)
 
@@ -8883,6 +9432,11 @@ class OptimizationWorker(QtCore.QThread):
             deg_idx = self._detect_degenerate_ellipsoids(radii)
         else:
             deg_idx = np.empty(0, dtype=int)
+        # An extreme axis ratio alone does not make a primitive useless: with
+        # few primitives a whole limb is one needle and a thin wall one disk.
+        # Delete only the shapes whose removal leaves the local fit intact.
+        deg_idx = self._removable_primitives(
+            centers, radii, rotations, deg_idx, eps, bend)
         # Never wipe the whole population in one round (safety against a bad fit
         # transiently making everything degenerate).
         if 0 < len(deg_idx) < len(centers):
@@ -8993,12 +9547,20 @@ class OptimizationWorker(QtCore.QThread):
         #    *protrudes* past the surface.  Elongated SQs go first so the spike
         #    threshold repairs them instead of deleting useful thin coverage.
         targets, seen = [], set()
+        joint_cuts: dict = {}
         if self._split_enabled:
+            # Bone-aware: primitives spanning a mobile joint are cut at that
+            # joint first, so each half can follow its own bone.
+            joint_order, joint_cuts = (
+                self._detect_joint_straddling(
+                    centers, radii, rotations, eps, bend)
+                if budget > 0 else (np.empty(0, dtype=int), {}))
             elongated = self._detect_elongated_superquadrics(radii)
             bridge = viz_bridge           # reuse the analysis-snapshot detections
             protr = viz_protr
             cap_over = int(min(self._split_per_round, budget))
-            for v in list(elongated) + list(bridge) + list(protr):
+            for v in (list(joint_order) + list(elongated) + list(bridge)
+                      + list(protr)):
                 v = int(v)
                 if v not in seen and len(targets) < cap_over:
                     if not self._reserve_split_bone_capacity(
@@ -9086,8 +9648,14 @@ class OptimizationWorker(QtCore.QThread):
         child_c, child_r, child_q, child_e, child_b, pools = [], [], [], [], [], []
         region_sites = []   # (center_world, half_extent) per maintained region
         for i in split_idx:
-            cc, cr, cq, ce, cb = self._split_primitive(
-                centers[i], radii[i], rotations[i], eps[i], bend[i])
+            cut = joint_cuts.get(int(i))
+            if cut is not None:
+                cc, cr, cq, ce, cb = self._split_primitive_at(
+                    centers[i], radii[i], rotations[i], eps[i], bend[i],
+                    cut[0], cut[1])
+            else:
+                cc, cr, cq, ce, cb = self._split_primitive(
+                    centers[i], radii[i], rotations[i], eps[i], bend[i])
             child_c.append(cc); child_r.append(cr); child_q.append(cq)
             child_e.append(ce)
             child_b.append(cb)
@@ -9416,9 +9984,8 @@ class OptimizationWorker(QtCore.QThread):
         self._ensure_thickness_wp(total)
         wp_target_normals = None
         if self._normal_loss_weight > 0.0:
-            wp_target_normals = wp.array(
-                sdf_grid_normals(self._sdf_target_np, float(dx)).reshape(-1, 3),
-                dtype=wp.vec3, device=device, requires_grad=False)
+            wp_target_normals = sdf_grid_normals_wp(
+                self._sdf_target_np, float(dx), device=device)
         num_e = self._num_ellipsoids
         bs = self._batch_size
 
@@ -9457,10 +10024,13 @@ class OptimizationWorker(QtCore.QThread):
         wp_origin = wp.vec3(float(origin[0]), float(origin[1]), float(origin[2]))
         lr = 0.01
         report_loss = wp.zeros(1, dtype=wp.float32, device=device)
+        motion_field = self._new_bone_motion_field()
+        motion_force = True
 
         for step in range(self._num_steps):
             if self._stop_flag:
                 break
+            self._fit_step = step
 
             # Maintenance must see the shape state produced by the previous raw
             # update, even on steps where no progress frame was emitted.
@@ -9471,6 +10041,7 @@ class OptimizationWorker(QtCore.QThread):
                 step, pred_centers, pred_radii, pred_rot_flat,
                 pred_eps, pred_bend)
             if result is not None:
+                motion_force = True
                 c_np, r_np, q_np, eps_np, bend_np = result
                 r_np, q_np = self._project_isotropic_np(r_np, q_np)   # sphere
                 r_np = self._project_capsule_np(r_np)
@@ -9496,6 +10067,10 @@ class OptimizationWorker(QtCore.QThread):
                 loss          = buf['loss']
                 wp_indices    = buf['wp_indices']
 
+            self._bone_motion_refresh(
+                motion_field, pred_centers, pred_radii, pred_rot_flat,
+                pred_eps, pred_bend, num_e, force=motion_force)
+            motion_force = False
             wp_indices.assign(sampler.next_batch())
             normal_weight = self._normal_weight_at(step, dx=float(dx))
             report_due = (step % self._report_every == 0)
@@ -9596,6 +10171,16 @@ class OptimizationWorker(QtCore.QThread):
                                 float(self._flat_weight), float(self._flat_min_ratio)],
                         device=device,
                     )
+                self._elongation_penalty(pred_radii, loss, offset=0, count=num_e)
+                self._bone_motion_penalty(
+                    motion_field, pred_centers, pred_radii, pred_rot_flat,
+                    pred_eps, pred_bend, loss, offset=0, count=num_e)
+                self._surface_protrusion_penalty(
+                    pred_centers, pred_radii, pred_rot_flat,
+                    pred_eps, pred_bend, loss, offset=0, count=num_e)
+                self._zone_intrusion_penalty(
+                    pred_centers, pred_radii, pred_rot_flat,
+                    pred_eps, pred_bend, loss, offset=0, count=num_e)
 
             if report_due:
                 self._fill_report_loss(
@@ -9731,11 +10316,8 @@ class OptimizationWorker(QtCore.QThread):
         elif use_sample_targets:
             wp_target_normals = uploaded_samples.normals
         else:
-            dense_target_normals = sdf_grid_normals(
-                self._sdf_target_np, float(dx)).reshape(-1, 3)
-            wp_target_normals = wp.array(
-                dense_target_normals,
-                dtype=wp.vec3, device=device, requires_grad=False)
+            wp_target_normals = sdf_grid_normals_wp(
+                self._sdf_target_np, float(dx), device=device)
         num_e = self._num_ellipsoids
         bs = self._batch_size
 
@@ -9915,15 +10497,14 @@ class OptimizationWorker(QtCore.QThread):
         _c_hi_np = (origin.astype(np.float32)
                     + np.array([self._nx, self._ny, self._nz], np.float32) * dx + _pad)
 
-        # Bone-awareness: upload bone centres once (bind-pose, fixed during fit)
-        # and a per-ellipsoid soft-count buffer (resized on maintenance).
-        wp_bone_centers = None
-        bone_soft_count = None
-        if self._bone_aware and self._num_bones > 0:
-            wp_bone_centers = wp.array(
-                self._bone_centers_np, dtype=wp.vec3, device=device)
-            bone_soft_count = wp.zeros(
-                num_e, dtype=wp.float32, device=device, requires_grad=True)
+        # Bone-awareness: per-population state for the motion-drift term
+        # (rebuilt whenever maintenance replaces the population buffers).
+        motion_field = self._new_bone_motion_field()
+        motion_force = True
+        frozen_wp = (wp.array(self._frozen_np, dtype=wp.int32, device=device)
+                     if self._frozen_np is not None and len(self._frozen_np) == num_e
+                     else None)
+        shape_rows = int(self._sq_eps_mode != "shared")
 
         # Radii are trained in LOG space: scale-invariant, always-positive
         # updates.  The world radii the kernels need are derived in-tape via
@@ -10085,6 +10666,7 @@ class OptimizationWorker(QtCore.QThread):
         for step in range(self._num_steps):
             if self._stop_flag:
                 break
+            self._fit_step = step
 
             lr = self._lr_at(step)
 
@@ -10302,10 +10884,15 @@ class OptimizationWorker(QtCore.QThread):
                     (bs, num_e + 1), dtype=wp.float32, device=device,
                     requires_grad=True)
 
-                if bone_soft_count is not None:
-                    bone_soft_count = wp.zeros(
-                        num_e, dtype=wp.float32, device=device, requires_grad=True)
+                motion_force = True
+                frozen_wp = None          # rows changed: the mask no longer applies
 
+            # Skin weights under the primitive probes (constants for the
+            # gradient); attachments are re-voted after maintenance.
+            self._bone_motion_refresh(
+                motion_field, fit_centers, pred_radii, fit_rot_flat,
+                pred_eps, pred_bend, num_e, force=motion_force)
+            motion_force = False
             wp_indices.assign(sampler.next_batch())
             normal_weight = self._normal_weight_at(step, dx=float(dx))
             report_due = (step % self._report_every == 0)
@@ -10543,6 +11130,7 @@ class OptimizationWorker(QtCore.QThread):
                                 float(self._flat_weight), float(self._flat_min_ratio)],
                         device=device,
                     )
+                self._elongation_penalty(pred_radii, loss, offset=0, count=num_e)
                 if self._containment_weight > 0.0 and not use_sample_targets:
                     wp.launch(
                         _containment_penalty_kernel,
@@ -10552,24 +11140,15 @@ class OptimizationWorker(QtCore.QThread):
                                 float(self._containment_weight)],
                         device=device,
                     )
-                if wp_bone_centers is not None and self._bone_span_weight > 0.0:
-                    bone_soft_count.zero_()
-                    wp.launch(
-                        _bone_membership_kernel,
-                        dim=num_e * self._num_bones,
-                        inputs=[fit_centers, pred_radii, fit_rot_flat,
-                                wp_bone_centers, self._num_bones,
-                                float(self._bone_span_soft), bone_soft_count],
-                        device=device,
-                    )
-                    wp.launch(
-                        _bone_penalty_kernel,
-                        dim=num_e,
-                        inputs=[bone_soft_count, loss, num_e,
-                                float(self._bone_span_weight),
-                                float(self._bone_span_tol)],
-                        device=device,
-                    )
+                self._bone_motion_penalty(
+                    motion_field, fit_centers, pred_radii, fit_rot_flat,
+                    pred_eps, pred_bend, loss, offset=0, count=num_e)
+                self._surface_protrusion_penalty(
+                    fit_centers, pred_radii, fit_rot_flat,
+                    pred_eps, pred_bend, loss, offset=0, count=num_e)
+                self._zone_intrusion_penalty(
+                    fit_centers, pred_radii, fit_rot_flat,
+                    pred_eps, pred_bend, loss, offset=0, count=num_e)
 
                 if (parameter_anchor_wp is not None
                         and any(weight > 0.0 for weight in self._parameter_regularization)):
@@ -10603,6 +11182,12 @@ class OptimizationWorker(QtCore.QThread):
                     target_normals=wp_target_normals, sdf_target=sdf_target,
                     indices=wp_indices, batch_size=bs)
             tape.backward(loss)
+            if frozen_wp is not None:
+                wp.launch(_zero_frozen_gradients, dim=num_e,
+                          inputs=[frozen_wp, pred_centers.grad, pred_log_radii.grad,
+                                  pred_rot_flat.grad, pred_eps_raw.grad,
+                                  pred_bend_raw.grad, shape_rows],
+                          device=device)
             # Per-group learning rates (centres / log-radii / rotation).
             opt_c.lr = lr * self._lr_mult_centers
             opt_r.lr = lr * self._lr_mult_radii

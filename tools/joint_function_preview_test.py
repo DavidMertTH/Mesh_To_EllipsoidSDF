@@ -1,6 +1,7 @@
 """Joint functions, live pose error and the animation preview."""
 from __future__ import annotations
 
+import dataclasses
 import os
 from pathlib import Path
 import sys
@@ -70,16 +71,57 @@ class JointFunctionModelTest(unittest.TestCase):
             self.assertAlmostEqual(delta[3], target(angle), delta=2e-3)
             self.assertAlmostEqual(delta[4], -target(angle) / 2, delta=2e-3)
         self.assertGreater(model.explained_variance, .99)
-        self.assertEqual(model.coefficient_count, 13 * 4)  # 4 outputs move: 2 radii, rotation, exponent
+        # 4 outputs move (2 radii, rotation, exponent): 13 features + 1 bias each
+        self.assertEqual(model.coefficient_count, 14 * 4)
 
-    def test_bind_pose_reproduces_the_base_exactly(self):
+    def test_bind_pose_reproduces_the_base_when_keys_have_no_offset(self):
         model = JointFunctionModel(self.rig.skeleton, self.library)
         local = model.evaluate(Pose.t_pose())
         base = self.library.base
-        np.testing.assert_allclose(local.local_radii, base.local_radii, rtol=1e-6)
-        np.testing.assert_allclose(local.local_centers, base.local_centers, atol=1e-7)
-        np.testing.assert_allclose(local.shape_exponents, base.shape_exponents, rtol=1e-6)
-        np.testing.assert_allclose(np.abs(local.local_rotations), np.abs(base.local_rotations), atol=1e-6)
+        np.testing.assert_allclose(local.local_radii, base.local_radii, rtol=1e-5)
+        np.testing.assert_allclose(local.local_centers, base.local_centers, atol=1e-6)
+        np.testing.assert_allclose(local.shape_exponents, base.shape_exponents, rtol=1e-5)
+        np.testing.assert_allclose(np.abs(local.local_rotations), np.abs(base.local_rotations), atol=1e-5)
+
+    def test_constant_key_offset_is_carried_by_the_bias(self):
+        # Pose fits seeded from a neutral refit share one offset from the base,
+        # which no joint feature (all zero at bind) can express.
+        library = polynomial_library(self.rig)
+        for key in library.keys:
+            key.delta_log_radii = key.delta_log_radii + np.array([[0, 0, .3]], np.float32)
+        model = JointFunctionModel(self.rig.skeleton, library)
+        for angle in (-40, 0, 33, 62):
+            delta = model.deltas(hinge_pose(self.rig, angle))[0]
+            self.assertAlmostEqual(delta[5], .3, delta=2e-3)
+            self.assertAlmostEqual(delta[3], target(angle), delta=2e-3)
+
+    def test_outputs_that_only_fit_noise_are_switched_off(self):
+        library = polynomial_library(self.rig)
+        noise = np.random.default_rng(4).normal(0, .2, len(library.keys))
+        for key, value in zip(library.keys, noise):
+            key.delta_log_radii = key.delta_log_radii + np.array([[0, 0, value]], np.float32)
+        model = JointFunctionModel(self.rig.skeleton, library)
+        self.assertGreaterEqual(model.gated_outputs, 1)
+        self.assertEqual(model.deltas(hinge_pose(self.rig, 33))[0, 5], 0)
+        self.assertAlmostEqual(model.deltas(hinge_pose(self.rig, 33))[0, 3], target(33), delta=2e-3)
+
+    def test_geometry_gate_switches_off_primitives_that_worsen_the_fit(self):
+        library = polynomial_library(self.rig)
+        for key in library.keys:                      # every key blows the primitive up
+            key.delta_log_radii = np.full((1, 3), 1.5, np.float32)
+        model = JointFunctionModel(self.rig.skeleton, library)
+        poses = [hinge_pose(self.rig, a) for a in (-30, 20, 60)]
+        self.assertEqual(model.gate_by_geometry(self.rig, poses=poses), 1)
+        self.assertTrue(model.disabled[0])
+        np.testing.assert_allclose(model.deltas(poses[1]), 0)
+        self.assertIn("primitives off", model.summary())
+
+    def test_geometry_gate_keeps_primitives_that_improve_the_fit(self):
+        model = JointFunctionModel(self.rig.skeleton, self.library)
+        poses = [hinge_pose(self.rig, a) for a in (-30, 20, 60)]
+        meter = SurfaceErrorMeter(self.rig, self.library.base)
+        effect = sum(meter.primitive_effect(p, self.library.base, model.evaluate(p)) for p in poses)
+        self.assertEqual(model.gate_by_geometry(self.rig, poses=poses), int(np.sum(effect > 0)))
 
     def test_matches_the_morph_key_at_a_trained_pose(self):
         model = JointFunctionModel(self.rig.skeleton, self.library)
@@ -125,6 +167,32 @@ class SurfaceErrorTest(unittest.TestCase):
         self.assertAlmostEqual(error.mean_percent, float(exact.mean()) / meter.height * 100, places=4)
         both = meter.measure_many(pose, {"a": library.base, "b": library.base})
         self.assertEqual(both["a"], both["b"])
+        self.assertEqual(error.buried_share, 0.0)
+
+    def test_meter_leaves_buried_skin_out(self):
+        rig = make_rig()
+        library = make_library(rig)
+        meter = SurfaceErrorMeter(rig, library.base)
+        self.assertTrue(meter.visible(None).all(), "no skin is buried at rest")
+        pose = hinge_pose(rig, 35)
+        everything = SurfaceErrorMeter(rig, library.base, skip_buried=False).measure(pose, library.base)
+        keep = np.ones(len(meter._sample), bool)
+        keep[::3] = False
+        meter.visible = lambda _pose: keep.copy()
+        error = meter.measure(pose, library.base)
+        vertices = meter.posed_vertices(pose)
+        c, r, q = BoneEllipsoidMapper(rig.skeleton).local_to_world_np(library.base, pose)
+        exact = np.abs(signed_distance_batch(c, r, q, library.base.shape_exponents, vertices).min(0))
+        self.assertAlmostEqual(error.mean_absolute, float(exact[keep].mean()), places=5)
+        self.assertAlmostEqual(everything.mean_absolute, float(exact.mean()), places=5)
+        self.assertAlmostEqual(error.buried_share, 1 - keep.mean())
+        grown = dataclasses.replace(library.base, local_radii=library.base.local_radii * 1.3)
+        effect = meter.primitive_effect(pose, library.base, grown)
+        meter.visible = lambda _pose: np.zeros(len(keep), bool)
+        np.testing.assert_array_equal(meter.primitive_effect(pose, library.base, grown), 0)
+        self.assertGreater(float(np.abs(effect).sum()), 0)
+        self.assertFalse(meter.matches(rig, library.base, skip_buried=False))
+        self.assertTrue(meter.matches(rig, library.base, skip_buried=True))
 
 
 class RigWorldTransformTest(unittest.TestCase):
@@ -238,6 +306,33 @@ class AnimationPanelTest(unittest.TestCase):
         self.panel.set_joint_rotation(1, 2, 10)
         self.assertFalse(self.panel.animation_active)
 
+    def test_show_choice_mirrors_the_morph_fit_controls(self):
+        show = self.panel._cmb_anim_show
+        self.assertEqual([show.itemData(i) for i in range(show.count())], ["keys", "function", "none"])
+        self.assertTrue(show.isEnabled())                       # rig loaded
+        self.assertEqual(self.panel.morph_display, "keys")
+        self.panel.set_morph_display("none")
+        self.assertFalse(self.panel.morph_preview_enabled)
+        self.panel.set_morph_display("function")
+        self.assertTrue(self.panel.morph_preview_enabled)
+        self.assertEqual(self.panel.morph_model, "function")
+        # ... and the other way round, from the Morph fit group
+        self.panel._chk_morph_preview.setChecked(False)
+        self.assertEqual(show.currentData(), "none")
+        self.panel._chk_morph_preview.setChecked(True)
+        self.panel._cmb_morph_model.setCurrentIndex(self.panel._cmb_morph_model.findData("keys"))
+        self.assertEqual(show.currentData(), "keys")
+
+    def test_switching_while_playing_keeps_the_clip_running(self):
+        changes = []
+        self.panel.morphPreviewChanged.connect(lambda *a: changes.append(self.panel.morph_display))
+        self.assertTrue(self.panel.play_animation())
+        for display in ("function", "none", "keys"):
+            self.panel.set_morph_display(display)
+            self.assertTrue(self.panel.animation_playing)
+            self.assertEqual(changes[-1], display)
+        self.assertEqual(self.states, [True])
+
     def test_model_and_speed_are_persisted_settings(self):
         keys = [key for key, _widget, _kind in self.panel.pose_tool_setting_specs()]
         self.assertIn("morph_model", keys)
@@ -282,6 +377,21 @@ class LivePreviewIntegrationTest(unittest.TestCase):
         self.assertTrue(all(np.isfinite(e.mean_percent) for e in errors.values()))
         self.assertIn("Joint functions:", self.panel._lbl_function.text())
         self.assertEqual(self.host._morph_error._counts["function"], 1)
+
+    def test_show_choice_drives_the_animation_frame(self):
+        self.panel._cmb_clip.setCurrentIndex(self.panel._cmb_clip.findData("mesh"))
+        self.panel._slider_anim.setValue(1000)                  # paused animation frame
+        pose = self.panel.current_pose
+        self.assertTrue(self.panel.animation_active)
+        shown = {}
+        for display in ("none", "function", "keys"):
+            self.panel.set_morph_display(display)
+            MainWindow._render_pose_morph(self.host, pose)
+            shown[display] = self.host.draws[-1][1].copy()
+            self.assertEqual(self.host._morph_error._active, display)
+        np.testing.assert_allclose(shown["none"], self.library.base.local_radii, atol=1e-6)
+        model = JointFunctionModel(self.rig.skeleton, self.library)
+        np.testing.assert_allclose(shown["function"], model.evaluate(pose).local_radii, atol=1e-5)
 
     def test_too_few_keys_fall_back_to_the_key_blend(self):
         library = make_library(self.rig)

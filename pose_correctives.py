@@ -15,11 +15,15 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
 from PySide6 import QtCore
 
+import detail_zone_pose as dzp
+import detail_zone_stitch as dzs
+from detail_zone_stage import elongation_cap as dzstage_elongation_cap
 from bone_ellipsoid_mapper import BoneEllipsoidMapper, BoneLocalEllipsoids
 from ellipsoid import SDF_MERTSTEIN, best_device
 from optimization import OptimizationWorker
@@ -348,6 +352,24 @@ def corrective_from_optimized_local(
     )
 
 
+def _subset_local(local: BoneLocalEllipsoids, idx: np.ndarray) -> BoneLocalEllipsoids:
+    """The primitives ``idx`` of a bone-local set (same order)."""
+    idx = np.asarray(idx, dtype=np.int64)
+
+    def pick(array):
+        return None if array is None else np.asarray(array)[idx].copy()
+    return BoneLocalEllipsoids(
+        local_centers=pick(local.local_centers),
+        local_radii=pick(local.local_radii),
+        local_rotations=pick(local.local_rotations),
+        bone_assignments=pick(local.bone_assignments),
+        attachment_joints=pick(local.attachment_joints),
+        attachment_weights=pick(local.attachment_weights),
+        primitive_type=local.primitive_type,
+        shape_exponents=pick(local.shape_exponents),
+    )
+
+
 def _most_similar_fitted(
     skeleton: Skeleton,
     pose: Pose,
@@ -377,6 +399,26 @@ def _most_similar_fitted(
     tied = local <= np.min(local, axis=0, keepdims=True) + 1.0e-6
     closest = np.argmin(np.where(tied, overall[:, None], np.inf), axis=0)
     return np.where(tied[0], 0, closest)
+
+
+def _zone_sources(raw_distances: np.ndarray, zone_bones: dict,
+                  tolerance: float = 1.0e-6) -> dict[int, int]:
+    """Per detail zone, the most recent fitted pose with the same zone shape.
+
+    ``raw_distances[k, b]`` is the joint-local rotation distance of bone ``b``
+    between the current pose and fitted pose ``k``; ``zone_bones`` lists the
+    joints that shape each zone.  Zones without a match are left out.
+    """
+    raw = np.asarray(raw_distances, dtype=np.float64)
+    out = {}
+    for zone, bones in zone_bones.items():
+        bones = np.asarray(bones, dtype=np.int64)
+        same = (raw[:, bones].max(axis=1) <= tolerance if len(bones)
+                else np.ones(len(raw), dtype=bool))
+        hits = np.flatnonzero(same)
+        if len(hits):
+            out[int(zone)] = int(hits[-1])
+    return out
 
 
 def _gather_local_seed(
@@ -439,9 +481,31 @@ class PoseCorrectiveWorker(QtCore.QThread):
         context_depth: int = 1,
         context_falloff: float = 0.35,
         device: str | None = None,
+        detail_zones: "dzp.ZoneRecord | None" = None,
+        seam_stitch_steps: int = 0,
+        reuse_unchanged_zones: bool = True,
+        neutral_reference: bool = True,
         parent: QtCore.QObject | None = None,
     ) -> None:
         super().__init__(parent)
+        # Detail zones of the base fit: fingers/toes are refitted per pose on
+        # their own fine grid, the rest with those zones carved out, then the
+        # seams between them are refitted (``seam_stitch_steps``, 0 = off).
+        self._detail_zones = detail_zones
+        self._seam_stitch_steps = max(0, int(seam_stitch_steps or 0))
+        # A zone whose own joints (wrist, fingers, toes) did not move against
+        # an already fitted pose has exactly that pose's target; its fit (and,
+        # when the neighbouring primitives did not move either, its seam) is
+        # copied instead of recomputed.
+        self._reuse_unchanged_zones = bool(reuse_unchanged_zones)
+        self.reused_zone_fits = 0
+        self.reused_seams = 0
+        # Refit the base pose with this pipeline first and seed ties from it
+        # (see _run_all); zone primitives owned by a seam are frozen in the
+        # zone fits (see _seam_owned).
+        self._neutral_reference = bool(neutral_reference)
+        self.neutral_reference: BoneLocalEllipsoids | None = None
+        self.frozen_seam_primitives = 0
         self._rigged_mesh = rigged_mesh
         self._mapper = mapper
         self._base = base
@@ -505,6 +569,21 @@ class PoseCorrectiveWorker(QtCore.QThread):
         fitted_poses: list[Pose | None] = [self._base_fit_pose]
         fitted_locals: list[BoneLocalEllipsoids] = [self._base]
         total = len(self._poses)
+        run = self._run_state(rm)
+        if run.reuse:
+            run.fitted_rotations.append(run.pose_rotations(skeleton, self._base_fit_pose))
+        reference = None
+        if self._neutral_reference and self._target_vertices is None and total > 0:
+            # The base fit optimised another objective (its own sampling, local
+            # fits, zone crops).  Refit the base pose once with this pipeline:
+            # ties then seed from that neutral state instead of the raw base,
+            # so no pose has to re-converge from it and keys of poses that
+            # share a primitive's context start from the same state.
+            reference, _loss, _rot = self._fit_pose(
+                -1, self._base_fit_pose, "neutral reference", run,
+                fitted_poses, fitted_locals)
+            fitted_locals[0] = reference
+            self.neutral_reference = reference
         for idx, pose in enumerate(self._poses):
             if self._stop:
                 raise _PoseCorrectiveCanceled(
@@ -521,6 +600,8 @@ class PoseCorrectiveWorker(QtCore.QThread):
                 # The native sweep starts with the already fitted bind pose.
                 # Preserve its neutral key and timeline index, then move straight
                 # to the first deformed target instead of fitting it all again.
+                # The key stays exactly zero (the runtime shows the base at the
+                # bind pose); a neutral reference only seeds the next fits.
                 neutral = corrective_from_optimized_local(
                     self._base, self._base, pose_name, 0.0, pose=pose)
                 # q^-1 * q can round to ~1e-18; the neutral key is exact.
@@ -529,27 +610,108 @@ class PoseCorrectiveWorker(QtCore.QThread):
                 self.pose_finished.emit(idx, pose_name, 0.0)
                 continue
             self.pose_started.emit(idx, total, pose_name)
-
-            if (self._target_vertices is not None
-                    and idx < len(self._target_vertices)):
-                deformed = np.asarray(self._target_vertices[idx],
-                                      dtype=np.float32)
-            else:
-                skin_mats = skeleton.compute_skin_matrices(pose)
-                deformed = deform_mesh(
-                    rm.vertices, rm.skin_joints, rm.skin_weights, skin_mats,
-                    device=self._device,
-                )
-            sources = _most_similar_fitted(
-                skeleton, pose, fitted_poses, self._base.bone_assignments,
-                self._context_depth, self._context_falloff)
-            initial_local = _gather_local_seed(self._base, fitted_locals, sources)
-            self._apply_refit_locks(initial_local)
-            parameter_linear, parameter_offset, parameter_rotation_prefix = (
-                self._mapper.local_to_world_parameter_transform(self._base, pose=pose)
+            optimized, loss, current_rot = self._fit_pose(
+                idx, pose, pose_name, run, fitted_poses, fitted_locals)
+            key = corrective_from_optimized_local(
+                self._base,
+                optimized,
+                pose_name,
+                float(loss),
+                pose=pose,
             )
-            start_c, start_r, start_q = self._mapper.local_to_world_np(
-                initial_local, pose=pose)
+            if not self._fit_kwargs.get("optimize_rotations", True):
+                key.delta_rotations[:] = np.array([0, 0, 0, 1], dtype=np.float32)
+            keys.append(key)
+            fitted_poses.append(pose)
+            fitted_locals.append(optimized)
+            if run.reuse:
+                run.fitted_rotations.append(current_rot)
+            self.pose_finished.emit(idx, pose_name, float(loss))
+
+        if total > 0 and not keys:
+            raise RuntimeError(
+                f"pose corrective training produced 0 keys before pose 0 "
+                f"finished (poses={total}, stop={self._stop}, "
+                f"reason={self._stop_reason or 'none'})")
+        return PoseCorrectiveLibrary(
+            base=self._base,
+            keys=keys,
+            base_pose=self._base_pose,
+        )
+
+    def _run_state(self, rm) -> SimpleNamespace:
+        """Per-run constants: detail zones and the zone-reuse bookkeeping."""
+        zones = self._detail_zones_for_run(rm)
+        reuse = (zones is not None and self._reuse_unchanged_zones
+                 and self._target_vertices is None)
+        state = SimpleNamespace(zones=zones, reuse=reuse, fitted_rotations=[],
+                                zone_bones=None, contexts=None, in_zone=None)
+        if zones is not None:
+            in_zone = np.zeros(len(rm.vertices), dtype=bool)
+            for zone in zones.zones:
+                in_zone[np.asarray(zone.vertex_indices, np.int64)] = True
+            state.in_zone = in_zone
+        if reuse:
+            from native_morph import _pose_rotations, _weight_contexts, rotation_distances
+            state.pose_rotations = _pose_rotations
+            state.rotation_distances = rotation_distances
+            state.zone_bones = self._zone_relative_bones(zones, rm)
+            state.contexts = _weight_contexts(
+                rm.skeleton, self._context_depth, self._context_falloff)
+        return state
+
+    def _seam_owned(self, zones, zone_index: int, frame, deformed, in_zone,
+                    centers: np.ndarray, radii: np.ndarray, dx: float) -> np.ndarray:
+        """Primitives the seam refit of this zone will train (``dzs.prepare``'s rule).
+
+        After the base fit's seam refit these reach a little past the zone's
+        crop box.  The zone's own target is clipped at that box, so a zone fit
+        would trim them every pose and the seam refit would grow them back;
+        they belong to the seam refit alone.
+        """
+        zone = next((z for z in zones.zones if int(z.index) == int(zone_index)), None)
+        if zone is None:
+            return np.empty(0, dtype=np.int64)
+        window = dzs.seam_window(deformed, in_zone, zone, float(dx), frame=frame)
+        if window is None:
+            return np.empty(0, dtype=np.int64)
+        lo, hi = window
+        c = np.asarray(centers, np.float32)
+        reach = dzs._bound_radius(radii, np.zeros((len(c), 2), np.float32))
+        gap = np.linalg.norm(np.maximum(0.0, np.maximum(lo - c, c - hi)), axis=1)
+        core = dzs.core_frame(c, frame)
+        in_core = np.all((core >= zone.core_lo) & (core <= zone.core_hi), axis=1)
+        return np.flatnonzero((gap < reach) & ~in_core)
+
+    def _fit_pose(self, idx: int, pose, pose_name: str, run, fitted_poses, fitted_locals):
+        """Fit one pose; returns (optimized bone-local set, loss, joint rotations).
+
+        ``idx < 0`` is the neutral reference fit: it emits no UI signals.
+        """
+        rm = self._rigged_mesh
+        skeleton = rm.skeleton
+        zones = run.zones
+        emit = idx >= 0
+        if (emit and self._target_vertices is not None
+                and idx < len(self._target_vertices)):
+            deformed = np.asarray(self._target_vertices[idx], dtype=np.float32)
+        else:
+            skin_mats = skeleton.compute_skin_matrices(pose)
+            deformed = deform_mesh(
+                rm.vertices, rm.skin_joints, rm.skin_weights, skin_mats,
+                device=self._device,
+            )
+        sources = _most_similar_fitted(
+            skeleton, pose, fitted_poses, self._base.bone_assignments,
+            self._context_depth, self._context_falloff)
+        initial_local = _gather_local_seed(self._base, fitted_locals, sources)
+        self._apply_refit_locks(initial_local)
+        parameter_linear, parameter_offset, parameter_rotation_prefix = (
+            self._mapper.local_to_world_parameter_transform(self._base, pose=pose)
+        )
+        start_c, start_r, start_q = self._mapper.local_to_world_np(
+            initial_local, pose=pose)
+        if emit:
             self.pose_target_visual.emit(
                 idx,
                 pose_name,
@@ -562,146 +724,341 @@ class PoseCorrectiveWorker(QtCore.QThread):
                 pose,
             )
 
-            comp = SdfComputer(device=self._device)
-            comp.set_mesh(deformed, rm.faces)
-            def _sdf_progress(f, m, pi=idx):
-                if self._stop:
-                    raise _PoseCorrectiveCanceled(
-                        self._stop_reason or f"canceled during SDF for pose {pi}")
-                self.pose_sdf_progress.emit(pi, float(f), str(m))
-                if self._stop:
-                    raise _PoseCorrectiveCanceled(
-                        self._stop_reason or f"canceled during SDF for pose {pi}")
+        comp = SdfComputer(device=self._device)
+        comp.set_mesh(deformed, rm.faces)
 
-            sdf = comp.compute_voxel_grid(
-                n=self._grid_n,
-                margin=required_relative_sdf_margin(
-                    self._margin,
-                    self._sdf_blowup_fraction,
-                    self._grid_n,
-                ),
-                compute_thickness=self._has_sdf_blowup,
-                compute_blowup_thickness=self._has_sdf_blowup,
-                thickness_max_resolution=self._thickness_max_resolution,
-                progress_cb=_sdf_progress,
-                symmetry=False,
-                blowup_thickness_fraction=self._sdf_blowup_fraction,
-                guard_voxels_per_side=(
-                    int(BLOWUP_CARRIER_MARGIN_VOXELS)
-                    if self._has_sdf_blowup else 0),
-            )
+        def _sdf_progress(f, m, pi=idx):
             if self._stop:
                 raise _PoseCorrectiveCanceled(
-                    self._stop_reason or f"canceled after SDF for pose {idx}")
+                    self._stop_reason or f"canceled during SDF for pose {pi}")
+            if emit:
+                self.pose_sdf_progress.emit(pi, float(f), str(m))
+            if self._stop:
+                raise _PoseCorrectiveCanceled(
+                    self._stop_reason or f"canceled during SDF for pose {pi}")
 
-            last = {
-                "loss": float("inf"),
-                "centers": start_c,
-                "radii": start_r,
-                "rotations": start_q,
-                "shape_exponents": initial_local.shape_exponents.copy(),
-            }
+        sdf = comp.compute_voxel_grid(
+            n=self._grid_n,
+            margin=required_relative_sdf_margin(
+                self._margin,
+                self._sdf_blowup_fraction,
+                self._grid_n,
+            ),
+            compute_thickness=self._has_sdf_blowup,
+            compute_blowup_thickness=self._has_sdf_blowup,
+            thickness_max_resolution=self._thickness_max_resolution,
+            progress_cb=_sdf_progress,
+            symmetry=False,
+            blowup_thickness_fraction=self._sdf_blowup_fraction,
+            guard_voxels_per_side=(
+                int(BLOWUP_CARRIER_MARGIN_VOXELS)
+                if self._has_sdf_blowup else 0),
+        )
+        if self._stop:
+            raise _PoseCorrectiveCanceled(
+                self._stop_reason or f"canceled after SDF for pose {idx}")
 
+        count = initial_local.num_ellipsoids
+        last = {
+            "loss": float("inf"),
+            "centers": np.asarray(start_c, dtype=np.float32).copy(),
+            "radii": np.asarray(start_r, dtype=np.float32).copy(),
+            "rotations": _normalize_quats(np.asarray(start_q, dtype=np.float32)).copy(),
+            "shape_exponents": initial_local.shape_exponents.copy(),
+        }
+        local_centers = initial_local.local_centers.copy()
+        local_radii = initial_local.local_radii.copy()
+        local_rotations = initial_local.local_rotations.copy()
+
+        # Which fitted pose (if any) each zone and seam can be copied from.
+        zone_source: dict[int, int] = {}
+        seam_ok = None
+        current_rot = None
+        if run.reuse:
+            current_rot = run.pose_rotations(skeleton, pose)
+            raw = run.rotation_distances(current_rot[None], np.asarray(run.fitted_rotations))
+            driver = raw @ run.contexts.T
+            zone_source = _zone_sources(raw, run.zone_bones)
+
+            def seam_ok(zone_index, train, _driver=driver):
+                k = zone_source.get(int(zone_index))
+                if k is None:
+                    return None
+                bones = self._base.bone_assignments[np.asarray(train, np.int64)]
+                return k if float(np.max(_driver[k, bones], initial=0.0)) <= 1.0e-6 else None
+
+        # One part without detail zones; with zones, the main primitives
+        # on the carved global grid, then every zone on its own grid.
+        parts = [(np.arange(count), sdf, None, None)]
+        frames = None
+        if zones is not None:
+            frames = {zi: dzp.zone_frame(zones, zi, skeleton, self._base_fit_pose, pose)
+                      for zi in zones.zone_indices()}
+            carved = SimpleNamespace(
+                grid=dzp.carve_posed_grid(sdf.grid, sdf.origin, float(sdf.dx),
+                                          dzp.main_carve_boxes(zones, frames)),
+                origin=sdf.origin, dx=sdf.dx, n=sdf.n,
+                thickness=getattr(sdf, "thickness", None))
+            parts = [(dzp.labels_for(zones, None), carved, None, None)]
+            parts += [(dzp.labels_for(zones, zi), None, frames[zi], zi)
+                      for zi in zones.zone_indices()]
+        losses = []
+        for part_idx, target, frame, zone_index in parts:
+            if len(part_idx) == 0:
+                continue
+            if zone_index is not None and zone_index in zone_source:
+                source = fitted_locals[zone_source[zone_index]]
+                local_centers[part_idx] = source.local_centers[part_idx]
+                local_radii[part_idx] = source.local_radii[part_idx]
+                local_rotations[part_idx] = source.local_rotations[part_idx]
+                last["shape_exponents"][part_idx] = source.shape_exponents[part_idx]
+                self.reused_zone_fits += 1
+                continue
+            if target is None:
+                target = dzp.posed_zone_target(zones, zone_index, deformed, rm.faces,
+                                               frame, device=self._device)
+            lin = parameter_linear[part_idx]
+            off = parameter_offset[part_idx]
+            pre = parameter_rotation_prefix[part_idx]
+            if frame is not None:
+                lin, off, pre = dzp.frame_parameterization(lin, off, pre, frame)
             kwargs = self._optimizer_kwargs(
-                sdf,
-                initial_local,
-                parameter_linear,
-                parameter_offset,
-                parameter_rotation_prefix,
-            )
-            opt = OptimizationWorker(**kwargs)
-            self._active_optimizer = opt
-            step_error: list[RuntimeError] = []
+                target, _subset_local(initial_local, part_idx), lin, off, pre,
+                base=_subset_local(self._base, part_idx))
+            if zones is not None and zone_index is None:
+                # Main part: stay out of the posed zone cores like the base fit.
+                kwargs["zone_cores"] = zones.zone_cores(frames)
+            if zone_index is not None:
+                # The zone's own forearm-stub primitives stay out of its core too
+                # (the zone part runs in the zone frame: the core is axis-aligned).
+                outside = zones.outside_primitives(
+                    skeleton, self._base.bone_assignments, zone_index)[part_idx]
+                if outside.any():
+                    core = next(c for c in zones.zone_cores({zone_index: np.eye(4)}))
+                    kwargs["zone_cores"] = [core]
+                    kwargs["zone_intrusion_mask"] = outside
+                # Same centre steps as the base zone fit, which ran in a
+                # frame scaled up by the zone's normalization.
+                kwargs["lr_mult_centers"] = (float(kwargs.get("lr_mult_centers", 1.0))
+                                             * dzp.subset_lr_scale(zones, zone_index))
+                if self._seam_stitch_steps > 0:
+                    owned = self._seam_owned(
+                        zones, zone_index, frames[zone_index], deformed, run.in_zone,
+                        last["centers"], last["radii"], float(sdf.dx))
+                    frozen = np.isin(part_idx, owned)
+                    if frozen.any():
+                        kwargs["frozen_primitives"] = frozen
+                        self.frozen_seam_primitives += int(frozen.sum())
+            result, part_loss = self._run_part(
+                kwargs, part_idx, frame, idx, pose_name, initial_local.primitive_type, last)
+            local_centers[part_idx], local_radii[part_idx], local_rotations[part_idx] = result
+            losses.append(part_loss)
+        # The main part's loss is comparable with fits without zones.
+        last["loss"] = float(losses[0]) if losses else float("inf")
+        if zones is not None and self._seam_stitch_steps > 0:
+            self._stitch_pose(
+                zones, frames, deformed, rm.faces, comp, float(sdf.dx),
+                parameter_linear, parameter_offset, parameter_rotation_prefix,
+                local_centers, local_radii, local_rotations,
+                np.asarray(last["shape_exponents"], dtype=np.float32), idx,
+                reuse=seam_ok, fitted_locals=fitted_locals,
+                shape_out=last["shape_exponents"])
+        optimized = BoneLocalEllipsoids(
+            local_centers=np.asarray(local_centers, dtype=np.float32),
+            local_radii=np.asarray(local_radii, dtype=np.float32),
+            local_rotations=_normalize_quats(local_rotations),
+            bone_assignments=self._base.bone_assignments.copy(),
+            attachment_joints=(None if self._base.attachment_joints is None
+                               else self._base.attachment_joints.copy()),
+            attachment_weights=(None if self._base.attachment_weights is None
+                                else self._base.attachment_weights.copy()),
+            primitive_type=self._base.primitive_type,
+            shape_exponents=np.asarray(
+                last["shape_exponents"], dtype=np.float32).copy(),
+        )
+        self._apply_refit_locks(optimized)
+        return optimized, float(last["loss"]), current_rot
 
-            def _on_step(step, loss, centers, radii, rotations, _extra, pi=idx):
-                last["loss"] = float(loss)
-                last["centers"] = np.asarray(centers, dtype=np.float32).copy()
-                last["radii"] = np.asarray(radii, dtype=np.float32).copy()
-                last["rotations"] = np.asarray(rotations, dtype=np.float32).copy()
-                if initial_local.primitive_type == "superquadric":
-                    if _extra is None:
-                        step_error.append(RuntimeError(
-                            "superquadric corrective fit did not emit shape exponents"))
-                        opt.request_stop()
-                        return
-                    step_eps = np.asarray(_extra, dtype=np.float32)
-                    if step_eps.ndim != 2 or step_eps.shape[0] != len(centers) \
-                            or step_eps.shape[1] < 2:
-                        step_error.append(RuntimeError(
-                            "superquadric corrective fit emitted invalid shape exponents"))
-                        opt.request_stop()
-                        return
-                    step_eps = step_eps[:, :2]
-                    if (not np.isfinite(step_eps).all()
-                            or np.any(step_eps < 0.1) or np.any(step_eps > 2.0)):
-                        step_error.append(RuntimeError(
-                            "superquadric corrective fit emitted out-of-range shape exponents"))
-                        opt.request_stop()
-                        return
-                    last["shape_exponents"] = step_eps.copy()
-                else:
-                    last["shape_exponents"] = np.ones(
-                        (len(centers), 2), dtype=np.float32)
+    def _run_part(self, kwargs, part_idx, frame, pose_index: int, pose_name: str,
+                  primitive_type: str, last: dict):
+        """Run one optimizer on a subset of the primitives.
+
+        ``frame`` (or None) is the rigid world -> fit frame of a detail zone;
+        live frames are mapped back to world for the preview.  Returns the
+        subset's optimized bone-local (centers, radii, rotations) and loss.
+        """
+        opt = OptimizationWorker(**kwargs)
+        self._active_optimizer = opt
+        step_error: list[RuntimeError] = []
+        state = {"loss": float("inf")}
+
+        def _on_step(step, loss, centers, radii, rotations, _extra):
+            state["loss"] = float(loss)
+            c = np.asarray(centers, dtype=np.float32)
+            q = np.asarray(rotations, dtype=np.float32)
+            if frame is not None:
+                c, q = dzp.frame_to_world(frame, c, q)
+            last["centers"][part_idx] = c
+            last["radii"][part_idx] = np.asarray(radii, dtype=np.float32)
+            last["rotations"][part_idx] = q
+            if primitive_type == "superquadric":
+                if _extra is None:
+                    step_error.append(RuntimeError(
+                        "superquadric corrective fit did not emit shape exponents"))
+                    opt.request_stop()
+                    return
+                step_eps = np.asarray(_extra, dtype=np.float32)
+                if step_eps.ndim != 2 or step_eps.shape[0] != len(centers) \
+                        or step_eps.shape[1] < 2:
+                    step_error.append(RuntimeError(
+                        "superquadric corrective fit emitted invalid shape exponents"))
+                    opt.request_stop()
+                    return
+                step_eps = step_eps[:, :2]
+                if (not np.isfinite(step_eps).all()
+                        or np.any(step_eps < 0.1) or np.any(step_eps > 2.0)):
+                    step_error.append(RuntimeError(
+                        "superquadric corrective fit emitted out-of-range shape exponents"))
+                    opt.request_stop()
+                    return
+                last["shape_exponents"][part_idx] = step_eps
+            else:
+                last["shape_exponents"][part_idx] = 1.0
+            if pose_index >= 0:        # the neutral reference fit is not a UI pose
                 self.pose_fit_progress.emit(
-                    pi, int(step), float(loss),
-                    last["centers"], last["radii"], last["rotations"],
-                    last["shape_exponents"],
+                    pose_index, int(step), float(loss),
+                    last["centers"].copy(), last["radii"].copy(), last["rotations"].copy(),
+                    last["shape_exponents"].copy(),
                 )
 
-            # This optimizer runs synchronously inside our worker thread, which
-            # has no Qt event loop. Consume its snapshots here immediately;
-            # pose_fit_progress then queues the copied frame to the GUI thread.
-            opt.step_visual.connect(_on_step, QtCore.Qt.DirectConnection)
-            opt.run()
-            self._active_optimizer = None
-            if step_error:
-                raise step_error[0]
-            if self._stop:
-                raise _PoseCorrectiveCanceled(
-                    self._stop_reason or f"canceled during fit for pose {idx}")
-
-            if opt.optimized_parameter_result is None:
-                raise RuntimeError(
-                    f"pose {pose_name!r} did not produce bone-local parameters")
-            local_centers, local_radii, local_rotations = opt.optimized_parameter_result
-            optimized = BoneLocalEllipsoids(
-                local_centers=np.asarray(local_centers, dtype=np.float32),
-                local_radii=np.asarray(local_radii, dtype=np.float32),
-                local_rotations=_normalize_quats(local_rotations),
-                bone_assignments=self._base.bone_assignments.copy(),
-                attachment_joints=(None if self._base.attachment_joints is None
-                                   else self._base.attachment_joints.copy()),
-                attachment_weights=(None if self._base.attachment_weights is None
-                                    else self._base.attachment_weights.copy()),
-                primitive_type=self._base.primitive_type,
-                shape_exponents=np.asarray(
-                    last["shape_exponents"], dtype=np.float32).copy(),
-            )
-            self._apply_refit_locks(optimized)
-            key = corrective_from_optimized_local(
-                self._base,
-                optimized,
-                pose_name,
-                float(last["loss"]),
-                pose=pose,
-            )
-            if not self._fit_kwargs.get("optimize_rotations", True):
-                key.delta_rotations[:] = np.array([0, 0, 0, 1], dtype=np.float32)
-            keys.append(key)
-            fitted_poses.append(pose)
-            fitted_locals.append(optimized)
-            self.pose_finished.emit(idx, pose_name, float(last["loss"]))
-
-        if total > 0 and not keys:
+        # This optimizer runs synchronously inside our worker thread, which
+        # has no Qt event loop. Consume its snapshots here immediately;
+        # pose_fit_progress then queues the copied frame to the GUI thread.
+        opt.step_visual.connect(_on_step, QtCore.Qt.DirectConnection)
+        opt.run()
+        self._active_optimizer = None
+        if step_error:
+            raise step_error[0]
+        if self._stop:
+            raise _PoseCorrectiveCanceled(
+                self._stop_reason or f"canceled during fit for pose {pose_index}")
+        if opt.optimized_parameter_result is None:
             raise RuntimeError(
-                f"pose corrective training produced 0 keys before pose 0 "
-                f"finished (poses={total}, stop={self._stop}, "
-                f"reason={self._stop_reason or 'none'})")
-        return PoseCorrectiveLibrary(
-            base=self._base,
-            keys=keys,
-            base_pose=self._base_pose,
-        )
+                f"pose {pose_name!r} did not produce bone-local parameters")
+        c, r, q = opt.optimized_parameter_result
+        return ((np.asarray(c, dtype=np.float32), np.asarray(r, dtype=np.float32),
+                 _normalize_quats(q)), state["loss"])
+
+    def _stitch_pose(self, zones, frames, deformed, faces, computer, dx,
+                     linear, offset, prefix, local_c, local_r, local_q, eps,
+                     pose_index: int, *, reuse=None, fitted_locals=None,
+                     shape_out=None) -> None:
+        """Seam refit between the main part and the zones of one pose (in place).
+
+        Same as after the base fit (``detail_zone_stitch``), on the posed mesh;
+        refitted world parameters go back through the pose's bone-local map.
+        ``reuse(zone, train)`` may name an already fitted pose whose stitched
+        primitives are valid here unchanged; those seams are copied, not solved.
+        """
+        world_c = (np.einsum("nij,nj->ni", np.asarray(linear, np.float64), local_c)
+                   + np.asarray(offset, np.float64)).astype(np.float32)
+        world_q = np.array([quat_multiply(p, q) for p, q in zip(prefix, local_q)], dtype=np.float32)
+        params = (world_c, local_r.copy(), world_q, eps)
+        query = lambda pts: computer.query_points(np.ascontiguousarray(pts, np.float32))  # noqa: E731
+        problems = dzs.prepare(params, zones.zones, deformed, faces, dx, query,
+                               frames=frames, mirror=False)
+        if reuse is not None and fitted_locals is not None:
+            remaining = []
+            for problem in problems:
+                k = reuse(problem.zone, problem.train)
+                if k is None:
+                    remaining.append(problem)
+                    continue
+                source, t = fitted_locals[k], np.asarray(problem.train, np.int64)
+                local_c[t] = source.local_centers[t]
+                local_r[t] = source.local_radii[t]
+                local_q[t] = source.local_rotations[t]
+                if shape_out is not None:
+                    shape_out[t] = source.shape_exponents[t]
+                self.reused_seams += 1
+            problems = remaining
+        if not problems:
+            return
+        flags = self._fit_kwargs
+        intrusion = None
+        weight = float(flags.get("zone_intrusion_weight", 0.0) or 0.0)
+        if weight > 0.0:
+            # The seam refit may not push forearm (or other outside) primitives
+            # into the hand either: same cores, allowance and weight as the fits.
+            intrusion = dict(
+                cores=zones.zone_cores(frames), weight=weight,
+                outside=zones.outside_primitives(
+                    self._rigged_mesh.skeleton, self._base.bone_assignments))
+        c2, r2, q2, _ = dzs.solve(
+            params, problems, dx, steps=self._seam_stitch_steps, device=str(self._device),
+            should_stop=lambda: self._stop,
+            elongation_max_ratio=dzstage_elongation_cap(self._fit_kwargs),
+            optimize_centers=bool(flags.get("optimize_centers", True)),
+            optimize_radii=bool(flags.get("optimize_radii", True)),
+            optimize_rotations=bool(flags.get("optimize_rotations", True)),
+            intrusion=intrusion)
+        if self._stop:
+            raise _PoseCorrectiveCanceled(
+                self._stop_reason or f"canceled during seam refit for pose {pose_index}")
+        moved = np.unique(np.concatenate([p.train for p in problems]))
+        for i in moved:
+            local_c[i] = np.linalg.solve(np.asarray(linear[i], np.float64),
+                                         np.asarray(c2[i] - offset[i], np.float64))
+            local_q[i] = quat_multiply(quat_inverse(prefix[i]), q2[i])
+        local_r[moved] = r2[moved]
+
+    def _zone_relative_bones(self, zones, rm) -> dict[int, np.ndarray]:
+        """Per zone, the joints whose rotation changes the zone's own shape.
+
+        A zone is shaped by every bone that skins its vertices or carries its
+        primitives.  The rotation of the topmost of those bones only places
+        the zone as a whole (it moves rigidly with its anchor), so it is left
+        out: an elbow bend does not change the hand zone, a wrist bend does.
+        """
+        skeleton = rm.skeleton
+        parents = np.array([b.parent_index for b in skeleton.bones], np.int64)
+        joints = np.asarray(rm.skin_joints).reshape(len(rm.vertices), -1)
+        weights = np.asarray(rm.skin_weights).reshape(len(rm.vertices), -1)
+        by_index = {int(z.index): z for z in zones.zones}
+        labels = np.asarray(zones.labels)
+        out = {}
+        for zi in zones.zone_indices():
+            bones = set()
+            zone = by_index.get(int(zi))
+            if zone is not None:
+                idx = np.asarray(zone.vertex_indices, np.int64)
+                bones |= {int(b) for b in np.unique(joints[idx][weights[idx] > 1.0e-4])}
+            prims = np.flatnonzero(labels == zi)
+            bones |= {int(b) for b in self._base.bone_assignments[prims]}
+            if self._base.attachment_joints is not None:
+                aj = np.asarray(self._base.attachment_joints)[prims]
+                aw = np.asarray(self._base.attachment_weights)[prims]
+                bones |= {int(b) for b in aj[aw > 1.0e-4]}
+            out[int(zi)] = np.array(sorted(b for b in bones if int(parents[b]) in bones), np.int64)
+        return out
+
+    def _detail_zones_for_run(self, rm):
+        """The base fit's detail zones if they apply to this run, else None."""
+        zones = self._detail_zones
+        if zones is None:
+            return None
+        reason = None
+        if self._has_sdf_blowup:
+            reason = "SDF blowup is active"
+        elif not zones.usable_for(self._base.num_ellipsoids, len(rm.vertices)):
+            reason = "the base primitives or the mesh changed since the base fit"
+        elif any(zi not in zones.anchors for zi in zones.zone_indices()):
+            reason = "no anchor bone for a zone"
+        if reason:
+            print(f"[DetailZones] morph poses fitted without detail zones: {reason}")
+            return None
+        print(f"[DetailZones] morph poses use {len(zones.zone_indices())} detail zone(s)")
+        return zones
 
     def _apply_refit_locks(self, local: BoneLocalEllipsoids) -> None:
         """Locks apply to the base, including neighbour seeds and round trips."""
@@ -722,8 +1079,12 @@ class PoseCorrectiveWorker(QtCore.QThread):
         parameter_linear: np.ndarray,
         parameter_offset: np.ndarray,
         parameter_rotation_prefix: np.ndarray,
+        base: BoneLocalEllipsoids | None = None,
     ) -> dict[str, Any]:
         """Optimizer settings anchored at the seed and at the base.
+
+        ``base`` is the base subset matching ``initial_local`` when only part
+        of the primitives is fitted (detail zones); default: the whole base.
 
         ``initial_local`` holds each primitive's most similar fitted state. The
         fit starts there, may move one trust-region step from it, and is pulled
@@ -732,6 +1093,7 @@ class PoseCorrectiveWorker(QtCore.QThread):
         along chains of similar poses, so neighbouring keys stay consistent.
         """
         kw = dict(self._fit_kwargs)
+        base = self._base if base is None else base
         primitive_type = str(
             getattr(initial_local, "primitive_type", "ellipsoid")
             or "ellipsoid").strip().lower()
@@ -787,17 +1149,17 @@ class PoseCorrectiveWorker(QtCore.QThread):
             "parameter_center_trust_radius_factor": center_trust,
             "parameter_radii_trust_factor": radii_trust,
             # The optimizer's second L2 anchor ("neighbor") holds the base.
-            "parameter_neighbor_centers": self._base.local_centers,
-            "parameter_neighbor_radii": self._base.local_radii,
-            "parameter_neighbor_rotations": self._base.local_rotations,
+            "parameter_neighbor_centers": base.local_centers,
+            "parameter_neighbor_radii": base.local_radii,
+            "parameter_neighbor_rotations": base.local_rotations,
             "parameter_neighbor_center_regularization": float(
                 kw.get("parameter_neighbor_center_regularization", weights[0])),
             "parameter_neighbor_radii_regularization": float(
                 kw.get("parameter_neighbor_radii_regularization", weights[1])),
             "parameter_neighbor_rotation_regularization": float(
                 kw.get("parameter_neighbor_rotation_regularization", weights[2])),
-            "parameter_bound_centers": self._base.local_centers,
-            "parameter_bound_radii": self._base.local_radii,
+            "parameter_bound_centers": base.local_centers,
+            "parameter_bound_radii": base.local_radii,
             "parameter_bound_center_radius_factor": float(
                 kw.get("parameter_bound_center_radius_factor", center_trust)),
             "parameter_bound_radii_factor": float(

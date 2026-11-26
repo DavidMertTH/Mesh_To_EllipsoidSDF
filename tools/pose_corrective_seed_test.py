@@ -157,7 +157,8 @@ class SweepSeedingWorkerTest(unittest.TestCase):
         base = make_library(rig).base
         poses = _hinge_poses(rig, -30, -60)
         starts, failures = [], []
-        worker = _worker(rig, base, poses)
+        # Seeding chain only: the raw base is candidate 0 (no neutral refit).
+        worker = _worker(rig, base, poses, neutral_reference=False)
         worker.failed.connect(failures.append)
         worker.pose_target_visual.connect(lambda *args: starts.append(args))
         worker.run()
@@ -180,7 +181,7 @@ class SweepSeedingWorkerTest(unittest.TestCase):
         edited, bent = _hinge_poses(rig, -60, -55)
         starts, failures = [], []
         worker = _worker(rig, base, [Pose.t_pose(), bent], base_pose=Pose.t_pose(),
-                         base_fit_pose=edited)
+                         base_fit_pose=edited, neutral_reference=False)
         worker.failed.connect(failures.append)
         worker.pose_target_visual.connect(lambda *args: starts.append(args))
         worker.run()
@@ -191,6 +192,28 @@ class SweepSeedingWorkerTest(unittest.TestCase):
         np.testing.assert_allclose(starts[1][4], worker._mapper.local_to_world_np(base, pose=bent)[0],
                                    atol=1e-6)
         self.assertIs(worker.result.base_pose, worker._base_pose)
+
+    def test_neutral_reference_replaces_the_raw_base_as_tie_seed(self):
+        rig = make_rig()
+        base = make_library(rig).base
+        poses = [Pose.t_pose()] + _hinge_poses(rig, -30)
+        starts, failures = [], []
+        worker = _worker(rig, base, poses, reuse_base_pose=True)
+        worker.failed.connect(failures.append)
+        worker.pose_target_visual.connect(lambda *args: starts.append(args))
+        worker.run()
+        self.assertEqual(failures, [])
+        reference = worker.neutral_reference
+        self.assertIsNotNone(reference)
+        self.assertGreater(np.max(np.abs(reference.local_radii - base.local_radii)), 1e-6,
+                           "the reference is a real refit of the base pose")
+        # The neutral (bind-pose) key stays exactly the base ...
+        np.testing.assert_array_equal(worker.result.keys[0].delta_log_radii, 0)
+        np.testing.assert_array_equal(worker.result.keys[0].delta_centers, 0)
+        # ... only the real pose is shown, and it starts from the reference.
+        self.assertEqual(len(starts), 1)
+        want = worker._mapper.local_to_world_np(reference, pose=poses[1])
+        np.testing.assert_allclose(np.abs(starts[0][5]), np.abs(want[1]), atol=1e-5)
 
     def test_chained_fits_stay_inside_the_outer_bound_around_the_base(self):
         rig = make_rig()

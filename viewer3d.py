@@ -31,6 +31,9 @@ import sdf_slice as slice_module
 from widgets import DropGLView
 from joint_view import JointOverlay
 import primitive_gpu
+from primitive_view import (
+    PrimitiveInfoPanel, PrimitiveSelectionOverlay, describe_primitive,
+)
 
 
 # ── Ellipsoid colour ──────────────────────────────────────────────────────────
@@ -1309,6 +1312,18 @@ class SceneViewer3D(_BaseViewer):
         # whenever the camera or viewport size changes.
         self._build_raymarch_overlay()
 
+        # Click-to-select primitives: outline + assigned bone painted above
+        # every render mode (below the joints), details in a floating panel.
+        self._primitive_info_provider = None
+        self._selection = PrimitiveSelectionOverlay(self._view, _UNIT_VERTS, _UNIT_FACES)
+        self._view.add_corner_widget(self._selection, corner="fill", margin=0)
+        self._selection.selectionChanged.connect(self._on_primitive_selection_changed)
+        self._primitive_info = PrimitiveInfoPanel()
+        self._primitive_info.closed.connect(self.clear_primitive_selection)
+        # Bottom-left, lifted above the slice slider.
+        self._view.add_corner_widget(self._primitive_info, corner="bl", margin=(10, 58))
+        self._primitive_info.hide()
+
         # Paint joints above both GL surfaces and the raymarch image. The
         # mouse-transparent layer shares its projection with joint picking.
         self._joint_overlay = JointOverlay(self._view)
@@ -1316,7 +1331,10 @@ class SceneViewer3D(_BaseViewer):
         self._view.add_corner_widget(self._joint_overlay.editor, corner="br", margin=52)
         self._joint_overlay.set_enabled(False)
         self._joint_overlay.editor.hide()
-        for widget in (self._overlay, self._slice_error_legend, self._slice_slider_frame):
+        # A click on a joint or a limit handle belongs to the joint editor.
+        self._selection.click_blocker = self._joint_claims_click
+        for widget in (self._overlay, self._slice_error_legend, self._slice_slider_frame,
+                       self._primitive_info):
             widget.raise_()
 
     def _build_raymarch_overlay(self) -> None:
@@ -1444,6 +1462,7 @@ class SceneViewer3D(_BaseViewer):
         self._view.setBackgroundColor(theme.bg((0, 0, 0)))
         self._overlay.apply_theme()
         self._joint_overlay.editor.apply_theme()
+        self._primitive_info.apply_theme()
         self._slice_error_legend.apply_theme()
         self._style_slice_slider()
         self._rebuild_mesh()
@@ -1471,6 +1490,8 @@ class SceneViewer3D(_BaseViewer):
             self._joint_overlay.set_enabled(on)
         elif key == "ellipsoids":
             self._show_ellipsoids = on
+            # Hidden primitives cannot be clicked (and drop their selection).
+            self._selection.set_pick_enabled(on)
             if self._ell_item is not None:
                 self._ell_item.setVisible(on)
             if self._ell_render_mode == RENDER_RAYMARCH:
@@ -1880,6 +1901,7 @@ class SceneViewer3D(_BaseViewer):
         self._apply_ellipsoid_metric_colors()
         self._rm_dirty = True          # population changed → re-upload for raymarch
         self._rebuild_ellipsoids()
+        self._sync_primitive_selection()
         self._update_region_budget_counts()
         # Both the ellipsoid SDF and the error map depend on the live fit.
         if (self._overlay.slice_enabled()
@@ -1908,6 +1930,7 @@ class SceneViewer3D(_BaseViewer):
             self._ell_item_mode = None
         if self._ell_render_mode == RENDER_RAYMARCH:
             self._rm_label.clear()
+        self._sync_primitive_selection()
         self._update_region_budget_counts()
         self._emit_slice_data_changed()
 
@@ -1941,12 +1964,14 @@ class SceneViewer3D(_BaseViewer):
         self._apply_ellipsoid_metric_colors()
         if self._ell_centers is not None:
             self._rebuild_ellipsoids()
+        self._refresh_primitive_info()
 
     def clear_ellipsoid_metrics(self) -> None:
         self._ell_metric_values = {}
         self._apply_ellipsoid_metric_colors()
         if self._ell_centers is not None:
             self._rebuild_ellipsoids()
+        self._refresh_primitive_info()
 
     def _apply_ellipsoid_metric_colors(self) -> None:
         mode = getattr(self, "_ell_metric_mode", "default")
@@ -2064,6 +2089,108 @@ class SceneViewer3D(_BaseViewer):
         self._ell_item_mode = mode
         item.setVisible(self._show_ellipsoids)
 
+    # ── primitive selection ─────────────────────────────────────────────
+
+    _METRIC_LABELS = {key: label for label, key in ViewportOverlay._ELLIPSOID_METRICS}
+
+    def set_primitive_info_provider(self, provider) -> None:
+        """Describe the rig assignment of a clicked primitive.
+
+        ``provider(index, count)`` returns ``None`` (no rig) or a dict with
+        ``bone_index``, ``bone_name``, ``parent_name``, ``attachments``
+        ``[(name, weight)]``, ``bone_primitive_count``, ``bone_primitive_rank``
+        and ``local_center`` — or only a ``note`` when the displayed
+        population has no bone assignment.
+        """
+        self._primitive_info_provider = provider
+        self._refresh_primitive_info()
+
+    def connect_primitive_selected(self, callback) -> None:
+        """``callback(index)`` on every selection change (-1 = cleared)."""
+        self._selection.selectionChanged.connect(callback)
+
+    def selected_primitive(self) -> Optional[int]:
+        return self._selection.selected
+
+    def select_primitive(self, index: int) -> None:
+        self._selection.select(index)
+
+    def clear_primitive_selection(self) -> None:
+        self._selection.clear_selection()
+
+    def _joint_claims_click(self, position) -> bool:
+        joints = self._joint_overlay
+        if joints.isHidden():
+            return False
+        return (joints.pick_handle(position) is not None
+                or joints.pick_joint(position) is not None)
+
+    def _sync_primitive_selection(self) -> None:
+        """Hand the displayed population (any render mode) to the picker."""
+        if self._ell_centers is None or len(self._ell_centers) == 0:
+            self._selection.set_population(
+                np.zeros((0, primitive_gpu.INSTANCE_FLOATS), np.float32))
+        else:
+            self._selection.set_population(
+                primitive_gpu.instance_data(
+                    self._ell_centers, self._ell_radii, self._ell_rotations, None,
+                    default_color=ellipsoid_color(), eps=self._ell_sq_eps,
+                    bend=self._ell_sq_bend),
+                capsule=self._ell_primitive == "capsule")
+        self._refresh_primitive_info()
+
+    def _on_primitive_selection_changed(self, _index: int) -> None:
+        self._refresh_primitive_info()
+
+    def _refresh_primitive_info(self) -> None:
+        """Update the info panel and bone highlight for the current selection."""
+        index = self._selection.selected
+        panel = self._primitive_info
+        if index is None or self._ell_centers is None or index >= len(self._ell_centers):
+            if panel.isVisible():
+                panel.hide()
+            return
+        count = len(self._ell_centers)
+        center = np.asarray(self._ell_centers[index], dtype=np.float64)
+        bone = None
+        if self._primitive_info_provider is not None:
+            try:
+                bone = self._primitive_info_provider(index, count)
+            except Exception as exc:     # a stale rig must never break the viewport
+                bone = {"note": f"Unavailable ({exc})"}
+
+        positions = self._bone_positions
+        bone_index = None if not bone else bone.get("bone_index")
+        joint, children, nearest = None, None, None
+        if positions is not None and bone_index is not None and 0 <= bone_index < len(positions):
+            joint = positions[bone_index]
+            parents = np.asarray(self._bone_parents)
+            children = positions[np.flatnonzero(parents == bone_index)]
+        elif positions is not None and len(positions):
+            distances = np.linalg.norm(positions - center, axis=1)
+            k = int(np.argmin(distances))
+            names = self._joint_overlay.names
+            nearest = (names[k] if k < len(names) else f"Joint {k}", float(distances[k]))
+        self._selection.set_bone(joint, children, "" if joint is None else str(bone.get("bone_name", "")))
+
+        base = self._pose_fit_base_radii
+        title, sections = describe_primitive(
+            index, count, center=center, radii=self._ell_radii[index],
+            rotation=self._ell_rotations[index],
+            eps=None if self._ell_sq_eps is None else self._ell_sq_eps[index],
+            bend=None if self._ell_sq_bend is None else self._ell_sq_bend[index],
+            capsule=self._ell_primitive == "capsule",
+            base_radii=(base[index] if base is not None and len(base) == count else None),
+            metrics=self._ell_metric_values, metric_labels=self._METRIC_LABELS,
+            bone=bone, nearest_joint=nearest,
+            joint_distance=None if joint is None else float(np.linalg.norm(center - joint)))
+        panel.set_content(title, sections)
+        if not panel.isVisible():
+            panel.show()
+            panel.raise_()
+        if panel.size() != panel.sizeHint():
+            self._view._reposition_overlays()
+
     # ── skeleton ────────────────────────────────────────────────────────
 
     def connect_joint_rotation_controls(self, rotate, reset_joint, reset_pose, selected, limits_changed=None):
@@ -2114,6 +2241,8 @@ class SceneViewer3D(_BaseViewer):
 
         # A skeleton now exists → reveal its checkbox in the overlay.
         self._overlay.set_skeleton_available(bool(len(positions)))
+        if self._selection.selected is not None:
+            self._refresh_primitive_info()      # the assigned bone moved
 
     def clear_bones(self) -> None:
         if self._bone_line_item is not None:
@@ -2130,6 +2259,7 @@ class SceneViewer3D(_BaseViewer):
         self._bone_positions = None
         self._bone_parents = None
         self._overlay.set_skeleton_available(False)
+        self._refresh_primitive_info()
 
     # ── region box (high-res local fit) ────────────────────────────────
 

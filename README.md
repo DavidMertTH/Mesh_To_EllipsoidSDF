@@ -222,6 +222,14 @@ count. Outputs are clamped to slightly beyond the trained range. Functions
 generalize best when the keys come from random multi-axis poses. Fitted on
 one-axis sweeps alone, they interpolate poorly between joints.
 
+**Morph method → Joint functions · direct fit** skips the keys: the same
+polynomials are fitted directly to the skinned mesh in **Random poses**
+(default 1000) inside the joint limits, over **Fit steps** Adam steps of 8
+poses each. The bind pose stays exactly the base fit. **Settings → Pose refit →
+Direct joint-function fit → Move centres** (on by default) lets the functions
+move primitive centres as well; it is independent of **Refit position**, which
+only governs the per-pose key fits.
+
 **Animation preview** plays a clip without fitting anything:
 - **Random motion (joint limits)**: a looping motion through random poses in
   which several joints rotate on several axes at once. **New** draws another
@@ -246,6 +254,73 @@ attachments and pose descriptors in Correctives V4 JSON. Native files also
 record mesh, skinning and bind information to reject mismatched models before
 replacing the current fit. The pose-generation method is model-independent;
 the fitted morph geometry belongs to the model on which it was trained.
+
+### Primitive sets (primitives + curves)
+
+**File → Save primitive set…** (Ctrl+S, also **Rig → Primitive set → Save
+set…**) writes one JSON file with the rig's base primitives and one joint
+curve per primitive: the joint-function polynomial of the rotations of the
+joints that move it. When morph keys exist, the curves are fitted from them
+(at least 5 keys); without keys only the primitives are saved. A set needs no
+pose keys at runtime, so it is about 1 MB instead of the 40–60 MB of a morph
+fit. The file also records the skeleton (names, hierarchy, bind matrices) and
+the pose the curves are measured from.
+
+**File → Open primitive set…** (Ctrl+O) loads a set onto the loaded rig. The
+skeleton must match (same bone names, hierarchy and bind pose); a different
+mesh on the same skeleton only gives a warning. The set replaces the current
+primitives, and the morph model switches to **Joint functions** so the curves
+drive the live preview. A loaded set can be saved again or used as the base
+for new morph-pose fits.
+
+In Unity, add **EllipSDF Primitive Set** to the character, or select the
+character and use **Tools → EllipSDF → Open Primitive Set…**. **Place on
+mesh** creates the primitives as children of their bones (with
+`EllipsoidData`, like the importer). Positions use the skinned mesh's bind
+poses, so the character may stand in any pose. Scale and handedness are
+measured from the skeleton; the report in the Inspector shows both and the
+remaining joint-frame difference. In Play mode the curves reshape every
+primitive from the live joint rotations, and multi-bone primitives follow their
+attachment bones like skinned vertices.
+
+In Blender (4.2 or newer), install the add-on in `blender/ellipsdf_primitive_set`
+as an extension: build the zip with
+
+```
+blender --command extension build --source-dir blender/ellipsdf_primitive_set --output-dir blender/dist
+```
+
+and choose **Edit → Preferences → Get Extensions → Install from Disk…**.
+Import the model's FBX first, then use **File → Import → EllipSDF Primitive
+Set (.json)** (or the **EllipSDF** tab in the 3D view sidebar). Every
+primitive becomes an object, a child of the armature, with a Geometry Nodes
+superquadric shape (exponents as modifier inputs, radii as object scale).
+Scale, axis convention and handedness are measured from the joint positions,
+so the armature's own axes and units do not matter; the report in the panel
+shows them and how well the joints match. With **Follow Animation** on, the
+primitives are re-evaluated on every frame and pose change (actions, NLA,
+constraints, hand posing): joint curves reshape them and multi-bone primitives
+follow their bones like skinned vertices, with the same math as the app and
+Unity. **Bake to Keyframes** writes location, rotation, scale and exponents as
+keys (for renders and exports without the add-on); **Clear Bake** returns to
+live mode. The JSON is stored in the .blend, so a saved scene keeps working;
+**Reload File** reads a newly saved set.
+
+Each set has a **Material** (an object-linked material slot of every primitive:
+select a primitive to edit it in the Material tab or the Shader Editor; the
+default material colours the primitives per bone through Object Info) and can
+own its **Animation**: the action then plays through one NLA strip on the
+armature, shifted by the set's **Time Offset** (frames ahead of the timeline,
+looping). **Load Animation…** takes only the animation out of an FBX (e.g. a
+Mixamo download), renames its bone channels to the armature's bones (Mixamo
+prefixes such as `mixamorig:` / `mixamorig1:` differ per download), keeps the
+previous animation in the file and gives it to all figures with the same
+skeleton. **Duplicate…** copies armature, model meshes and primitives side by
+side along X, with time offsets spread over the animation, so several figures
+show different moments of one animation. Checks: `tools/blender_primitive_set_test.py`
+(math against the app), `tools/blender_primitive_set_check.py` (run inside
+Blender with `--background --python`; Dancing.fbx end to end) and
+`tools/blender_figure_tools_check.py` (material, Load Animation, Duplicate).
 
 The Unity HTTP API and Unity batch fitter remain available alongside this
 native workflow. Native runs and API jobs share the fitting queue; one finishes

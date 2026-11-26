@@ -54,6 +54,127 @@ def sdf_grid_normals(grid: np.ndarray, dx: float) -> np.ndarray:
     return np.ascontiguousarray(normals, dtype=np.float32)
 
 
+def _check_grid(grid, dx) -> tuple[np.ndarray, float]:
+    values = np.asarray(grid, dtype=np.float32)
+    if values.ndim != 3:
+        raise ValueError("SDF grid must have shape (nz, ny, nx)")
+    spacing = float(dx)
+    if not np.isfinite(spacing) or spacing <= 0.0:
+        raise ValueError("dx must be finite and positive")
+    return values, spacing
+
+
+def sdf_grid_normals_at(grid: np.ndarray, dx: float, flat_indices: np.ndarray) -> np.ndarray:
+    """``sdf_grid_normals(grid, dx).reshape(-1, 3)[flat_indices]`` without the full grid.
+
+    Same stencils as ``np.gradient`` (central inside, second-order one-sided
+    at the faces, first order on 2-voxel axes); a validation sample needs a
+    few thousand normals, not one per voxel.
+    """
+    values, spacing = _check_grid(grid, dx)
+    idx = np.asarray(flat_indices, dtype=np.int64).reshape(-1)
+    nz, ny, nx = values.shape
+    iz, rem = np.divmod(idx, ny * nx)
+    iy, ix = np.divmod(rem, nx)
+    coords = (iz, iy, ix)
+
+    def at(axis: int, k: np.ndarray) -> np.ndarray:
+        c = list(coords)
+        c[axis] = k
+        return values[c[0], c[1], c[2]]
+
+    derivatives: list[np.ndarray] = []
+    for axis, size in enumerate(values.shape):
+        size = int(size)
+        i = coords[axis]
+        if size <= 1:
+            derivatives.append(np.zeros(len(idx), np.float32))
+            continue
+        if size == 2:
+            zero, one = np.zeros_like(i), np.ones_like(i)
+            derivatives.append(((at(axis, one) - at(axis, zero)) / spacing).astype(np.float32))
+            continue
+        central = (at(axis, np.minimum(i + 1, size - 1))
+                   - at(axis, np.maximum(i - 1, 0))) / (2.0 * spacing)
+        k = np.zeros_like(i)
+        first = ((-1.5 / spacing) * at(axis, k) + (2.0 / spacing) * at(axis, k + 1)
+                 + (-0.5 / spacing) * at(axis, k + 2))
+        k = np.full_like(i, size - 1)
+        last = ((0.5 / spacing) * at(axis, k - 2) + (-2.0 / spacing) * at(axis, k - 1)
+                + (1.5 / spacing) * at(axis, k))
+        derivative = np.where(i == 0, first, np.where(i == size - 1, last, central))
+        derivatives.append(np.asarray(derivative, dtype=np.float32))
+    gz, gy, gx = derivatives
+    gradients = np.stack([gx, gy, gz], axis=-1).astype(np.float32, copy=False)
+    lengths = np.linalg.norm(gradients, axis=-1, keepdims=True)
+    valid = np.isfinite(lengths[..., 0]) & (lengths[..., 0] > 1.0e-6)
+    normals = np.zeros_like(gradients)
+    normals[valid] = gradients[valid] / lengths[valid]
+    return np.ascontiguousarray(normals, dtype=np.float32)
+
+
+@wp.func
+def _grid_value(grid: wp.array3d(dtype=wp.float32), z: int, y: int, x: int, axis: int, k: int):
+    if axis == 0:
+        return grid[k, y, x]
+    if axis == 1:
+        return grid[z, k, x]
+    return grid[z, y, k]
+
+
+@wp.func
+def _grid_derivative(grid: wp.array3d(dtype=wp.float32), z: int, y: int, x: int,
+                     axis: int, i: int, size: int, dx: float):
+    # np.gradient's stencils (edge_order 2, or 1 on a 2-voxel axis)
+    if size <= 1:
+        return float(0.0)
+    if size == 2:
+        return (_grid_value(grid, z, y, x, axis, 1) - _grid_value(grid, z, y, x, axis, 0)) / dx
+    if i == 0:
+        return ((-1.5 / dx) * _grid_value(grid, z, y, x, axis, 0)
+                + (2.0 / dx) * _grid_value(grid, z, y, x, axis, 1)
+                + (-0.5 / dx) * _grid_value(grid, z, y, x, axis, 2))
+    if i == size - 1:
+        return ((0.5 / dx) * _grid_value(grid, z, y, x, axis, size - 3)
+                + (-2.0 / dx) * _grid_value(grid, z, y, x, axis, size - 2)
+                + (1.5 / dx) * _grid_value(grid, z, y, x, axis, size - 1))
+    return (_grid_value(grid, z, y, x, axis, i + 1)
+            - _grid_value(grid, z, y, x, axis, i - 1)) / (2.0 * dx)
+
+
+@wp.kernel
+def _grid_normals_kernel(grid: wp.array3d(dtype=wp.float32), dx: float,
+                         out: wp.array(dtype=wp.vec3)):
+    z, y, x = wp.tid()
+    nz = grid.shape[0]
+    ny = grid.shape[1]
+    nx = grid.shape[2]
+    g = wp.vec3(_grid_derivative(grid, z, y, x, 2, x, nx, dx),
+                _grid_derivative(grid, z, y, x, 1, y, ny, dx),
+                _grid_derivative(grid, z, y, x, 0, z, nz, dx))
+    length = wp.length(g)
+    normal = wp.vec3(0.0, 0.0, 0.0)
+    if wp.isfinite(length) and length > 1.0e-6:
+        normal = g / length
+    out[(z * ny + y) * nx + x] = normal
+
+
+def sdf_grid_normals_wp(grid: np.ndarray, dx: float, device=None) -> wp.array:
+    """``sdf_grid_normals`` computed on the device, flat ``(nz*ny*nx,)`` vec3.
+
+    The optimizers upload these normals anyway; computing them there avoids
+    the numpy pass over every voxel (~0.1 s for a 176^3 zone grid, per fit).
+    """
+    values, spacing = _check_grid(grid, dx)
+    values = np.ascontiguousarray(values)
+    out = wp.zeros(values.size, dtype=wp.vec3, device=device, requires_grad=False)
+    if values.size == 0:
+        return out
+    source = wp.array(values, dtype=wp.float32, device=device)
+    wp.launch(_grid_normals_kernel, dim=values.shape, inputs=[source, spacing, out], device=device)
+    return out
+
+
 def sample_sdf_grid_normals(
     grid: np.ndarray,
     origin: np.ndarray,

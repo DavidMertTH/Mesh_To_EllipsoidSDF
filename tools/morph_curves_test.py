@@ -18,11 +18,14 @@ import numpy as np
 from PySide6 import QtWidgets
 
 import app_settings
+import morph_function
 from main_window import MainWindow
-from morph_curve_data import build_morph_curve_series, relative_rotation_degrees
+from morph_curve_data import build_morph_curve_series, fit_metrics, relative_rotation_degrees
 from morph_curve_panel import MorphCurvePanel, PARAMETERS
+from morph_function import JointFunctionModel
 from native_morph_io import save_native_morph_fit
 from skeleton import Pose
+from tools.joint_function_preview_test import ANGLES, polynomial_library, target
 from tools.native_pose_ui_test import make_rig, make_library
 
 
@@ -156,6 +159,13 @@ class MorphCurvesTest(unittest.TestCase):
         self.assertFalse(self.panel._parameter.isEnabled())
         self.assertIn("Load a rigged model", self.panel._status.text())
 
+    def test_too_few_keys_explain_the_missing_function(self):
+        self.panel.set_source(self.rig, self.library)
+        self.assertIsNone(self.panel._check)
+        self.assertFalse(self.panel._metrics.isVisibleTo(self.panel))
+        self.assertIn("at least 5 fitted pose keys (this fit has 1)", self.panel._function_info.text())
+        self.assertEqual(self.panel._table.columnCount(), 2 + 2)
+
     def test_real_main_window_publishes_completed_library_in_new_dock(self):
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(app_settings, "load", return_value=app_settings.defaults()), \
@@ -192,6 +202,140 @@ class MorphCurvesTest(unittest.TestCase):
                 window._rig_panel.setChecked(False)
                 window._set_base_mesh(np.array([[0, 0, 0], [1, 1, 1]], dtype=np.float32), np.empty((0, 3), dtype=np.int32))
                 self.assertEqual(window._morph_curves._table.rowCount(), 0)
+            finally:
+                window._panel_save_timer.stop()
+                window.close()
+                window.deleteLater()
+                self.app.processEvents()
+
+
+class FunctionCurveTest(unittest.TestCase):
+    """The fitted joint function, its fit quality and their explanations."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+    def setUp(self):
+        self.rig = make_rig()
+        self.library = polynomial_library(self.rig)
+        self.model = JointFunctionModel(self.rig.skeleton, self.library)
+        self.panel = MorphCurvePanel()
+
+    def tearDown(self):
+        self.panel.close()
+        self.panel.deleteLater()
+        self.app.processEvents()
+
+    def show(self, parameter):
+        self.panel.set_source(self.rig, self.library, self.model)
+        self.panel._parameter.setCurrentIndex(self.panel._parameter.findData(parameter))
+
+    def test_closed_form_held_out_equals_refitting_without_each_sample(self):
+        rng = np.random.default_rng(3)
+        features, targets = rng.normal(size=(12, 5)), rng.normal(size=(12, 2))
+        lam = 1e-2
+        with mock.patch.object(morph_function, "_LAMBDAS", np.array([lam])):
+            _weights, _error, held_out = morph_function._ridge_loo(features, targets)
+        scale = np.sqrt(np.mean(features ** 2) + 1e-12)
+        scaled = features / scale
+        for k in range(len(features)):
+            keep = np.arange(len(features)) != k
+            weights = np.linalg.solve(scaled[keep].T @ scaled[keep] + lam * len(features) * np.eye(5),
+                                      scaled[keep].T @ targets[keep])
+            np.testing.assert_allclose(held_out[k], scaled[k] @ weights, rtol=1e-9, atol=1e-12)
+
+    def test_fit_metrics_score_perfect_mean_and_constant_channels(self):
+        targets = np.array([[0., 5.], [1., 5.], [2., 5.], [3., 5.]])
+        mean = np.repeat(targets.mean(axis=0, keepdims=True), 4, axis=0)
+        perfect = fit_metrics(targets, targets, targets)
+        self.assertAlmostEqual(perfect.r2[0], 1.0)
+        self.assertTrue(np.isnan(perfect.r2[1]))                     # a constant channel has no R²
+        self.assertAlmostEqual(fit_metrics(targets, mean, mean).held_out_r2[0], 0.0)
+        shifted = fit_metrics(targets, targets, targets + [[0, 0], [0, 0], [-2, 0], [0, 0]])
+        self.assertAlmostEqual(shifted.max_error[0], 2.0)
+        self.assertEqual(shifted.worst[0], 2)
+        self.assertAlmostEqual(shifted.held_out_rmse[0], 1.0)
+
+    def test_dashed_slice_is_the_joint_function_along_the_hinge(self):
+        self.show("scale")
+        self.assertEqual(self.panel._series.resolved_axis(), "z")
+        slice_x = self.panel._function_items[0]
+        theta, values = slice_x.getData()
+        inside = (theta > -45) & (theta < 80)
+        np.testing.assert_allclose(values[inside], np.exp([target(a) for a in theta[inside]]), atol=3e-3)
+        rings_x = self.panel._function_items[1]
+        angles, fitted = rings_x.getData()
+        np.testing.assert_allclose(angles, sorted((0, *ANGLES)), atol=1e-4)
+        np.testing.assert_allclose(fitted, np.exp([target(a) for a in angles]), atol=3e-3)
+        self.assertAlmostEqual(fitted[np.argmin(np.abs(angles))], 1.0)          # base pose reproduced exactly
+
+    def test_metrics_report_fit_quality_with_explanations(self):
+        self.show("scale")
+        cells = self.panel._metric_labels
+        self.assertTrue(self.panel._metrics.isVisibleTo(self.panel))
+        self.assertGreater(float(cells[0][1].text()), .99)                       # fit R² of X
+        self.assertGreater(float(cells[0][2].text()), .95)                       # held-out R² of X
+        self.assertEqual(cells[2][1].text(), "–")                                # Z never changes
+        self.assertIn("undefined", cells[2][1].toolTip())
+        self.assertIn("leave-one-out", cells[0][2].toolTip())
+        self.assertIn("hinge", cells[0][4].toolTip())                            # names the worst pose
+        headers = [self.panel._metrics.layout().itemAtPosition(0, c).widget() for c in range(1, 5)]
+        self.assertTrue(all(h.toolTip() for h in headers))
+        self.assertIn("Joint function inputs:", self.panel._function_info.text())
+        self.assertEqual(self.panel._table.columnCount(), 2 + 3 + 3)
+        self.assertTrue(self.panel._table.horizontalHeaderItem(5).toolTip())
+
+    def test_rotation_metrics_use_degrees_and_selection_lists_function_values(self):
+        self.show("rotation")
+        self.assertTrue(self.panel._metric_labels[2][3].text().endswith("°"))
+        self.panel._table.selectRow(5)                                           # row 3 is the base pose
+        self.assertIn("Function at this pose:", self.panel._detail.text())
+        self.assertIn("Held-out", self.panel._detail.text())
+
+    def test_unsigned_axis_and_other_joints_explain_missing_or_flat_slices(self):
+        self.show("scale")
+        self.panel._axis.setCurrentIndex(self.panel._axis.findData("total"))
+        self.assertIn("needs a signed axis", self.panel._function_info.text())
+        self.assertTrue(self.panel._metrics.isVisibleTo(self.panel))
+        self.panel._all_primitives.setChecked(True)
+        self.panel._joint.setCurrentIndex(self.panel._joint.findData(0))
+        self.panel._axis.setCurrentIndex(self.panel._axis.findData("x"))
+        self.assertIn("not an input", self.panel._function_info.text())
+
+    def test_hiding_the_function_removes_its_items_and_metrics(self):
+        self.show("scale")
+        self.panel._show_function.setChecked(False)
+        self.assertEqual(self.panel._function_items, [])
+        self.assertFalse(self.panel._metrics.isVisibleTo(self.panel))
+        self.assertEqual(self.panel._table.columnCount(), 2 + 3)
+
+    def test_a_model_of_another_library_is_ignored(self):
+        self.panel.set_source(self.rig, copy.deepcopy(self.library), self.model)
+        self.assertIsNone(self.panel._function)
+
+    def test_main_window_passes_its_joint_function(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(app_settings, "load", return_value=app_settings.defaults()), \
+                mock.patch.object(app_settings, "load_panel", return_value={}), \
+                mock.patch.object(app_settings, "save_panel"), \
+                mock.patch.object(MainWindow, "_restore_workspace_layout", new=lambda self: False), \
+                mock.patch.object(MainWindow, "_save_workspace_layout", new=lambda self: None), \
+                mock.patch("main_window.default_morph_fit_path",
+                    side_effect=lambda name: Path(tmp) / "auto_morph_fit.json"):
+            window = MainWindow(mesh_dir=Path(tmp))
+            try:
+                window._suppress_pose_sdf_recompute = True
+                window._rig_panel.setChecked(True)
+                window._rig_panel.set_rigged_mesh(self.rig)
+                window._rig_panel.set_bone_local(self.library.base)
+                window._pose_corrective_worker = SimpleNamespace(result=self.library)
+                window._on_pose_corrective_worker_finished()
+                MainWindow._sync_morph_curves(window)
+                curves = window._morph_curves
+                self.assertIsInstance(curves._function, JointFunctionModel)
+                self.assertIs(curves._function, MainWindow._joint_function_for(window, self.library))
+                self.assertIsNotNone(curves._check)
             finally:
                 window._panel_save_timer.stop()
                 window.close()

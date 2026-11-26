@@ -8,12 +8,13 @@ dependency, so it can also be used by offline tools and regression tests.
 
 from __future__ import annotations
 
+import heapq
 from dataclasses import dataclass
 from typing import Mapping
 
 import numpy as np
 
-from sdf_samples import SdfSampleSet, sdf_grid_normals
+from sdf_samples import SdfSampleSet, sdf_grid_normals_at
 
 
 __all__ = [
@@ -158,24 +159,34 @@ def _validate_sampling_args(
 
 
 def _bounded_apportion(capacities: np.ndarray, weights: np.ndarray, total: int) -> np.ndarray:
-    """Allocate ``total`` seats proportionally, respecting finite pool sizes."""
+    """Allocate ``total`` seats proportionally, respecting finite pool sizes.
+
+    Highest averages: every seat goes to the open pool with the largest
+    ``weight / (seats + 1)`` (ties: lowest index). A heap gives the same
+    allocation as scanning all pools per seat, without a Python loop over
+    every seat's full scan (~0.04 s per fit for 4096 validation samples).
+    """
     capacities = np.asarray(capacities, dtype=np.int64)
     weights = np.asarray(weights, dtype=np.float64)
     allocation = np.zeros_like(capacities)
-    for _ in range(int(total)):
-        active = allocation < capacities
-        if not np.any(active):
+    remaining = int(total)
+    heap = [(-float(weights[i]), i) for i in range(len(capacities))
+            if capacities[i] > 0 and weights[i] > 0.0]
+    heapq.heapify(heap)
+    while remaining > 0 and heap:
+        _score, i = heapq.heappop(heap)
+        allocation[i] += 1
+        remaining -= 1
+        if allocation[i] < capacities[i]:
+            heapq.heappush(heap, (-float(weights[i] / (allocation[i] + 1.0)), i))
+    # Zero-weight pools are only used to absorb capacity left behind by an
+    # exhausted requested stratum.
+    while remaining > 0:
+        spare = capacities - allocation
+        if not np.any(spare > 0):
             break
-        scores = np.full(weights.shape, -np.inf, dtype=np.float64)
-        scores[active] = weights[active] / (allocation[active] + 1.0)
-        # Zero-weight pools are only used to absorb capacity left behind by an
-        # exhausted requested stratum.
-        if float(np.max(scores)) <= 0.0:
-            spare = capacities - allocation
-            choice = int(np.argmax(np.where(active, spare, -1)))
-        else:
-            choice = int(np.argmax(scores))
-        allocation[choice] += 1
+        allocation[int(np.argmax(np.where(spare > 0, spare, -1)))] += 1
+        remaining -= 1
     return allocation
 
 
@@ -292,9 +303,9 @@ def stratified_validation_from_grid(
         base[2] + (iz.astype(np.float32) + 0.5) * spacing,
     )).astype(np.float32)
     flat_thick = None if thick is None else thick.reshape(-1)
-    flat_normals = (
-        sdf_grid_normals(values, spacing).reshape(-1, 3)
-        if include_normals else None)
+    # Normals only where the sample is; the full-grid pass cost ~0.07 s per fit.
+    normals = (sdf_grid_normals_at(values, spacing, indices)
+               if include_normals else None)
     return ValidationSample(
         points=points,
         values=values.reshape(-1)[indices],
@@ -303,7 +314,7 @@ def stratified_validation_from_grid(
         dx=spacing,
         thickness=None if flat_thick is None else flat_thick[indices],
         thickness_reference=_positive_thickness_median(flat_thick),
-        normals=None if flat_normals is None else flat_normals[indices],
+        normals=normals,
     )
 
 

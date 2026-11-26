@@ -9,7 +9,11 @@ usage: python detail_zone_worker.py <job.npz>
 
 The job file holds the zone's normalized mesh (``vertices``, ``faces``) and a
 JSON ``job`` string: grid ``n``, ``margin``, SDF options, ``device``, ``seed``
-and the ``OptimizationWorker`` keyword arguments.  Progress, preview frames
+and the ``OptimizationWorker`` keyword arguments.  With ``closed_target`` it
+also holds the full mesh and the crop box in the zone frame
+(``full_vertices``, ``full_faces``, ``crop_lo``, ``crop_hi``); the zone is
+then fitted to the full mesh clipped by the crop box (see
+``detail_zones.close_zone_target``).  Progress, preview frames
 and the result are written to stdout as JSON lines prefixed with
 ``detail_zones.MESSAGE_PREFIX``; any other output is log text.
 """
@@ -68,9 +72,20 @@ def run(job_path: str) -> int:
             offsets_vox=sparse_band_offsets(0.0),
             thickness_sampling_power=float(job.get("thickness_sampling_power", 1.0)))
 
+    grid = np.asarray(result.grid, dtype=np.float32)
+    if job.get("closed_target") and "full_vertices" in archive.files:
+        # Fit the full mesh clipped by the crop box instead of the open crop.
+        full = SdfComputer(device=job.get("device"))
+        full.set_mesh(np.ascontiguousarray(archive["full_vertices"], dtype=np.float32),
+                      np.ascontiguousarray(archive["full_faces"], dtype=np.int32))
+        grid, samples = dz.close_zone_target(
+            grid, result.origin, float(result.dx), samples,
+            lambda pts: full.query_points(np.ascontiguousarray(pts, np.float32)),
+            archive["crop_lo"], archive["crop_hi"])
+
     base_kwargs = dict(job["kwargs"])
     base_kwargs.update(
-        sdf_target_np=np.asarray(result.grid, dtype=np.float32),
+        sdf_target_np=grid,
         sdf_samples=samples,
         origin=result.origin,
         dx=result.dx,
@@ -79,6 +94,10 @@ def run(job_path: str) -> int:
         sdf_blowup_fraction=0.0,
         sdf_computer=computer,
     )
+    # Bone awareness of the base fit, in this zone's normalized frame.
+    from bone_motion import RigMotionData, zone_fit_kwargs
+    zone_fit_kwargs(base_kwargs, RigMotionData.from_arrays(archive),
+                    float(job.get("bone_motion_voxel", 0.0)), float(result.dx))
     total = int(base_kwargs.get("num_steps", 0) or 0)
     state = {"sent": 0.0}
 

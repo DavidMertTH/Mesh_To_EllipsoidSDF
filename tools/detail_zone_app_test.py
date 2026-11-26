@@ -75,8 +75,10 @@ class DetailZoneAppTest(unittest.TestCase):
         cls.window = MainWindow(mesh_dir=tmp / "meshes")
         w = cls.window
         w._settings = dict(w._settings)
+        # Seam handling pinned on: the user's saved settings may have it off.
         w._settings.update(detail_zones=True, detail_zone_threshold_vox=4.0,
-                           detail_zone_max_grid=160, use_sparse_sdf=True)
+                           detail_zone_max_grid=160, use_sparse_sdf=True,
+                           detail_zone_seams=True)
         w._spin_max_steps.setValue(300)
         w._spin_num_ellipsoids.setValue(12)
         w._spin_max_ellipsoids.setValue(30)
@@ -127,6 +129,7 @@ class DetailZoneAppTest(unittest.TestCase):
         self.assertIsNotNone(shape)
         self.assertEqual(len(shape), len(centers))
         self.assertTrue(w._btn_fit.isEnabled())
+        self.assertIn("seam(s) refitted", w._status.currentMessage())
 
     def test_parallel_zones_merge(self):
         plan = self._fit(detail_zone_processes=True)

@@ -317,17 +317,21 @@ class NativePoseUiTest(unittest.TestCase):
         self.assertFalse(self.panel._pose_training_running)
         self.assertIn("Unity API", host._status.showMessage.call_args.args[0])
 
-    def test_workflow_button_requests_bind_sdf_then_fits_base_and_morph_poses(self):
+    def test_workflow_button_fits_the_base_in_the_preview_pose(self):
         host = self.host()
         host._start_base_pose_optimization = mock.Mock()
         self.panel.set_joint_rotation(1, 2, 55)
+        shown = self.panel.current_pose
         self.panel.fitRequested.connect(lambda base, morphs: host._on_native_fit_requested(base, morphs))
         self.panel._btn_workflow.click()
         self.assertIs(host._pending_systematic_after_sdf, self.rig)
         self.assertTrue(self.panel._pose_training_running)
         self.assertIsNone(host._last_mesh_result)
-        self.assertEqual(self.panel.current_pose_index, 0)
-        np.testing.assert_allclose(host._sdf.set_mesh.call_args.args[0], self.rig.vertices)
+        # the base SDF is the mesh in the shown (edited) pose, not the bind pose
+        expected = MainWindow._assignment_mesh(self.rig, shown)
+        np.testing.assert_allclose(host._sdf.set_mesh.call_args.args[0], expected, atol=1e-6)
+        self.assertGreater(float(np.abs(expected - self.rig.vertices).max()), 1e-3)
+        self.assertTrue(MainWindow._same_pose(self.rig.skeleton, host._native_sdf_context[1], shown))
         host._on_compute_all.assert_called_once()
         host._last_mesh_result = object()
         host._start_systematic_after_sdf()
@@ -336,6 +340,22 @@ class NativePoseUiTest(unittest.TestCase):
         self.assertTrue(host._pending_base_assign_after_fit)
         self.assertTrue(host._pending_pose_corrective_after_base_fit)
         self.assertTrue(self.panel._pose_training_running)
+
+    def test_base_fit_uses_the_paused_animation_frame(self):
+        host = self.host()
+        host._start_base_pose_optimization = mock.Mock()
+        host._sdf_worker = None
+        host._native_sdf_context = (self.rig, Pose.t_pose(), (0, 0, 0))   # bind SDF is ready
+        frame = self.rig.poses[1]
+        self.panel._anim_active = True
+        self.panel._anim_pose = frame
+        self.panel.fitRequested.connect(lambda base, morphs: host._on_native_fit_requested(base, morphs))
+        self.panel._btn_fit_base.click()
+        host._start_base_pose_optimization.assert_not_called()   # needs the frame's SDF first
+        host._on_compute_all.assert_called_once()
+        np.testing.assert_allclose(host._sdf.set_mesh.call_args.args[0],
+                                   MainWindow._assignment_mesh(self.rig, frame), atol=1e-6)
+        self.assertTrue(MainWindow._same_pose(self.rig.skeleton, host._native_sdf_context[1], frame))
 
     def test_base_button_reuses_a_finished_bind_sdf_and_skips_morph_poses(self):
         host = self.host(make_library(self.rig))

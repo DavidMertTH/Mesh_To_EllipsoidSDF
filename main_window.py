@@ -86,10 +86,12 @@ import detail_zone_stage
 from pose_correctives import PoseCorrectiveLibrary, PoseCorrectiveWorker
 from native_morph import NativeMorphDriver
 from native_morph_io import default_morph_fit_path, load_native_morph_fit, save_native_morph_fit
+import primitive_set_io
 from morph_curve_panel import MorphCurvePanel
 from morph_error import SurfaceErrorMeter
 from morph_error_panel import MorphErrorPanel
 from morph_function import JointFunctionModel
+from direct_morph_fit import DirectFitSettings, DirectFunctionWorker
 from rig_world_transform import RigWorldTransform
 from run_tracker import RunTrackerPanel
 from dashboard import DashboardPanel
@@ -104,6 +106,7 @@ from bone_ellipsoid_mapper import (
     apply_attachment_parameter_transform,
     attachment_parameter_transform,
 )
+from bone_motion import build_rig_motion
 from skeleton import Bone, Pose, Skeleton, mat4_compose, quat_from_matrix, quat_multiply
 
 # Supported mesh file extensions (trimesh + glTF for rigged)
@@ -696,6 +699,8 @@ class MainWindow(QtWidgets.QMainWindow):
         # Single unified viewport: mesh + skeleton + ellipsoids together.
         self._viewer = SceneViewer3D()
         self._viewer.connect_ellipsoid_metric_changed(self._on_view_ellipsoid_metric_changed)
+        # Clicked primitives show the bone they are assigned to.
+        self._viewer.set_primitive_info_provider(self._primitive_bone_info)
         self._active_ellipsoid_metric = self._viewer.ellipsoid_metric_mode()
         # The Slice panel shows the mesh SDF or the color-coded fit error.
         # Without a CUDA GPU the n³ SDF runs on the CPU, so start at a much
@@ -872,6 +877,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._morph_preview_timer.timeout.connect(self._on_morph_preview_tick)
         self._morph_last_tick = time.perf_counter()
         self._pending_systematic_after_sdf = None
+        self._pending_full_fit_after_sdf = None
         self._fitted_primitive_rotation = (0.0, 0.0, 0.0)
         self._native_sdf_context = None
         self._fitted_primitive_context = None
@@ -967,6 +973,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self._default_workspace_resize_pending = (
             not self._restore_workspace_layout())
         self._schedule_workspace_dock_tab_style()
+        # File: save/open a primitive set (primitives + joint curves) of the rig.
+        self._file_menu = self.menuBar().addMenu("File")
+        act_open_set = self._file_menu.addAction(
+            "Open primitive set…", lambda: MainWindow._on_open_primitive_set(self))
+        act_open_set.setShortcut(QtGui.QKeySequence.Open)
+        act_save_set = self._file_menu.addAction(
+            "Save primitive set…", lambda: MainWindow._on_save_primitive_set(self))
+        act_save_set.setShortcut(QtGui.QKeySequence.Save)
         # 'Settings' is a clickable menu-bar entry (not a submenu) that opens a
         # small dialog with the detailed fitting knobs + theme colours.
         self._settings_action = self.menuBar().addAction(
@@ -1272,8 +1286,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._chk_bone_aware = QtWidgets.QCheckBox("Bone-aware")
         self._chk_bone_aware.setChecked(True)
         self._chk_bone_aware.setToolTip(
-            "Penalizes ellipsoids that span more than one bone — a little\n"
-            "overlap is fine, but no ellipsoid should span multiple bones.")
+            "Fit primitives that stay on the skin when the rig moves: surface\n"
+            "that would drift off the mesh in bent test poses is penalised, and\n"
+            "primitives straddling a mobile joint are split at that joint.\n"
+            "Settings → Advanced → Bone-awareness.")
 
         # Fit scope: whole mesh at once, or one independent SDF+fit per bone.
         self._cmb_fit_scope = QtWidgets.QComboBox()
@@ -1774,6 +1790,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._rig_panel.animationStateChanged.connect(self._on_animation_state_changed)
         self._rig_panel.saveMorphRequested.connect(self._on_save_morph_fit)
         self._rig_panel.loadMorphRequested.connect(self._on_load_morph_fit)
+        self._rig_panel.savePrimitiveSetRequested.connect(
+            lambda: MainWindow._on_save_primitive_set(self))
+        self._rig_panel.openPrimitiveSetRequested.connect(
+            lambda: MainWindow._on_open_primitive_set(self))
         self._rig_panel.exportUnityRequested.connect(self._on_export_unity_clicked)
 
     # ── runtime light/dark switching ──────────────────────────────────────
@@ -2100,6 +2120,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._morph_driver = None
         self._morph_preview_timer.stop()
         self._pending_systematic_after_sdf = None
+        self._pending_full_fit_after_sdf = None
         try:
             mesh = load_and_prepare(path, target_scale=1.0)
             verts = mesh.vertices.view(np.ndarray)
@@ -2130,6 +2151,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._morph_driver = None
         self._morph_preview_timer.stop()
         self._pending_systematic_after_sdf = None
+        self._pending_full_fit_after_sdf = None
         self._rig_panel.setVisible(True)  # Reveal rig/FBX options
         self._rig_panel.setChecked(True)
         self._rig_panel.set_rigged_mesh(rigged)
@@ -2159,6 +2181,45 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self._on_compute_all()
 
+    def _primitive_bone_info(self, index: int, count: int):
+        """Rig assignment of displayed primitive *index* (viewer info provider).
+
+        Only a bone layout with exactly the displayed population count is
+        trusted; a live fit or a detail-zone preview shows other primitives.
+        """
+        panel = getattr(self, "_rig_panel", None)
+        rig = panel.rigged_mesh if panel is not None and panel.is_active else None
+        if rig is None:
+            return None
+        bones = rig.skeleton.bones
+        layout = panel.bone_local
+        if layout is None or layout.num_ellipsoids != count or not 0 <= index < count:
+            return {"note": "Not assigned (run 1 · Fit Base Pose)"}
+
+        def name(bone_index):
+            bone_index = int(bone_index)
+            return bones[bone_index].name if 0 <= bone_index < len(bones) else f"#{bone_index}"
+
+        assignments = np.asarray(layout.bone_assignments).reshape(-1)
+        bone_index = int(assignments[index])
+        same_bone = np.flatnonzero(assignments == bone_index)
+        info = {
+            "bone_index": bone_index,
+            "bone_name": name(bone_index),
+            "parent_name": None,
+            "bone_primitive_count": int(len(same_bone)),
+            "bone_primitive_rank": int(np.searchsorted(same_bone, index)),
+            "local_center": np.asarray(layout.local_centers[index], dtype=np.float64),
+        }
+        if 0 <= bone_index < len(bones):
+            parent = int(bones[bone_index].parent_index)
+            info["parent_name"] = name(parent) if parent >= 0 else None
+        if layout.attachment_joints is not None and layout.attachment_weights is not None:
+            pairs = [(name(j), float(w)) for j, w in zip(
+                layout.attachment_joints[index], layout.attachment_weights[index]) if w > 1e-3]
+            info["attachments"] = sorted(pairs, key=lambda pair: -pair[1])
+        return info
+
     def _show_skeleton_for_pose(self, rigged, pose):
         """Render skeleton bones for a given pose (None = bind pose)."""
         world = rigged.skeleton.compute_world_transforms(pose)
@@ -2180,6 +2241,60 @@ class MainWindow(QtWidgets.QMainWindow):
             joint_names=[bone.name for bone in rigged.skeleton.bones],
             joint_dofs=[bone.joint_dof for bone in rigged.skeleton.bones],
             rig_key=rigged.skeleton, joint_angles=angles, joint_edited=edited)
+
+    def _bone_motion_data(self, num_poses: int):
+        """Rig motion for bone-aware fitting, in the frame of the fit to start.
+
+        The base fit runs on the rig mesh deformed into the SDF's source pose
+        and rotated by the display rotation about the bind-pose pivot.  The
+        motion data must live in exactly that frame; if the mesh on screen does
+        not match it, the term is skipped instead of pulling in wrong places.
+        """
+        rigged = self._rig_panel.rigged_mesh
+        if rigged is None or int(num_poses) <= 0:
+            return None
+        context = getattr(self, "_fitted_primitive_context", None)
+        base_pose = (context[1] if context is not None and context[0] is rigged
+                     else Pose.t_pose())
+        angles = tuple(float(a) for a in getattr(self, "_fitted_primitive_rotation", (0, 0, 0)))
+        rotation = rotation_matrix(*angles) if any(angles) else None
+        try:
+            data = build_rig_motion(
+                rigged.skeleton, rigged.vertices, rigged.faces,
+                rigged.skin_joints, rigged.skin_weights, base_pose,
+                frame_rotation=rotation,
+                frame_pivot=getattr(self, "_mesh_rot_center", None),
+                num_poses=int(num_poses))
+        except Exception as exc:
+            print(f"[BoneMotion] disabled for this fit: {exc}")
+            return None
+        geometry = self._viewer.mesh_geometry()
+        if geometry is not None and len(geometry[0]) == len(data.vertices):
+            shown = np.asarray(geometry[0], dtype=np.float32)
+            extent = float(np.ptp(shown, axis=0).max()) or 1.0
+            error = float(np.abs(shown - data.vertices).max())
+            if error > 1.0e-3 * extent:
+                print(f"[BoneMotion] disabled: rig frame does not match the fitted "
+                      f"mesh (max deviation {error:.4g})")
+                return None
+        return data
+
+    def _seam_joint_positions(self, motion=None):
+        """Mobile rig joints in the frame of the fit to start (None without a matching rig).
+
+        Detail-zone seams use them so the free seam band never reaches past a
+        joint.  Reuses the fit's bone-motion data; otherwise builds it with a
+        single test pose, which also checks that the rig matches the mesh.
+        """
+        if motion is None:
+            rig_panel = getattr(self, "_rig_panel", None)
+            if rig_panel is None or rig_panel.rigged_mesh is None:
+                return None
+            motion = MainWindow._bone_motion_data(self, 1)
+        if motion is None:
+            return None
+        mobile = np.asarray(motion.joint_mobile, dtype=bool)
+        return np.asarray(motion.joint_positions, dtype=np.float32)[mobile]
 
     @staticmethod
     def _compute_bone_centers(rigged) -> np.ndarray | None:
@@ -2290,7 +2405,10 @@ class MainWindow(QtWidgets.QMainWindow):
         library = getattr(self, "_pose_correctives", None)
         if library is not None and library.base is not self._rig_panel.bone_local:
             library = None
-        panel.set_source(rig, library)
+        function = None
+        if rig is not None and library is not None and not getattr(self._rig_panel, "_pose_training_running", False):
+            function = MainWindow._joint_function_for(self, library)
+        panel.set_source(rig, library, function)
 
     def _render_rig_primitives(self, pose, *, frame=None, dt=0.0, playback_time=None):
         """Draw the rig primitives in *pose*: morphed when a morph fit exists, else the base."""
@@ -2334,6 +2452,7 @@ class MainWindow(QtWidgets.QMainWindow):
         panel = self._rig_panel
         try:
             model = JointFunctionModel(panel.rigged_mesh.skeleton, library)
+            model.gate_by_geometry(panel.rigged_mesh)
             text = f"Joint functions: {model.summary()} · fitted in {model.fit_seconds:.1f} s"
         except (ValueError, np.linalg.LinAlgError) as exc:
             model, text = None, f"Joint functions unavailable: {exc}"
@@ -2379,8 +2498,10 @@ class MainWindow(QtWidgets.QMainWindow):
             dt, self._error_pending_dt = self._error_pending_dt, 0.0
         meter = getattr(self, "_error_meter", None)
         try:
-            if meter is None or not meter.matches(rig, base):
-                meter = SurfaceErrorMeter(rig, base, getattr(library, "base_pose", None))
+            skip_buried = bool(getattr(self, "_settings", {}).get("direct_fit_ignore_buried", True))
+            if meter is None or not meter.matches(rig, base, skip_buried):
+                meter = SurfaceErrorMeter(rig, base, getattr(library, "base_pose", None),
+                                          skip_buried=skip_buried)
                 self._error_meter = meter
             series = {"none": base}
             if active != "none":
@@ -2559,35 +2680,59 @@ class MainWindow(QtWidgets.QMainWindow):
         self.stop_optimization()
         self._stop_pose_corrective_fit()
         self._morph_preview_timer.stop()
-        # The base pose is the bind pose (frame 0 of the joint-range poses).
-        self._suppress_pose_sdf_recompute = True
-        try:
-            self._rig_panel.reset_pose_to_start(emit=True)
-        finally:
-            self._suppress_pose_sdf_recompute = False
+        # The base is fitted in the pose shown in the preview: the paused
+        # animation frame, else the timeline pose (with manual joint edits).
+        # Morph keys are stored relative to it (``base_fit_pose``).
+        self._rig_panel.pause_animation()
+        pose = MainWindow._preview_pose(self)
         self._cancel_pending_pose_sdf()
         rm = self._rig_panel.rigged_mesh
         self._pending_systematic_after_sdf = rm
         self._pending_systematic_fit_morphs = bool(fit_morphs)
         self._rig_panel.set_auto_pipeline_running(True)
-        if MainWindow._bind_pose_sdf_ready(self, rm):
+        if MainWindow._pose_sdf_ready(self, rm, pose):
             self._start_systematic_after_sdf()
             return
-        # Needs a fresh bind-pose SDF even if the user previously scrubbed to
-        # another pose or manually edited joints.
-        self._ensure_sdf_idle()
-        self._set_rig_sdf_mesh(self._apply_rotation(rm.vertices), rm.faces, Pose.t_pose())
-        self._last_mesh_result = None
-        self._on_compute_all()
+        MainWindow._compute_rig_pose_sdf(self, rm, pose)
 
-    def _bind_pose_sdf_ready(self, rigged) -> bool:
-        """Whether the finished mesh SDF already is this rig's bind pose."""
+    def _preview_pose(self) -> Pose:
+        """The pose shown in the rig preview (animation frame or timeline), copied."""
+        pose = self._rig_panel.current_pose
+        if pose is None:
+            return Pose.t_pose()
+        return Pose(pose.name, {int(i): np.array(local, dtype=np.float64, copy=True)
+                                for i, local in pose.bone_locals.items()})
+
+    @staticmethod
+    def _same_pose(skeleton, a, b) -> bool:
+        for index, bone in enumerate(skeleton.bones):
+            bind = bone.local_bind_transform
+            if not np.allclose(a.bone_locals.get(index, bind), b.bone_locals.get(index, bind),
+                               rtol=0.0, atol=1.0e-9):
+                return False
+        return True
+
+    def _pose_sdf_ready(self, rigged, pose) -> bool:
+        """Whether the finished mesh SDF already is this rig in ``pose``."""
         context = getattr(self, "_native_sdf_context", None)
         return (self._last_mesh_result is not None
                 and getattr(self, "_sdf_worker", None) is None
                 and not getattr(self, "_sdf_finalize_active", False)
                 and context is not None and context[0] is rigged
-                and not context[1].bone_locals and not any(context[2]))
+                and tuple(context[2]) == tuple(getattr(self, "_mesh_rotation", (0, 0, 0)))
+                and MainWindow._same_pose(rigged.skeleton, context[1], pose))
+
+    def _bind_pose_sdf_ready(self, rigged) -> bool:
+        """Whether the finished mesh SDF already is this rig's bind pose."""
+        return MainWindow._pose_sdf_ready(self, rigged, Pose.t_pose())
+
+    def _compute_rig_pose_sdf(self, rigged, pose) -> None:
+        """Start the mesh SDF of the rig deformed into ``pose``."""
+        self._ensure_sdf_idle()
+        deformed = MainWindow._assignment_mesh(rigged, pose)
+        self._set_rig_sdf_mesh(self._apply_rotation(deformed), rigged.faces, pose)
+        self._last_mesh_result = None
+        self._on_compute_all()
 
     def _prepare_model_change(self):
         """Retire all work before replacing its rig and shared SDF mesh."""
@@ -2596,7 +2741,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 or self._batched_worker is not None or self._region_fit_worker is not None
                 or self._region_sdf_worker is not None or self._bonesep_ctl is not None
                 or getattr(self, "_detail_zone_stage", None) is not None
-                or self._pending_systematic_after_sdf is not None):
+                or self._pending_systematic_after_sdf is not None
+                or getattr(self, "_pending_full_fit_after_sdf", None) is not None):
             self._cancel_active_work(api_job_id=self._api_job_id, api_reason="Model changed")
         self._morph_preview_timer.stop()
         self._rig_panel.stop_animation(notify=False)
@@ -2675,6 +2821,121 @@ class MainWindow(QtWidgets.QMainWindow):
         self._rig_panel.set_morph_library_count(len(library.keys))
         self._on_rig_pose_changed(self._rig_panel.current_pose_index)
         self._status.showMessage(f"Loaded {len(library.keys)} morph keys from {Path(path).name}")
+
+    # ── Primitive sets (primitives + joint curves in one file) ──────────────
+
+    def _primitive_set_source(self):
+        """(rig, base, library or None) when the rig has primitives to save, else None."""
+        panel = self._rig_panel
+        rm = panel.rigged_mesh if panel.is_active else None
+        base = panel.bone_local
+        if rm is None or base is None:
+            return None
+        library = self._pose_correctives
+        if library is not None and library.base is not base:
+            library = None
+        return rm, base, library
+
+    def _on_save_primitive_set(self):
+        """Save the rig's primitives with their joint curves (functions of the joint rotations)."""
+        source = MainWindow._primitive_set_source(self)
+        if source is None:
+            self._status.showMessage(
+                "No primitives to save: load a rigged model and fit it, or open a primitive set.")
+            return
+        if self._api_job_id is not None or self._rig_panel._pose_training_running:
+            self._status.showMessage("Wait until the running fit has finished, then save the primitive set.")
+            return
+        rm, base, library = source
+        start = getattr(self, "_primitive_set_path", None)
+        if start is None:
+            start = primitive_set_io.default_primitive_set_path(self._current_mesh_name or rm.mesh_name)
+            try:
+                start.parent.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Save primitive set", str(start), primitive_set_io.FILE_FILTER)
+        if not path:
+            return
+        if not Path(path).suffix:
+            path += ".json"
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        try:
+            # Curves are the joint functions fitted to the morph keys (cached), or
+            # the ones a previously opened set brought along.
+            curves = MainWindow._joint_function_for(self, library) if library is not None else None
+            out = primitive_set_io.save_primitive_set(
+                path, rm, base, base_pose=library.base_pose if library is not None else None,
+                curves=curves)
+        except (OSError, ValueError, np.linalg.LinAlgError) as exc:
+            self._status.showMessage(f"Primitive set could not be saved: {exc}")
+            return
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        self._primitive_set_path = out
+        if curves is not None:
+            detail = f"{base.num_ellipsoids} primitives + {len(curves.contexts)} curves"
+        elif library is not None:
+            detail = (f"{base.num_ellipsoids} primitives without curves "
+                      "(curves need at least 5 fitted morph poses)")
+        else:
+            detail = f"{base.num_ellipsoids} primitives without curves (fit morph poses for curves)"
+        self._status.showMessage(f"Saved primitive set: {detail} → {out}")
+
+    def _on_open_primitive_set(self):
+        """Open a saved primitive set onto the loaded rig (same skeleton required)."""
+        panel = self._rig_panel
+        rm = panel.rigged_mesh if panel.is_active else None
+        if rm is None:
+            self._status.showMessage(
+                "Load the rigged model first; the primitive set is placed on its skeleton.")
+            return
+        if self._api_job_id is not None or panel._pose_training_running:
+            self._status.showMessage("Wait until the running fit has finished, then open the primitive set.")
+            return
+        previous = getattr(self, "_primitive_set_path", None)
+        start = (Path(previous).parent if previous is not None
+                 else primitive_set_io.DEFAULT_PRIMITIVE_SET_DIR)
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Open primitive set", str(start if start.exists() else ""),
+            primitive_set_io.FILE_FILTER)
+        if not path:
+            return
+        try:
+            primitive_set = primitive_set_io.load_primitive_set(rm, path)
+        except (OSError, ValueError, np.linalg.LinAlgError) as exc:
+            self._status.showMessage(f"Primitive set could not be opened: {exc}")
+            return
+        MainWindow._apply_primitive_set(self, primitive_set, path)
+
+    def _apply_primitive_set(self, primitive_set, path):
+        """Replace the rig's primitives (and morph data) with an opened set."""
+        panel = self._rig_panel
+        self._morph_preview_timer.stop()
+        panel.set_bone_local(primitive_set.base)
+        self._morph_driver = None
+        curves = primitive_set.curves
+        name = Path(path).name
+        if curves is not None:
+            # A key-less library carries the base pose; the stored curves drive it.
+            self._pose_correctives = primitive_set.library
+            self._joint_function = (primitive_set.library, len(primitive_set.library.keys), curves)
+            if hasattr(panel, "set_morph_model"):
+                panel.set_morph_model("function")
+            panel.set_function_summary(f"Joint functions: {curves.summary()} · from {name}")
+        else:
+            self._pose_correctives = None
+            self._joint_function = None
+            panel.set_function_summary("")
+        self._primitive_set_path = Path(path)
+        self._on_rig_pose_changed(panel.current_pose_index)
+        message = (f"Opened {primitive_set.count} primitives"
+                   + (f" + {len(curves.contexts)} curves" if curves is not None else " (no curves)")
+                   + f" from {name}")
+        if primitive_set.warnings:
+            message += " · " + " ".join(primitive_set.warnings)
+        self._status.showMessage(message)
 
     def _recompute_pose_sdf(self) -> None:
         """Debounced async SDF recompute for the current rig pose.
@@ -2931,7 +3192,15 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         if not self._ensure_pose_corrective_base():
             return
-        self._on_pose_corrective_fit_clicked(force_full_window=True)
+        MainWindow._start_morph_stage(self)
+
+    def _start_morph_stage(self) -> None:
+        """Step 2 of the native workflow: direct joint functions or per-pose morph keys."""
+        if (self._api_job_id is None
+                and getattr(self._rig_panel, "morph_method", "keys") == "direct"):
+            MainWindow._start_direct_function_fit(self)
+        else:
+            self._on_pose_corrective_fit_clicked(force_full_window=True)
 
     def _start_base_pose_optimization(self) -> None:
         num, max_count = MainWindow._plan_detail_zones(self)
@@ -3091,6 +3360,15 @@ class MainWindow(QtWidgets.QMainWindow):
             context_depth=morph_settings.context_depth,
             context_falloff=morph_settings.context_falloff,
             device=self._device,
+            # Detail zones of the base fit (fingers, toes) are refitted per
+            # pose on their own grid; ignored when the base changed since.
+            detail_zones=(getattr(self, "_detail_zone_record", None)
+                          if self._api_job_id is None
+                          and bool(self._settings.get("detail_zone_morph_poses", True))
+                          else None),
+            seam_stitch_steps=detail_zone_stage.seam_settings(self._settings)["morph_stitch_steps"],
+            reuse_unchanged_zones=bool(self._settings.get("detail_zone_reuse_unchanged", True)),
+            neutral_reference=bool(self._settings.get("pose_fit_neutral_reference", True)),
             parent=self,
         )
 
@@ -3145,6 +3423,7 @@ class MainWindow(QtWidgets.QMainWindow):
             worker.wait()
         if worker is not None:
             self._rig_panel.set_auto_pipeline_running(False)
+            self._rig_panel.set_fit_live_text("")
             MainWindow._finish_pose_corrective_run(self)
 
     def _finish_pose_corrective_run(self):
@@ -3156,6 +3435,179 @@ class MainWindow(QtWidgets.QMainWindow):
     def _pose_corrective_event_is_current(self):
         sender = getattr(self, "sender", lambda: None)()
         return not isinstance(sender, PoseCorrectiveWorker) or sender is self._pose_corrective_worker
+
+    # ── Rig-mode: direct joint-function fit (morph method "direct") ──────
+    #
+    # The worker occupies the ``_pose_corrective_worker`` slot, so Stop, model
+    # changes and every "is a fit running" guard treat it like the key fit.
+
+    def _direct_fit_settings(self) -> DirectFitSettings:
+        """Panel values plus the persisted pose-refit locks and radius trust.
+
+        Centres have their own switch (``direct_fit_position``): the pose-refit
+        position lock exists because free centres made independent per-pose
+        key fits noisy, which does not apply to the shared direct-fit function.
+        """
+        flags = MainWindow._api_pose_fit_transform_flags(self._settings, None)
+        values = self._rig_panel.direct_fit_values()
+        return DirectFitSettings(
+            poses=values["poses"], steps=values["steps"], coverage=values["coverage"],
+            hidden=values.get("hidden", 0), auto_stop=values.get("auto_stop", True),
+            ignore_buried=bool(self._settings.get("direct_fit_ignore_buried", True)),
+            optimize_centers=bool(self._settings.get("direct_fit_position", True)),
+            optimize_radii=flags["optimize_radii"],
+            optimize_rotations=flags["optimize_rotations"],
+            optimize_exponents=flags["optimize_shape_exponents"],
+            radii_trust=float(self._settings.get("parameter_radii_trust_factor", 6.0)))
+
+    def _start_direct_function_fit(self) -> None:
+        """Fit the base's joint functions directly on random poses (no morph keys)."""
+        panel = self._rig_panel
+        if not panel.is_active:
+            return
+        if not getattr(panel, "shape_fitting_enabled", True):
+            self._status.showMessage(
+                "Shape Fitting is off — using bone-driven base primitives only.")
+            return
+        rm, base = panel.rigged_mesh, panel.bone_local
+        if rm is None or base is None:
+            self._status.showMessage("Fit a base pose and assign the primitives to bones first.")
+            return
+        try:
+            settings = MainWindow._direct_fit_settings(self)
+        except (ValueError, TypeError) as exc:
+            self._status.showMessage(f"Joint functions unavailable: {exc}")
+            return
+        self._morph_preview_timer.stop()
+        self.stop_optimization()
+        self._stop_pose_corrective_fit()
+        library = self._pose_correctives
+        if library is not None and library.base is not base:
+            library = None
+        worker = DirectFunctionWorker(
+            rigged_mesh=rm, base=base,
+            base_pose=library.base_pose if library is not None else Pose.t_pose(),
+            settings=settings, library=library, device=self._device, parent=self)
+        worker.progress.connect(self._on_direct_fit_progress)
+        worker.metrics.connect(self._on_direct_fit_metrics)
+        worker.failed.connect(self._on_direct_fit_failed)
+        worker.finished.connect(self._on_direct_fit_finished)
+        self._pose_corrective_worker = worker
+        self._pose_corrective_cancel_requested = False
+        self._pose_corrective_cancel_message = None
+        self._pose_corrective_last_error = None
+        # Shares the key fit's run slot, so Stop finishes it the same way.
+        self._pose_corrective_run = self._run_tracker.begin_run(
+            mesh_name=self._current_mesh_name, method="joint functions (direct)",
+            num_ellipsoids=int(base.num_ellipsoids), grid_n=0,
+            label="joint functions · surface error % of height")
+        self._btn_fit.setEnabled(False)
+        self._btn_stop.setEnabled(True)
+        self._progress_begin("Joint functions …")
+        panel.set_auto_pipeline_running(True)
+        panel.set_progress(0, DirectFunctionWorker.TOTAL)
+        panel.set_fit_live_text("Sampling the skinned mesh in the training and validation poses…")
+        worker.start()
+        self._status.showMessage(
+            f"Joint functions: direct fit on {settings.poses} random poses "
+            f"({settings.steps:,} steps)…")
+
+    def _direct_fit_event_is_current(self) -> bool:
+        sender = getattr(self, "sender", lambda: None)()
+        return sender is None or sender is self._pose_corrective_worker
+
+    def _on_direct_fit_progress(self, done: int, total: int, message: str) -> None:
+        if not MainWindow._direct_fit_event_is_current(self):
+            return
+        self._rig_panel.set_progress(min(int(done), int(total) - 1), int(total))
+        self._progress_set(100.0 * done / max(1, total), message)
+        self._status.showMessage(message)
+
+    def _on_direct_fit_metrics(self, report) -> None:
+        """Live errors of the direct fit: Analysis curves, rig-panel readout and status line.
+
+        Curves are the surface error in % of the body height: training poses
+        (solid, mean since the last report), validation poses (dashed) and the
+        error without morph (dotted reference).
+        """
+        if not MainWindow._direct_fit_event_is_current(self):
+            return
+        tracker = self._run_tracker
+        if report.validated:
+            if report.step == 0:
+                tracker.set_reference(report.percent(report.start.mean), "no morph")
+            tracker.record_validation(report.step, report.percent(report.latest.mean))
+        if report.train_surface is not None and np.isfinite(report.train_surface):
+            tracker.record_step(report.step, report.percent(report.train_surface))
+        self._rig_panel.set_fit_live_text(report.live_text())
+        self._status.showMessage(report.text())
+
+    def _on_direct_fit_failed(self, message: str) -> None:
+        if not MainWindow._direct_fit_event_is_current(self):
+            return
+        self._pose_corrective_last_error = str(message or "unknown error")
+
+    def _on_direct_fit_finished(self) -> None:
+        """Install the fitted joint functions, show them and save the primitive set."""
+        if not MainWindow._direct_fit_event_is_current(self):
+            return
+        worker = self._pose_corrective_worker
+        self._pose_corrective_worker = None
+        panel = self._rig_panel
+        canceled = self._pose_corrective_cancel_requested
+        self._pose_corrective_cancel_requested = False
+        error, self._pose_corrective_last_error = self._pose_corrective_last_error, None
+        message, self._pose_corrective_cancel_message = self._pose_corrective_cancel_message, None
+        panel.set_auto_pipeline_running(False)
+        panel.set_fit_live_text("")
+        MainWindow._finish_pose_corrective_run(self)
+        self._btn_fit.setEnabled(self._last_mesh_result is not None)
+        self._btn_stop.setEnabled(False)
+        self._progress_end()
+        panel.set_progress(100, 100)
+        model = getattr(worker, "result", None)
+        if canceled or error or model is None:
+            MainWindow._restore_rig_preview(self)
+            self._status.showMessage(f"Joint-function fit failed: {error}" if error
+                                     else message or "Joint-function fit stopped.")
+            return
+        library = worker.library
+        if library.base is not panel.bone_local:
+            self._status.showMessage("The base changed during the joint-function fit; result discarded.")
+            return
+        # Keys of the same base stay for comparison (Show: Morph keys, Pose Error);
+        # the cached joint functions are the direct fit, not a regression on them.
+        self._pose_correctives = library
+        self._joint_function = (library, len(library.keys), model)
+        self._morph_driver = None
+        panel.set_morph_library_count(len(library.keys))
+        panel.set_morph_model("function")
+        summary = worker.summary()
+        panel.set_function_summary(f"Joint functions: {summary}")
+        path = MainWindow._autosave_direct_fit(self, library, model)
+        panel.set_function_fit_info(
+            f"Joint functions fitted directly ({worker.pose_count} poses)"
+            + (f" · {len(library.keys)} morph keys kept for comparison" if library.keys else ""), path)
+        MainWindow._sync_morph_curves(self)
+        MainWindow._restore_rig_preview(self)
+        self._status.showMessage(
+            f"Joint functions fitted: {summary}"
+            + (f" · saved to {path}" if path is not None else ""))
+
+    def _autosave_direct_fit(self, library, model):
+        """Save base + joint functions as ``<mesh>_joint_functions.json`` (not the user's own set)."""
+        rm = self._rig_panel.rigged_mesh
+        default = primitive_set_io.default_primitive_set_path(self._current_mesh_name or rm.mesh_name)
+        path = default.with_name(default.name.replace("_primitive_set.json", "_joint_functions.json"))
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            out = primitive_set_io.save_primitive_set(
+                path, rm, library.base, base_pose=library.base_pose, curves=model)
+        except (OSError, ValueError, np.linalg.LinAlgError) as exc:
+            self._status.showMessage(f"Joint functions fitted, but could not be saved: {exc}")
+            return None
+        self._primitive_set_path = out
+        return out
 
     def _pose_corrective_fit_kwargs(self) -> dict:
         """Optimizer settings for fixed-ID per-pose corrective fits."""
@@ -3852,6 +4304,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 )
             elif getattr(self, "_pending_systematic_after_sdf", None) is not None:
                 QtCore.QTimer.singleShot(0, self._start_systematic_after_sdf)
+            elif getattr(self, "_pending_full_fit_after_sdf", None) is not None:
+                QtCore.QTimer.singleShot(0, self._start_full_fit_after_sdf)
             else:
                 QtCore.QTimer.singleShot(
                     250,
@@ -3920,6 +4374,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._progress_end()
 
     def _on_sdf_failed(self, msg: str) -> None:
+        self._pending_full_fit_after_sdf = None
         if getattr(self, "_pending_systematic_after_sdf", None) is not None:
             self._pending_systematic_after_sdf = None
             self._rig_panel.set_auto_pipeline_running(False)
@@ -4028,7 +4483,26 @@ class MainWindow(QtWidgets.QMainWindow):
                 and self._has_skin_for_bonesep()):
             self._start_bone_separation_manual()
             return
+        # Rig mode: the base is fitted in the pose shown in the preview (an
+        # animation frame never updates the mesh SDF on its own).
+        rig = self._rig_panel.rigged_mesh if self._rig_panel.is_active else None
+        if rig is not None and self._api_job_id is None:
+            self._rig_panel.pause_animation()
+            pose = MainWindow._preview_pose(self)
+            if not MainWindow._pose_sdf_ready(self, rig, pose):
+                self._cancel_pending_pose_sdf()
+                self._pending_full_fit_after_sdf = rig
+                self._status.showMessage(f"Computing the SDF of the preview pose ({pose.name}) …")
+                MainWindow._compute_rig_pose_sdf(self, rig, pose)
+                return
         self._start_full_object_fit()
+
+    def _start_full_fit_after_sdf(self) -> None:
+        rig = getattr(self, "_pending_full_fit_after_sdf", None)
+        self._pending_full_fit_after_sdf = None
+        if (rig is self._rig_panel.rigged_mesh and self._api_job_id is None
+                and self._last_mesh_result is not None):
+            self._start_full_object_fit()
 
     def _start_full_object_fit(self) -> None:
         """Start the normal whole-mesh optimizer with the live fit settings."""
@@ -4102,6 +4576,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._pending_pose_corrective_after_base_fit = False
         self._pending_base_assign_after_fit = False
         self._pending_systematic_after_sdf = None
+        self._pending_full_fit_after_sdf = None
         self._pose_corrective_cancel_message = (
             "API job canceled." if api_job_id is not None else "Stopped."
         )
@@ -4729,6 +5204,8 @@ class MainWindow(QtWidgets.QMainWindow):
             "pose_fit_live_preview", "pose_fit_color_changes",
             "pose_fit_size_tolerance_pct", "pose_fit_color_span_pct", "pose_fit_growth_color",
             "pose_fit_shrink_color", "pose_fit_neutral_color",
+            "pose_fit_neutral_reference", "bone_motion_poses", "direct_fit_position",
+            "direct_fit_ignore_buried",
             *detail_zone_stage.SETTING_KEYS,
         }
         ignored = sorted(
@@ -4859,6 +5336,16 @@ class MainWindow(QtWidgets.QMainWindow):
             advanced_settings.pop("size_region_min_capacity", 2))
         region_area_power = float(
             advanced_settings.pop("size_region_area_power", 0.65))
+        bone_motion_poses = int(advanced_settings.pop("bone_motion_poses", 24))
+        bone_motion_data = None
+        if bone_aware:
+            bone_motion_data = MainWindow._bone_motion_data(self, bone_motion_poses)
+            if (bone_motion_data is not None and bone_centers is not None
+                    and len(bone_motion_data.bone_centers) == len(bone_centers)):
+                # Same segment order, but in the frame and pose of this fit.
+                bone_centers = bone_motion_data.bone_centers
+        # The detail-zone fits started with this fit reuse it in their own frames.
+        self._last_bone_motion_data = bone_motion_data
 
         region_budget = None
         if (region_budget_enabled and not fixed_population
@@ -5003,7 +5490,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if zone_plan is not None:
             try:
                 target_grid, sparse_samples = detail_zone_stage.carve_global_target(
-                    zone_plan, target_grid, r.origin, float(r.dx), sparse_samples)
+                    zone_plan, target_grid, r.origin, float(r.dx), sparse_samples,
+                    joints=MainWindow._seam_joint_positions(self, bone_motion_data))
             except Exception as exc:          # fall back to a plain fit
                 print(f"[DetailZones] disabled for this fit: {exc}")
                 zone_plan = None
@@ -5047,6 +5535,7 @@ class MainWindow(QtWidgets.QMainWindow):
             bone_aware=bone_aware,
             bone_centers_np=bone_centers,
             bone_expected_counts_np=bone_expected_counts,
+            bone_motion_data=bone_motion_data,
             spatial_budget_centers_np=(
                 None if region_budget is None else region_budget.centers),
             spatial_budget_caps_np=(
@@ -5064,6 +5553,9 @@ class MainWindow(QtWidgets.QMainWindow):
         # Advanced settings from the Settings dialog override the defaults above.
         if advanced_settings:
             worker_kwargs.update(self._optimizer_settings(advanced_settings))
+        if zone_plan is not None:
+            # The main fit stays out of the zone cores beyond the free seam band.
+            worker_kwargs["zone_cores"] = detail_zone_stage.main_zone_cores(zone_plan)
         if initial_centers is not None:
             init_c = np.asarray(initial_centers, dtype=np.float32).reshape(-1, 3)
             init_r = np.asarray(initial_radii, dtype=np.float32).reshape(len(init_c), 3)
@@ -5549,14 +6041,17 @@ class MainWindow(QtWidgets.QMainWindow):
             self._pending_pose_corrective_after_base_fit = False
             self._rig_panel.set_auto_pipeline_running(False)
             if self._api_job_id is None and self._ensure_pose_corrective_base():
-                self._on_pose_corrective_fit_clicked(force_full_window=True)
+                MainWindow._start_morph_stage(self)
                 return
         elif assign_base:
             self._rig_panel.set_auto_pipeline_running(False)
             if self._api_job_id is None and self._ensure_pose_corrective_base():
+                step = ("2 · Fit Joint Functions"
+                        if getattr(self._rig_panel, "morph_method", "keys") == "direct"
+                        else "2 · Fit Morph Poses")
                 self._status.showMessage(
                     f"Base pose fitted: {self._rig_panel.bone_local.num_ellipsoids} "
-                    "primitives assigned to bones. Next: 2 · Fit Morph Poses.")
+                    f"primitives assigned to bones. Next: {step}.")
 
         # (Bone Separation no longer runs through the OptimizationWorker, so there
         # is nothing to bank here — it finishes via ``_on_batched_finished``.)
@@ -5737,6 +6232,25 @@ class MainWindow(QtWidgets.QMainWindow):
         if len(values) == 2 and values[0] != values[1]:
             raise ValueError("options.num_steps and options.numSteps disagree")
         return values[0]
+
+    @staticmethod
+    def _pose_fit_trust_options(settings: dict | None) -> dict[str, float]:
+        """Trust-region factors for pose refits, from the Settings dialog.
+
+        Native pose correctives receive these keys through
+        ``_optimizer_settings``; /fit-pose builds its parameter options by hand
+        and uses this helper so both paths honour the same settings.
+        """
+        settings = settings or {}
+        defaults = app_settings.defaults()
+        out = {}
+        for key in ("parameter_center_trust_radius_factor",
+                    "parameter_radii_trust_factor"):
+            value = float(settings.get(key, defaults[key]))
+            if not np.isfinite(value) or value < 0.0:
+                raise ValueError(f"settings.{key} must be a finite number >= 0")
+            out[key] = value
+        return out
 
     @staticmethod
     def _api_pose_fit_transform_flags(
@@ -7120,8 +7634,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 "parameter_center_regularization": 0.006,
                 "parameter_radii_regularization": 0.003,
                 "parameter_rotation_regularization": 0.002,
-                "parameter_center_trust_radius_factor": 1.75,
-                "parameter_radii_trust_factor": 2.5,
+                **MainWindow._pose_fit_trust_options(
+                    getattr(self, "_settings", None)),
             }
         parameter_options = dict(parameter_options or {})
         parameter_options.update(transform_flags)

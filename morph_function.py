@@ -7,11 +7,26 @@ features:
 
     x, y, z, w-1, x², y², z², xy, xz, yz, x³, y³, z³
 
-All of them are zero at the bind pose, so the base fit is reproduced exactly
-there.  The coefficients are fitted by ridge regression on the trained morph
-keys.  The regularization is chosen per output by the closed-form
-leave-one-out error.  The stored model is a fixed coefficient matrix per
+All of them are zero at the bind pose.  Each output also has a constant term
+(``bias``): pose fits start from a neutral refit of the bind pose, so every
+key carries the same offset from the base fit, which no joint feature can
+express.  Outputs whose leave-one-out error is not below the error of
+predicting no change are switched off (no morph for that output), so a
+function never adds unexplained key noise.  ``gate_by_geometry`` then
+checks the functions against the skinned mesh in random multi-axis poses and
+switches off whole primitives whose function makes the fit worse there:
+sweep keys rarely cover such poses, and parameter-space errors do not show
+geometric harm (for example averaged role swaps of primitives at the elbow).
+
+The coefficients are fitted by ridge regression on the trained morph keys.
+The regularization is chosen per output by the closed-form leave-one-out
+error.  The stored model is a fixed coefficient matrix plus a bias row per
 primitive, independent of the number of fitted poses.
+
+A primitive may instead carry a small neural network (``_hidden[i]`` =
+``(A, b)``, made by the direct fit): the same features ``x`` first pass one
+tanh layer, ``h = tanh(x·A + b)``, and the deltas are ``h·W + bias``.  The
+direct fit stores ``bias`` so that the deltas are zero at the bind pose.
 """
 
 from __future__ import annotations
@@ -23,6 +38,8 @@ import numpy as np
 from bone_ellipsoid_mapper import BoneLocalEllipsoids
 from native_morph import (_multiply_quats, _pose_rotations, _rotation_exp,
                           _rotation_logs, _unit_quaternions)
+from animation_preview import random_multi_axis_poses
+from morph_error import SurfaceErrorMeter
 from pose_correctives import PoseCorrectiveLibrary
 from skeleton import Pose, Skeleton
 
@@ -30,6 +47,9 @@ FEATURES_PER_JOINT = 13
 OUTPUTS = 11            # centre/size (3), log radii (3), rotation log (3), log exponents (2)
 _LAMBDAS = np.logspace(-6, 1, 15)
 _MIN_SAMPLES = 5
+# An output is kept only if its leave-one-out error is below this fraction of
+# the error of predicting zero (= no morph).
+_GATE = 1.0
 
 
 def joint_features(logs: np.ndarray) -> np.ndarray:
@@ -40,8 +60,18 @@ def joint_features(logs: np.ndarray) -> np.ndarray:
                      x ** 3, y ** 3, z ** 3], axis=-1)
 
 
+def _design(features: np.ndarray) -> np.ndarray:
+    """Flattened joint features ``(K, J*13)`` plus the constant column of the bias."""
+    features = np.asarray(features, dtype=np.float64)
+    return np.concatenate([features, np.ones((len(features), 1))], axis=1)
+
+
 def _ridge_loo(features: np.ndarray, targets: np.ndarray):
-    """Ridge weights (unscaled feature space) and LOO error per output."""
+    """Ridge weights (unscaled feature space), LOO error and LOO predictions per output.
+
+    The leave-one-out prediction of sample k is the exact closed-form value
+    of a ridge fit without sample k: ``y_k - residual_k / (1 - leverage_k)``.
+    """
     count, width = features.shape
     scale = float(np.sqrt(np.mean(features ** 2) + 1e-12))
     scaled = features / scale
@@ -51,6 +81,7 @@ def _ridge_loo(features: np.ndarray, targets: np.ndarray):
     rhs = vectors.T @ (scaled.T @ targets)
     best = np.full(targets.shape[1], np.inf)
     weights = np.zeros((width, targets.shape[1]))
+    held_out = np.zeros(targets.shape)
     for lam in _LAMBDAS:
         inverse = 1.0 / (np.maximum(eigenvalues, 0) + lam * count)
         candidate = vectors @ (inverse[:, None] * rhs)
@@ -60,7 +91,8 @@ def _ridge_loo(features: np.ndarray, targets: np.ndarray):
         better = error < best
         best[better] = error[better]
         weights[:, better] = candidate[:, better]
-    return weights / scale, best
+        held_out[:, better] = (targets - residual)[:, better]
+    return weights / scale, best, held_out
 
 
 class JointFunctionModel:
@@ -91,8 +123,12 @@ class JointFunctionModel:
         parents = np.array([bone.parent_index for bone in skeleton.bones])
 
         self.contexts, self._outputs, self._weights = [], [], []
+        self._hidden = [None] * count
         self._low, self._high = np.zeros((count, OUTPUTS)), np.zeros((count, OUTPUTS))
+        self._bias = np.zeros((count, OUTPUTS))
         explained, total = 0.0, 0.0
+        self.gated_outputs, self.fitted_outputs = 0, 0
+        self.disabled = np.zeros(count, dtype=bool)
         for i in range(count):
             joints = self._context(i, assignments, parents, varying, bones)
             active = np.flatnonzero(np.abs(targets[:, i]).max(axis=0) > 1e-9)
@@ -102,8 +138,13 @@ class JointFunctionModel:
                 self._weights.append(np.zeros((len(joints) * FEATURES_PER_JOINT, len(active))))
                 continue
             y = targets[:, i, active]
-            weights, loo = _ridge_loo(features[:, joints].reshape(len(keys), -1), y)
-            self._weights.append(weights)
+            weights, loo, _ = _ridge_loo(_design(features[:, joints].reshape(len(keys), -1)), y)
+            gated = ~(loo < _GATE * np.mean(y ** 2, axis=0))
+            weights[:, gated] = 0
+            self._weights.append(weights[:-1])
+            self._bias[i, active] = weights[-1]
+            self.gated_outputs += int(gated.sum())
+            self.fitted_outputs += len(active)
             span = y.max(axis=0) - y.min(axis=0)
             self._low[i, active] = np.minimum(y.min(axis=0) - .1 * span, 0)
             self._high[i, active] = np.maximum(y.max(axis=0) + .1 * span, 0)
@@ -111,7 +152,10 @@ class JointFunctionModel:
             explained += float(np.sum(variance - np.minimum(loo, variance)))
             total += float(np.sum(variance))
         self.sample_count = len(keys)
-        self.coefficient_count = int(sum(w.size for w in self._weights))
+        # Kept for inspection (fit quality per primitive in the morph-curve view).
+        self.key_indices = [index for index, key in enumerate(library.keys) if key.pose is not None]
+        self._train_logs, self._train_targets = logs, targets
+        self.coefficient_count = int(sum(w.size for w in self._weights) + sum(len(a) for a in self._outputs))
         self.explained_variance = explained / total if total > 0 else 0.0
         self.fit_seconds = time.perf_counter() - started
 
@@ -147,14 +191,62 @@ class JointFunctionModel:
         return sorted(j for j in joints if varying[j])
 
     # ── runtime ──
+    @property
+    def hidden_units(self) -> int:
+        """Width of the neural functions' hidden layer (0: every function is a polynomial)."""
+        return max((len(h[1]) for h in getattr(self, "_hidden", ()) if h is not None), default=0)
+
+    def _function(self, index: int, features: np.ndarray) -> np.ndarray:
+        """Unclipped deltas ``(M, len(outputs))`` of primitive *index* for flat context features ``(M, F)``."""
+        hidden = self._hidden[index] if getattr(self, "_hidden", None) is not None else None
+        if hidden is not None:
+            features = np.tanh(features @ hidden[0] + hidden[1])
+        return features @ self._weights[index] + self._bias[index, self._outputs[index]]
+
     def deltas(self, pose: Pose | None) -> np.ndarray:
         """Predicted per-primitive deltas ``(N, 11)`` for *pose*."""
         features = joint_features(self.rotation_logs(pose))
         out = np.zeros((self._base.num_ellipsoids, OUTPUTS))
-        for i, (joints, active, weights) in enumerate(zip(self.contexts, self._outputs, self._weights)):
+        for i, (joints, active) in enumerate(zip(self.contexts, self._outputs)):
             if joints and len(active):
-                out[i, active] = features[joints].reshape(-1) @ weights
+                out[i, active] = self._function(i, features[joints].reshape(1, -1))[0]
         return np.clip(out, self._low, self._high)
+
+    def primitive_deltas(self, index: int, logs: np.ndarray) -> np.ndarray:
+        """Predicted deltas ``(M, 11)`` of primitive *index* for joint logs ``(M, B, 3)``.
+
+        *logs* are bind-relative rotation vectors (radians), as ``rotation_logs`` returns.
+        """
+        logs = np.asarray(logs, dtype=np.float64)
+        out = np.zeros((len(logs), OUTPUTS))
+        joints, active = self.contexts[index], self._outputs[index]
+        if joints and len(active):
+            out[:, active] = self._function(index, joint_features(logs[:, joints]).reshape(len(logs), -1))
+        return np.clip(out, self._low[index], self._high[index])
+
+    def training_check(self, index: int):
+        """Targets, fitted and leave-one-out deltas ``(K, 11)`` of primitive *index*.
+
+        Rows follow ``key_indices`` (the fitted keys with a pose).  *fitted* is
+        what the runtime evaluates at each training pose; *held_out* predicts
+        every pose from a fit without it (exact closed form for ridge).
+        """
+        targets = self._train_targets[:, index].copy()
+        fitted = self.primitive_deltas(index, self._train_logs)
+        held_out = np.zeros_like(targets)
+        joints, active = self.contexts[index], self._outputs[index]
+        if joints and len(active):
+            features = _design(joint_features(self._train_logs[:, joints]).reshape(len(targets), -1))
+            held_out[:, active] = _ridge_loo(features, targets[:, active])[2]
+        return targets, fitted, held_out
+
+    def primitive_parameters(self, index: int, deltas: np.ndarray):
+        """Local centres, radii, rotation Δ (degrees) and exponents for delta rows of one primitive."""
+        deltas = np.atleast_2d(np.asarray(deltas, dtype=np.float64))
+        centers = np.asarray(self._base.local_centers[index], dtype=np.float64) + deltas[:, :3] * self._size[index]
+        radii = np.exp(self._base_log_radii[index] + deltas[:, 3:6])
+        exponents = np.exp(np.clip(self._base_log_exponents[index] + deltas[:, 9:11], np.log(.1), np.log(2)))
+        return centers, radii, np.degrees(deltas[:, 6:9]), exponents
 
     def evaluate(self, pose: Pose | None) -> BoneLocalEllipsoids:
         """Bone-local primitives for *pose*, as the morph driver returns them."""
@@ -172,6 +264,36 @@ class JointFunctionModel:
             primitive_type=base.primitive_type,
             shape_exponents=np.asarray(exponents, dtype=np.float32))
 
+    def gate_by_geometry(self, rigged, *, poses=None, count: int = 30, seed: int = 5,
+                         meter: SurfaceErrorMeter | None = None) -> int:
+        """Switch off primitives whose function worsens the skinned-mesh fit; returns how many.
+
+        The test poses default to *count* random multi-axis poses inside the
+        joint limits (every joint moves).  A switched-off primitive keeps its
+        base shape in every pose, like "no morph".
+        """
+        if poses is None:
+            poses = random_multi_axis_poses(self.skeleton, count, move_probability=1.0,
+                                            coverage=0.9, seed=seed)
+        if meter is None:
+            meter = SurfaceErrorMeter(rigged, self._base, self.library.base_pose)
+        net = np.zeros(self._base.num_ellipsoids)
+        for pose in poses:
+            net += meter.primitive_effect(pose, self._base, self.evaluate(pose))
+        off = (net > 0) & ~self.disabled
+        for i in np.flatnonzero(off):
+            self._weights[i] = np.zeros_like(self._weights[i])
+            self._bias[i] = 0
+        self.disabled |= off
+        return int(off.sum())
+
     def summary(self) -> str:
-        return (f"{len(self.contexts)} joint functions · {self.coefficient_count:,} coefficients · "
-                f"{self.explained_variance:.0%} of held-out variation explained")
+        form = f" (neural, {self.hidden_units} hidden units)" if self.hidden_units else ""
+        explained = (f" · {self.explained_variance:.0%} of held-out variation explained"
+                     if self.explained_variance > 0 else "")
+        return (f"{len(self.contexts)} joint functions{form} · {self.coefficient_count:,} coefficients"
+                + explained
+                + (f" · {self.gated_outputs:,} of {self.fitted_outputs:,} outputs off (noise)"
+                   if getattr(self, "gated_outputs", 0) else "")
+                + (f" · {int(np.sum(self.disabled))} primitives off (worse than no morph)"
+                   if np.any(getattr(self, "disabled", False)) else ""))

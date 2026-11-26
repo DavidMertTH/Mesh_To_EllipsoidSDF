@@ -54,13 +54,63 @@ class MorphCurveSeries:
     def values(self, parameter):
         if not self.samples:
             return np.empty((0, 2 if parameter == "exponents" else 3))
-        if parameter == "scale":
-            return np.array([s.radii / self.samples[0].radii for s in self.samples])
-        if parameter == "position_delta":
-            return np.array([s.position - self.samples[0].position for s in self.samples])
-        attribute = {"exponents": "exponents", "radii": "radii",
-                     "position": "position", "rotation": "rotation_delta"}[parameter]
-        return np.array([getattr(s, attribute) for s in self.samples])
+        def stack(name):
+            return np.array([getattr(s, name) for s in self.samples])
+        return parameter_values(parameter, stack("position"), stack("radii"), stack("rotation_delta"),
+                                stack("exponents"), self.samples[0].position, self.samples[0].radii)
+
+
+def parameter_values(parameter, centers, radii, rotation, exponents, base_center, base_radii):
+    """Plotted values ``(M, C)`` of *parameter* from per-sample primitive parameters."""
+    if parameter == "scale":
+        return radii / base_radii
+    if parameter == "position_delta":
+        return centers - base_center
+    return {"exponents": exponents, "radii": radii, "position": centers, "rotation": rotation}[parameter]
+
+
+@dataclass
+class FitMetrics:
+    """Per-channel agreement of function predictions with the fitted targets."""
+    count: int
+    r2: np.ndarray                 # training poses
+    held_out_r2: np.ndarray        # leave-one-out
+    held_out_rmse: np.ndarray
+    max_error: np.ndarray          # largest held-out deviation
+    worst: np.ndarray              # row of that deviation
+
+
+def fit_metrics(targets, fitted, held_out) -> FitMetrics:
+    """R² / RMSE per channel; R² is NaN for channels that do not vary."""
+    targets, fitted, held_out = (np.asarray(a, dtype=np.float64) for a in (targets, fitted, held_out))
+    count, width = targets.shape if targets.ndim == 2 else (0, 0)
+    if count < 2:
+        empty = np.full(width, np.nan)
+        return FitMetrics(count, empty, empty, empty, empty, np.zeros(width, dtype=int))
+    variation = np.sum((targets - targets.mean(axis=0)) ** 2, axis=0)
+    # Keys are stored in float32: treat relative spreads below ~1e-6 as constant.
+    varies = np.sqrt(variation / count) > 1e-6 * np.maximum(np.abs(targets).max(axis=0), 1e-9)
+
+    def r2(prediction):
+        with np.errstate(divide="ignore", invalid="ignore"):
+            value = 1 - np.sum((targets - prediction) ** 2, axis=0) / variation
+        return np.where(varies, value, np.nan)
+
+    error = np.abs(targets - held_out)
+    return FitMetrics(count, r2(fitted), r2(held_out), np.sqrt(np.mean(error ** 2, axis=0)),
+                      error.max(axis=0), error.argmax(axis=0))
+
+
+def function_slice(model, joint_index, primitive_index, axis, angles):
+    """Function deltas ``(M, 11)`` when only *joint_index* turns about its local *axis*.
+
+    *angles* are degrees relative to the base pose, like the plotted sample
+    angles; every other joint stays at the base pose.
+    """
+    angles = np.asarray(angles, dtype=np.float64)
+    logs = np.zeros((len(angles), model.skeleton.num_bones, 3))
+    logs[:, joint_index, "xyz".index(axis)] = np.radians(angles)
+    return model.primitive_deltas(primitive_index, logs)
 
 
 def _row(values, index, width):

@@ -176,8 +176,11 @@ class DropGLView(gl.GLViewWidget):
 
     # ── corner overlays ─────────────────────────────────────────────────────
 
-    def add_corner_widget(self, widget, corner: str = "tl", margin: int = 8) -> None:
-        """Pin *widget* to a corner of the viewport as a floating overlay."""
+    def add_corner_widget(self, widget, corner: str = "tl", margin=8) -> None:
+        """Pin *widget* to a corner of the viewport as a floating overlay.
+
+        ``margin`` is one distance for both edges or an ``(x, y)`` pair.
+        """
         widget.setParent(self)
         widget.raise_()
         widget.show()
@@ -187,6 +190,7 @@ class DropGLView(gl.GLViewWidget):
     def _reposition_overlays(self) -> None:
         w, h = self.width(), self.height()
         for widget, corner, margin in self._overlays:
+            mx, my = margin if isinstance(margin, tuple) else (margin, margin)
             sz = widget.sizeHint()
             ww, wh = sz.width(), sz.height()
             if corner == "fill":
@@ -196,12 +200,12 @@ class DropGLView(gl.GLViewWidget):
                 continue
             if corner == "bottom":
                 # Stretch across the bottom edge (e.g. the slice position slider).
-                ww = max(ww, w - 2 * margin)
+                ww = max(ww, w - 2 * mx)
                 widget.resize(ww, wh)
-                widget.move(margin, max(margin, h - wh - margin))
+                widget.move(mx, max(my, h - wh - my))
                 continue
-            x = margin if corner in ("tl", "bl") else max(margin, w - ww - margin)
-            y = margin if corner in ("tl", "tr") else max(margin, h - wh - margin)
+            x = mx if corner in ("tl", "bl") else max(mx, w - ww - mx)
+            y = my if corner in ("tl", "tr") else max(my, h - wh - my)
             widget.resize(sz)
             widget.move(x, y)
 

@@ -826,15 +826,18 @@ class NormalLossRegressionTest(unittest.TestCase):
         previous_device = optimization_module.device
         optimization_module.device = DEVICE
         original_optimizer_normals = optimization_module.sdf_grid_normals
-        original_validation_normals = fit_validation_module.sdf_grid_normals
+        original_optimizer_device_normals = optimization_module.sdf_grid_normals_wp
+        original_validation_normals = fit_validation_module.sdf_grid_normals_at
         optimization_module.sdf_grid_normals = forbidden_dense_normals
-        fit_validation_module.sdf_grid_normals = forbidden_dense_normals
+        optimization_module.sdf_grid_normals_wp = forbidden_dense_normals
+        fit_validation_module.sdf_grid_normals_at = forbidden_dense_normals
         try:
             worker._reset_stale_tape()
             worker._run_adam()
         finally:
             optimization_module.sdf_grid_normals = original_optimizer_normals
-            fit_validation_module.sdf_grid_normals = original_validation_normals
+            optimization_module.sdf_grid_normals_wp = original_optimizer_device_normals
+            fit_validation_module.sdf_grid_normals_at = original_validation_normals
             optimization_module.device = previous_device
 
         self.assertTrue(allocated_normal_buffers)

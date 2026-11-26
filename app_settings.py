@@ -130,10 +130,16 @@ SETTINGS_SPEC = [
              "in their own finer grid, in parallel with the main fit. The main\n"
              "fit leaves these regions out; their primitives come only from the\n"
              "zone fits."),
+            ("detail_zone_relative", "Zone threshold (share of thickness)", "float",
+             0.0, 1.0, 0.01, 2, 0.24,
+             "The thinnest regions of the mesh become detail zones: those whose\n"
+             "local feature diameter is below this share of the mesh's median\n"
+             "thickness (human: fingers and toes are below 0.24). Independent\n"
+             "of the grid resolution. 0: use only the voxel threshold."),
             ("detail_zone_threshold_vox", "Zone threshold (vox)", "float",
              0.5, 4.0, 0.1, 1, 1.5,
-             "A region becomes a detail zone where the local feature diameter\n"
-             "is below this many global SDF voxels."),
+             "Regions thinner than this many global SDF voxels also become\n"
+             "detail zones (features the grid cannot resolve)."),
             ("detail_zone_budget", "Zone budget weight", "float",
              0.0, 4.0, 0.1, 2, 1.0,
              "Share of the primitive budget for the zones. Every region gets\n"
@@ -149,6 +155,62 @@ SETTINGS_SPEC = [
              0, 1, 1, 0, True,
              "Run every zone in its own process at the same time as the main\n"
              "fit. Off: zones are fitted one after another after the main fit."),
+            ("detail_zone_morph_poses", "Use zones in morph poses", "bool",
+             0, 1, 1, 0, True,
+             "Morph-pose fits refit the zone primitives (fingers, toes) on\n"
+             "their own fine grid, following the hand or foot, and the rest\n"
+             "with the zones carved out, like the base fit. Needs a base fit\n"
+             "with detail zones; each pose takes longer."),
+            ("detail_zone_reuse_unchanged", "Reuse unchanged zones", "bool",
+             0, 1, 1, 0, True,
+             "Morph poses: when a zone's own joints (wrist and fingers, ankle\n"
+             "and toes) did not move against an already fitted pose, copy that\n"
+             "zone fit instead of refitting it; the same for its seam when the\n"
+             "primitives next to it did not move either. Exact for skinned\n"
+             "targets; a single-joint sweep then refits only the zones it moves."),
+        ]),
+        ("Detail-zone seams", [
+            ("detail_zone_seams", "Seam handling", "bool", 0, 1, 1, 0, True,
+             "Everything that joins a detail zone to the main fit at its seam\n"
+             "(wrist, ball of the foot). Off: minimal zone crop (10 % of the\n"
+             "zone), no free band for the main fit at the cut, open cropped\n"
+             "zone target, and no seam refit, neither after the base fit nor\n"
+             "in morph poses (so no frozen seam primitives and no copied\n"
+             "seams). The settings below only apply while this is on.\n"
+             "Crop and target changes take effect with the next base fit."),
+            ("detail_zone_pad_vox", "Zone overlap (vox)", "float",
+             0.0, 12.0, 0.5, 1, 4.0,
+             "How far each zone's fit reaches past its core into the main\n"
+             "fit, in global SDF voxels (at least 10 % of the zone size).\n"
+             "Both fits round off before their cut; a short overlap leaves a\n"
+             "waist at the seam (wrist), 4 voxels close it. Zones on a thick\n"
+             "body (an ear on a head) keep 2 voxels."),
+            ("detail_zone_closed_target", "Closed zone target", "bool",
+             0, 1, 1, 0, True,
+             "Fit each zone to the mesh around it clipped by its crop box.\n"
+             "Off: fit the open cropped mesh, whose distance field is wrong\n"
+             "near the cut and leaves a lumpy stub at the seam."),
+            ("detail_zone_stitch_steps", "Seam refit steps", "int",
+             0, 3000, 50, 0, 300,
+             "After merging, refit only the primitives at each seam between a\n"
+             "zone and the main fit against the exact mesh distance (everything\n"
+             "else frozen). Removes steps and bulges at the seams; about 1-2 s\n"
+             "per seam on the GPU. 0 turns it off. Ellipsoids and\n"
+             "superquadrics only."),
+            ("detail_zone_morph_stitch_steps", "Seam refit steps (morph poses)", "int",
+             0, 3000, 25, 0, 100,
+             "Seam refit steps per morph pose. Each pose starts from the stitched\n"
+             "seams of the most similar fitted pose, so fewer steps than after\n"
+             "the base fit suffice. All seams of a pose are solved together.\n"
+             "0 turns the morph-pose seam refit off."),
+            ("zone_intrusion_weight", "Zone intrusion penalty", "float",
+             0.0, 20.0, 0.25, 2, 2.0,
+             "Keep main-fit primitives out of the detail zones (hand, foot):\n"
+             "26 points on every primitive's surface are tested against each\n"
+             "zone core; reaching deeper than the free seam band is penalised.\n"
+             "At a joint on the cut (wrist) the band ends at the joint, so a\n"
+             "forearm primitive cannot run into the hand. Acts in the base fit\n"
+             "and in the morph-pose fits. 0 disables it."),
         ]),
         ("Final result", [
             ("use_best_validation_result", "Use best validation result", "bool",
@@ -206,6 +268,58 @@ SETTINGS_SPEC = [
              "fitted base exponents. This is independent of scale; the initial\n"
              "base fit and the shape panel's exponent mode are unaffected."),
         ]),
+        ("Consistency", [
+            ("pose_fit_neutral_reference", "Neutral reference fit", "bool", 0, 1, 1, 0, True,
+             "Before the morph poses, refit the base pose with the pose-fit\n"
+             "pipeline and start unchanged primitives from that result instead\n"
+             "of the raw base fit. The base fit optimises a different objective\n"
+             "(its own sampling, local fits, zone crops); without this every\n"
+             "pose re-converges from it and carries a slightly different\n"
+             "'correction' for primitives that did not move. The neutral key of\n"
+             "a sweep stays exactly the base. Costs one extra pose fit."),
+        ]),
+        ("Trust region", [
+            ("parameter_radii_trust_factor", "Radii trust factor", "float",
+             0.0, 20.0, 0.25, 2, 6.0,
+             "How far a pose fit may change each radius: at most this factor\n"
+             "smaller or larger than the seed pose, and than the base fit.\n"
+             "6 = a radius may shrink to ~17 % of the base (the old fixed value\n"
+             "2.5 allowed only 40 %). Larger values let long primitives retract\n"
+             "at bent joints instead of turning pointy, but neighbouring poses\n"
+             "may differ more.\n"
+             "0 (or any value ≤ 1) = no limit. To keep radii fixed, turn off\n"
+             "'Refit scale'. Native pose fitting and /fit-pose; the base fit is\n"
+             "unaffected."),
+            ("parameter_center_trust_radius_factor", "Center trust radius", "float",
+             0.0, 10.0, 0.25, 2, 1.75,
+             "How far a pose fit may move each centre: at most this many times\n"
+             "the primitive's largest radius away from the seed pose, and from\n"
+             "the base fit. Only used when 'Refit position' is on.\n"
+             "0 = no limit. Native pose fitting and /fit-pose; the base fit is\n"
+             "unaffected."),
+        ]),
+        ("Direct joint-function fit", [
+            ("direct_fit_position", "Move centres", "bool", 0, 1, 1, 0, True,
+             "Let the joint functions of the direct fit also move primitive\n"
+             "centres (bone-local), not only radii, rotation and exponents.\n"
+             "Independent of 'Refit position', which only governs the per-pose\n"
+             "fits of the morph-key method. In the direct fit all poses share\n"
+             "one smooth function, so free centres do not add pose-to-pose\n"
+             "noise: on random poses and clips they lowered the error by\n"
+             "~5-6 %, with 1000 random poses by ~7-8 %. The bind pose is\n"
+             "unchanged either way."),
+            ("direct_fit_ignore_buried", "Ignore buried skin", "bool", 0, 1, 1, 0, True,
+             "In strongly bent knees, hips and elbows the skinning pushes\n"
+             "the skin of the inner fold into the neighbouring body part.\n"
+             "Those samples ask for a surface inside the body and fight the\n"
+             "outer skin next to them, so the primitives there get squashed\n"
+             "or pointy. On: such samples are left out of the fit, its live\n"
+             "errors and the Pose Error panel (visible skin only; the panel\n"
+             "shows how much it left out), and points where two body\n"
+             "parts overlap count as inside (winding-number sign). On the\n"
+             "T-Pose rig this lowered the error on visible skin by ~26 %\n"
+             "(knee ~32 %, hip ~21 %). Sampling takes about twice as long."),
+        ]),
     ]),
 
     ("Loss", [
@@ -233,6 +347,24 @@ SETTINGS_SPEC = [
              "Penalise ellipsoids collapsing into flat disks (needles stay free)."),
             ("flat_min_ratio", "Flatness min ratio", "float", 0.0, 1.0, 0.05, 2, 0.35,
              "Min allowed min-axis / median-axis ratio before the flatness penalty bites."),
+            ("elongation_weight", "Elongation penalty", "float", 0.0, 10.0, 0.1, 2, 1.0,
+             "Penalise needles: the longest semi-axis growing past 'Max elongation\n"
+             "ratio' times the median one. Acts throughout the base fit, the local\n"
+             "fits and the pose fits (unlike 'Degenerate spike ratio', which only\n"
+             "splits during growth); the seam refit may not exceed the ratio\n"
+             "either. Capsules are exempt. 0 disables it."),
+            ("elongation_max_ratio", "Max elongation ratio", "float", 1.5, 20.0, 0.5, 1, 8.0,
+             "Longest / median semi-axis that is still free of the elongation\n"
+             "penalty. Finger and toe primitives reach about 7-8."),
+            ("surface_probe_weight", "Primitive-surface samples", "float", 0.0, 20.0, 0.25, 2, 0.0,
+             "Extra samples on every primitive's own surface (26 points: axis\n"
+             "tips, edges, corners). A point outside the mesh is a protrusion of\n"
+             "the union, so tips and needles that the samples around the mesh\n"
+             "rarely hit are pulled back. Acts in the base, zone, local and pose\n"
+             "fits. 0 disables it."),
+            ("surface_probe_tol_vox", "Primitive-surface tolerance (vox)", "float", 0.0, 4.0, 0.25, 2, 0.5,
+             "How far (in voxels) a primitive's surface may stick out of the mesh\n"
+             "before the primitive-surface samples penalise it."),
         ]),
         ("Thin features", [
             ("thin_loss_weight", "Thin loss weight", "float", 0.0, 10.0, 0.1, 1, 1.0,
@@ -294,6 +426,10 @@ SETTINGS_SPEC = [
              "Per-group learning-rate multiplier for the (log-space) radii."),
             ("lr_mult_rot", "LR × rotation", "float", 0.0, 10.0, 0.5, 1, 1.0,
              "Per-group learning-rate multiplier for the rotations."),
+            ("sq_eps_lr_mult", "LR × SQ exponents", "float", 0.0, 10.0, 0.05, 2, 0.25,
+             "Per-group learning-rate multiplier for the superquadric shape\n"
+             "exponents (ε1, ε2). Only used for superquadric fits.\n"
+             "Lower = exponents change more slowly; 0 freezes them."),
             ("center_step_radius_frac", "Center step radius frac", "float", 0.0, 2.0, 0.05, 2, 0.5,
              "Limit one centre update to this fraction of the ellipsoid's\n"
              "mean radius. 0 disables the limiter."),
@@ -307,12 +443,53 @@ SETTINGS_SPEC = [
              "Re-project onto the mirror plane every N steps (when symmetry is on)."),
         ]),
         ("Bone-awareness", [
-            ("bone_span_weight", "Bone span weight", "float", 0.0, 5.0, 0.1, 2, 0.4,
-             "Strength of the penalty for ellipsoids spanning multiple bones."),
-            ("bone_span_tol", "Bone span tolerance", "float", 0.0, 2.0, 0.05, 2, 0.35,
-             "Slack before the multi-bone penalty starts (1 bone + tol is free)."),
-            ("bone_span_soft", "Bone span softness", "float", 0.01, 1.0, 0.01, 2, 0.15,
-             "Softness of the smooth bone-membership transition."),
+            ("bone_motion_weight", "Motion drift weight", "float", 0.0, 50.0, 0.25, 2, 1.0,
+             "Bone-aware base fit: penalise primitive surface that would drift\n"
+             "off the skin when the joints bend. Each primitive later follows\n"
+             "its bones rigidly; where it covers skin driven by other bones (a\n"
+             "forearm primitive reaching past the elbow, a thigh primitive above\n"
+             "the hip) it pokes out in bent poses. 0 disables the penalty."),
+            ("bone_motion_surface", "Shape drift vs. posed skin", "bool",
+             0, 1, 1, 0, True,
+             "On: measure drift as the rigidly posed primitive surface against\n"
+             "the posed skin. Only poke-out and visible gaps count; a surface\n"
+             "point buried d deep in the body may move d before it shows, and\n"
+             "sliding along the skin is free. Primitives can then overlap at\n"
+             "joints, which keeps the base fit smooth.\n"
+             "Off: the earlier material drift |rigid point - skinned point|,\n"
+             "which also penalises hidden overlaps."),
+            ("bone_motion_tol_vox", "Motion drift tolerance (vox)", "float",
+             0.0, 20.0, 0.25, 2, 1.0,
+             "Drift (per test pose) that is free, in voxels. Near a joint's\n"
+             "pivot the drift is small anyway, so rounded ends at a joint stay\n"
+             "allowed."),
+            ("bone_motion_split_vox", "Joint split threshold (vox)", "float",
+             0.0, 50.0, 0.5, 1, 2.0,
+             "Split a primitive at a mobile joint it straddles when the mean\n"
+             "drift of its worst surface point exceeds this many voxels, and\n"
+             "refuse merges that would rebuild such a primitive. 0 disables."),
+            ("bone_motion_split_overlap", "Joint split overlap", "float",
+             0.0, 2.0, 0.1, 2, 0.5,
+             "The two halves of a joint split reach this many cross-section\n"
+             "radii past the cut, so they overlap inside the joint instead of\n"
+             "meeting tip to tip (a pinch in the surface). 0 = tile exactly."),
+            ("bone_motion_end_factor", "Motion drift weight at the end", "float",
+             0.0, 1.0, 0.05, 2, 0.0,
+             "Share of the drift weight left for the final refinement. The full\n"
+             "weight lays the primitives out per bone (joint splits, no merges\n"
+             "across joints); a lower end weight then lets neighbouring ends\n"
+             "overlap again near the skin, which smooths the joint seams of the\n"
+             "base fit. Joint splits and merge vetoes stay on. 0 (default)\n"
+             "measured best for the base pose and, after the joint functions,\n"
+             "for posed clips too; 1 = constant weight (earlier behaviour)."),
+            ("bone_motion_fade_start", "Motion drift fade start", "float",
+             0.0, 1.0, 0.05, 2, 0.75,
+             "Share of the fit steps after which the drift weight fades (over\n"
+             "10 % of the steps) to its end value. 0.75 = end of the default\n"
+             "densify window, when splits and merges stop."),
+            ("bone_motion_poses", "Motion test poses", "int", 1, 256, 4, 0, 24,
+             "Random multi-axis poses inside the joint limits used to measure\n"
+             "drift. More poses = smoother estimate, slightly slower steps."),
         ]),
     ]),
 ]
@@ -370,7 +547,10 @@ def load() -> dict:
                     "thickness_sampling_power"]
             migrated = migrated or bool(
                 "thin_surface_fraction" in data or "thin_sample_bias" in data)
-        for legacy_key in ("thin_surface_fraction", "thin_sample_bias"):
+        # The midpoint-counting bone penalty was replaced by the motion-drift
+        # term (bone_motion_*); its knobs have no meaning any more.
+        for legacy_key in ("thin_surface_fraction", "thin_sample_bias",
+                           "bone_span_weight", "bone_span_tol", "bone_span_soft"):
             if legacy_key in data:
                 del data[legacy_key]
                 migrated = True

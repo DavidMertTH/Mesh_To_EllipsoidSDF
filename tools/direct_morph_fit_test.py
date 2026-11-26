@@ -1,0 +1,515 @@
+"""Direct joint-function fit: torch geometry, export layout, bind-pose contract and app wiring."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import numpy as np
+import torch
+from PySide6 import QtCore, QtWidgets
+
+import app_settings
+import direct_morph_fit as dmf
+import primitive_set_io
+from main_window import MainWindow
+from morph_error import pair_signed_distance
+from rig_panel import RigModePanel
+from rig_world_transform import RigWorldTransform
+from skeleton import Pose
+from joint_pose import JointPoseEdits
+from tools.native_pose_ui_test import WindowHost, make_library, make_rig
+
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def hinge(rig, angle):
+    edit = JointPoseEdits(rig.skeleton, Pose.t_pose())
+    edit.set_axis(1, 2, angle)
+    return edit.apply()
+
+
+class DirectMorphFitTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.rig = make_rig()
+        cls.library = make_library(cls.rig)
+        cls.poses = [Pose.t_pose()] + [hinge(cls.rig, a) for a in (-50, -20, 15, 40, 70, 85)]
+        cls.data = dmf.build_pose_data(torch, cls.rig, cls.library.base, cls.library.base_pose, cls.poses,
+                                       device=DEVICE, surface=300, near=300, wide=300, scale=.01, log=None)
+
+    def fit(self):
+        return dmf.DirectFunctionFit(torch, self.rig, self.library.base, self.library.base_pose,
+                                     optimize_centers=True, device=DEVICE)
+
+    def test_signed_distance_matches_the_error_meter(self):
+        rng = np.random.default_rng(0)
+        p, r, e = rng.normal(0, 1, (2000, 3)), rng.uniform(.2, 2, (2000, 3)), rng.uniform(.1, 2, (2000, 2))
+        got = dmf.sq_signed_distance(torch, torch.tensor(p), torch.tensor(r), torch.tensor(e), floor=1e-7)
+        np.testing.assert_allclose(got.numpy(), pair_signed_distance(p, r, e), atol=1e-12)
+        points = torch.tensor(p, dtype=torch.float32, requires_grad=True)
+        dmf.sq_signed_distance(torch, points, torch.tensor(r, dtype=torch.float32),
+                               torch.tensor(e, dtype=torch.float32)).sum().backward()
+        self.assertTrue(torch.isfinite(points.grad).all())
+
+    def test_exported_model_evaluates_like_the_training_forward(self):
+        fit = self.fit()
+        with torch.no_grad():
+            fit.W.normal_(0, .05)
+            fit.bias.normal_(0, .02)
+        model = fit.to_model(self.data)
+        transform = RigWorldTransform(self.rig.skeleton, self.library.base)
+        with torch.no_grad():
+            centers, rotations, log_r, log_e, _ = fit.posed(self.data, torch.arange(len(self.poses), device=DEVICE))
+        for s, pose in enumerate(self.poses):
+            local = model.evaluate(pose)
+            c, r, q = transform.apply(local, transform.pose_map(pose))
+            np.testing.assert_allclose(centers[s].cpu().numpy(), c, atol=1e-5)
+            np.testing.assert_allclose(np.exp(log_r[s].cpu().numpy()), r, rtol=1e-5)
+            mine = rotations[s].cpu().numpy()
+            sign = np.sign(np.sum(mine * q, axis=1, keepdims=True))
+            np.testing.assert_allclose(mine * sign, q, atol=1e-5)
+            np.testing.assert_allclose(np.exp(log_e[s].cpu().numpy()), local.shape_exponents, rtol=1e-5)
+
+    def test_candidates_keep_the_union_minimum(self):
+        fit = self.fit()
+        fit.refresh_candidates(self.data, k=1)
+        with torch.no_grad():
+            idx = torch.arange(len(self.poses), device=DEVICE)
+            c, q, log_r, log_e, _ = fit.posed(self.data, idx)
+            full, _ = dmf.union_distance(torch, self.data.points, c, q, log_r.exp(), log_e.exp())
+            some, _ = dmf.union_distance(torch, self.data.points, c, q, log_r.exp(), log_e.exp(),
+                                         self.data.candidates.long())
+        torch.testing.assert_close(full, some)
+
+    def test_training_lowers_the_error_and_keeps_the_bind_pose(self):
+        fit = self.fit()
+        fit.refresh_candidates(self.data)
+        before = fit.validation(self.data, .01)
+        after = fit.train(self.data, validation=self.data, scale=.01, steps=60, batch=4, lr=1e-2,
+                          refresh_every=0, eval_every=20, log=None)
+        self.assertLess(after, before)
+        model = fit.to_model(self.data)
+        bind = model.evaluate(self.library.base_pose)
+        base = self.library.base
+        np.testing.assert_allclose(bind.local_radii, base.local_radii, rtol=1e-6)
+        np.testing.assert_allclose(bind.local_centers, base.local_centers, atol=1e-7)
+        np.testing.assert_allclose(bind.shape_exponents, base.shape_exponents, rtol=1e-6)
+        self.assertGreater(float(np.abs(model.deltas(self.poses[-1])).max()), 0)
+
+    def test_stop_request_cancels_training(self):
+        fit = self.fit()
+        fit.refresh_candidates(self.data)
+        with self.assertRaises(dmf.DirectFitCanceled):
+            fit.train(self.data, scale=.01, steps=50, batch=2, should_stop=lambda: True, log=None)
+
+    def test_validation_stats_measure_the_surface_error(self):
+        fit = self.fit()
+        fit.refresh_candidates(self.data)
+        self.assertEqual(self.data.surface, 300)
+        stats = fit.validation_stats(self.data, .01, batch=3)
+        np.testing.assert_allclose(stats.loss, fit.validation(self.data, .01), rtol=1e-5)  # float32 batches
+        with torch.no_grad():
+            c, q, log_r, log_e, _ = fit.posed(self.data, torch.arange(len(self.poses), device=DEVICE))
+            union, _ = dmf.union_distance(torch, self.data.points, c, q, log_r.exp(), log_e.exp())
+        surface = union[:, :300].abs().cpu().numpy().astype(np.float64)
+        np.testing.assert_allclose(stats.surface, surface.mean(axis=1), rtol=1e-5)
+        self.assertAlmostEqual(stats.p95, float(np.percentile(surface, 95)), places=6)
+        self.assertAlmostEqual(stats.mean, float(surface.mean()), places=6)
+
+    def test_training_reports_progress_and_every_validation(self):
+        fit = self.fit()
+        fit.refresh_candidates(self.data)
+        reports, validations = [], []
+        best = fit.train(self.data, validation=self.data, scale=.01, steps=40, batch=4, lr=1e-2,
+                         refresh_every=0, eval_every=15, log=None,
+                         progress=lambda step, total, report: reports.append((step, total, report)),
+                         evaluated=lambda step, stats, improved: validations.append((step, stats, improved)))
+        self.assertEqual([step for step, _, _ in validations], [15, 30, 40])
+        self.assertEqual([step for step, _, _ in reports], list(range(1, 41)))
+        losses = [stats.loss for _, stats, _ in validations]
+        self.assertEqual([improved for _, _, improved in validations],
+                         [loss < min(losses[:i], default=np.inf) for i, loss in enumerate(losses)])
+        self.assertAlmostEqual(best, min(losses))
+        for step, total, report in reports:
+            self.assertEqual(total, 40)
+            self.assertTrue(np.isfinite(report.loss) and report.surface >= 0)
+            seen = [stats.loss for s, stats, _ in validations if s <= step]
+            self.assertEqual(report.best, min(seen, default=np.inf))
+
+    def test_report_text_compares_with_no_morph(self):
+        start = dmf.ValidationStats(1.0, np.array([.02, .02, .01]), .05)
+        latest = dmf.ValidationStats(.5, np.array([.01, .01, .02]), .03)
+        report = dmf.DirectFitReport(1200, 3000, start, latest, height=2.0, train_surface=.01, rate=40.0)
+        self.assertEqual(report.better, 2)
+        self.assertAlmostEqual(report.change, -20.0)
+        self.assertAlmostEqual(report.remaining, 45.0)
+        text = report.text()
+        for part in ("step 1,200/3,000", "validation 0.667 % of height", "no morph 0.833 %", "−20 %",
+                     "p95 1.500 %", "2/3 poses better", "40 steps/s", "~45 s left"):
+            self.assertIn(part, text)
+        self.assertIn("training poses 0.500 %", report.live_text())
+        self.assertEqual(report.short_text(), "Joint functions · step 1,200/3,000 · −20 % vs. no morph")
+        first = dmf.DirectFitReport(0, 3000, start, start, height=2.0, validated=True)
+        self.assertIn("no morph 0.833 % of height on 3 validation poses", first.text())
+        self.assertEqual(dmf._duration(185), "3 min 05 s")
+        plateau = dmf.DirectFitReport(1850, 2050, start, latest, height=2.0, plateau=1750)
+        self.assertIn("step 1,850/2,050 (plateau at 1,750, finishing)", plateau.short_text())
+
+    def test_auto_stop_finishes_with_a_short_tail(self):
+        """Once the best validation loss stalls, the fit runs ``stop_tail`` more steps and ends."""
+        fit = self.fit()
+        fit.refresh_candidates(self.data)
+        reports, validations = [], []
+        fit.train(self.data, validation=self.data, scale=.01, steps=400, batch=4, lr=1e-2,
+                  refresh_every=0, eval_every=10, log=None, stop_window=20, stop_gain=.999, stop_tail=15,
+                  progress=lambda step, total, report: reports.append((step, total)),
+                  evaluated=lambda step, stats, improved: validations.append(step))
+        # The first validation with one at least 20 steps before it (step 10) is step 30.
+        self.assertEqual(fit.plateau_step, 30)
+        self.assertEqual(fit.planned_steps, 45)
+        self.assertEqual(validations, [10, 20, 30, 40, 45])
+        self.assertEqual(reports[-1], (45, 45))
+        self.assertTrue(all(total == 400 for step, total in reports if step < 30))
+        rates = fit.learning_rates
+        self.assertEqual(len(rates), 45)
+        self.assertEqual(set(rates[:30]), {1e-2}, "constant until the plateau")
+        self.assertTrue(np.all(np.diff(rates[30:]) < 0) and rates[-1] < 2e-3, "then a decay to the floor")
+
+        late = self.fit()
+        late.refresh_candidates(self.data)
+        late.train(self.data, validation=self.data, scale=.01, steps=40, batch=4, lr=1e-2, refresh_every=0,
+                   eval_every=10, log=None, stop_window=1000, stop_tail=10)
+        self.assertIsNone(late.plateau_step)
+        self.assertEqual(set(late.learning_rates[:30]), {1e-2})
+        self.assertTrue(np.all(np.diff(late.learning_rates[30:]) < 0), "no plateau: decay over the last steps")
+        never = self.fit()
+        never.refresh_candidates(self.data)
+        never.train(self.data, validation=self.data, scale=.01, steps=40, batch=4, lr=1e-2,
+                    refresh_every=0, eval_every=10, log=None, stop_window=20, stop_gain=0.0)
+        self.assertEqual((never.plateau_step, never.planned_steps), (None, 40), "the best loss never rises")
+
+    def test_neural_functions_export_exactly_and_keep_the_bind_pose(self):
+        fit = dmf.DirectFunctionFit(torch, self.rig, self.library.base, self.library.base_pose,
+                                    hidden=5, init_seed=3, device=DEVICE)
+        pad = torch.repeat_interleave(fit._context_mask, 13, dim=1) == 0
+        self.assertEqual(float(fit.W1.detach()[pad].abs().sum()), 0.0, "padding rows start at zero")
+        with torch.no_grad():
+            fit.W.normal_(0, .05)
+            seen = fit.deltas(self.data.features).cpu().numpy()
+        model = fit.to_model(self.data)
+        self.assertEqual(model.hidden_units, 5)
+        self.assertIn("neural, 5 hidden units", model.summary())
+        for s, pose in enumerate(self.poses):
+            np.testing.assert_allclose(model.deltas(pose), np.clip(seen[s], model._low, model._high), atol=2e-6)
+        np.testing.assert_allclose(model.deltas(self.library.base_pose), 0, atol=1e-9)
+        logs = np.stack([model.rotation_logs(pose) for pose in self.poses])
+        index = int(np.argmax([len(c) for c in model.contexts]))
+        np.testing.assert_allclose(model.primitive_deltas(index, logs),
+                                   np.stack([model.deltas(pose)[index] for pose in self.poses]), atol=1e-12)
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = primitive_set_io.save_primitive_set(Path(folder) / "neural.json", self.rig, self.library.base,
+                                                       base_pose=self.library.base_pose, curves=model)
+            raw = json.loads(Path(path).read_text(encoding="utf-8"))
+            opened = primitive_set_io.load_primitive_set(self.rig, path)
+        self.assertEqual((raw["curves"]["model"], raw["curves"]["hidden_units"]), ("joint_quaternion_mlp", 5))
+        self.assertEqual(raw["curves"]["coefficient_count"], model.coefficient_count)
+        self.assertEqual(opened.curves.hidden_units, 5)
+        for pose in self.poses:
+            np.testing.assert_allclose(opened.curves.deltas(pose), model.deltas(pose), atol=1e-7)
+
+    def test_old_readers_refuse_neural_sets(self):
+        """A reader without the tanh layer must not evaluate only the output layer."""
+        fit = dmf.DirectFunctionFit(torch, self.rig, self.library.base, self.library.base_pose,
+                                    hidden=3, device=DEVICE)
+        data = primitive_set_io.primitive_set_to_json(self.rig, self.library.base, base_pose=self.library.base_pose,
+                                                      curves=fit.to_model(self.data))
+        data["curves"]["model_version"] = 2
+        with self.assertRaisesRegex(ValueError, "update the app"):
+            primitive_set_io.primitive_set_from_json(self.rig, data)
+        polynomial = primitive_set_io.primitive_set_to_json(self.rig, self.library.base,
+                                                            base_pose=self.library.base_pose,
+                                                            curves=self.fit().to_model(self.data))
+        self.assertEqual(polynomial["curves"]["model"], "joint_quaternion_polynomial", "unchanged for polynomials")
+
+    def test_neural_training_lowers_the_error(self):
+        fit = dmf.DirectFunctionFit(torch, self.rig, self.library.base, self.library.base_pose,
+                                    hidden=8, device=DEVICE)
+        fit.refresh_candidates(self.data)
+        before = fit.validation(self.data, .01)
+        after = fit.train(self.data, validation=self.data, scale=.01, steps=60, batch=4, lr=1e-2,
+                          refresh_every=0, eval_every=20, log=None)
+        self.assertLess(after, before)
+        self.assertEqual(len(fit.parameters()), 3)
+        np.testing.assert_allclose(fit.to_model(self.data).deltas(self.library.base_pose), 0, atol=1e-9)
+
+    def test_settings_check_form_and_auto_stop(self):
+        self.assertTrue(dmf.DirectFitSettings().auto_stop)
+        with self.assertRaises(ValueError):
+            dmf.DirectFitSettings(hidden=-1)
+        with self.assertRaises(ValueError):
+            dmf.DirectFitSettings(stop_gain=1.0)
+
+    def test_buried_skin_is_detected(self):
+        """Skin of one sphere inside another (like an LBS fold) is buried; the rest is visible."""
+        from sdf_compute import SdfComputer
+
+        def sphere(center, radius, rings=40, segments=80):
+            theta = np.linspace(0, np.pi, rings + 1)[1:-1]
+            phi = np.linspace(0, 2 * np.pi, segments, endpoint=False)
+            t, p = np.meshgrid(theta, phi, indexing="ij")
+            ring = np.stack([np.sin(t) * np.cos(p), np.cos(t), np.sin(t) * np.sin(p)], -1).reshape(-1, 3)
+            verts = np.vstack([[0, 1, 0], ring, [0, -1, 0]]) * radius + center
+            faces, last = [], len(verts) - 1
+            row = lambda r, s: 1 + r * segments + s % segments  # noqa: E731
+            for s in range(segments):
+                faces.append([0, row(0, s + 1), row(0, s)])
+                faces.append([last, row(rings - 2, s), row(rings - 2, s + 1)])
+                for r in range(rings - 2):
+                    a, b, c, d = row(r, s), row(r, s + 1), row(r + 1, s), row(r + 1, s + 1)
+                    faces += [[a, b, d], [a, d, c]]
+            # A random turn keeps the sign rays from grazing the regular grid's edges.
+            turn = np.linalg.qr(np.random.default_rng(int(radius * 10)).normal(size=(3, 3)))[0]
+            return (verts - center) @ turn.T + center, np.asarray(faces)
+
+        va, fa = sphere(np.zeros(3), 1.0)
+        vb, fb = sphere(np.array([1.2, 0, 0]), .8)
+        verts = np.vstack([va, vb]).astype(np.float32)
+        faces = np.vstack([fa, fb + len(va)]).astype(np.int32)
+        computer = SdfComputer(device=DEVICE, winding_sign=True)
+        computer.set_mesh(verts, faces)
+        # Inside both spheres (the overlap of a fold) is inside.
+        self.assertLess(float(computer.query_points(np.array([[.7, 0, 0]], np.float32))[0]), 0)
+        rng = np.random.default_rng(0)
+        normals = rng.normal(size=(4000, 3))
+        normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+        points = normals * .999                   # on sphere A, just inside its faceted surface
+        inside_b = np.linalg.norm(points - [1.2, 0, 0], axis=1)
+        clear = np.abs(inside_b - .8) > .05       # away from where the spheres cross
+        visible = dmf.visible_skin(computer, points, normals, .01)
+        np.testing.assert_array_equal(visible[clear], (inside_b >= .8)[clear])
+        self.assertGreater(int(np.sum(~visible[clear])), 100, "the test has buried points")
+
+    def test_buried_samples_leave_the_loss_and_the_errors(self):
+        self.assertEqual(tuple(self.data.keep.shape), tuple(self.data.points.shape[:2]))
+        fit = self.fit()
+        with torch.no_grad():
+            fit.W.normal_(0, .05)
+        fit.refresh_candidates(self.data)
+        idx = torch.arange(len(self.poses), device=DEVICE)
+        masked = dmf.PoseData(self.data.features, self.data.linear, self.data.offset, self.data.prefix,
+                              self.data.points, self.data.targets, self.data.candidates, surface=300,
+                              keep=torch.ones_like(self.data.targets))
+        masked.keep[:, 150:300] = 0                # half of the skin and everything after it
+        masked.keep[:, 450:] = 0
+        kept = dmf.PoseData(self.data.features, self.data.linear, self.data.offset, self.data.prefix,
+                            torch.cat([self.data.points[:, :150], self.data.points[:, 300:450]], 1),
+                            torch.cat([self.data.targets[:, :150], self.data.targets[:, 300:450]], 1),
+                            torch.cat([self.data.candidates[:, :150], self.data.candidates[:, 300:450]], 1),
+                            surface=150)
+        with torch.no_grad():
+            got, _, _ = fit.geometry(masked, idx, .01)
+            want, _, _ = fit.geometry(kept, idx, .01)
+        torch.testing.assert_close(got, want)
+        stats, reference = fit.validation_stats(masked, .01), fit.validation_stats(kept, .01)
+        np.testing.assert_allclose(stats.surface, reference.surface, rtol=1e-6)
+        self.assertAlmostEqual(stats.p95, reference.p95, places=7)
+
+
+class DirectHost(WindowHost):
+    """Real slots: PySide cannot deliver queued signals to ``__getattr__`` methods."""
+
+    @QtCore.Slot(int, int, str)
+    def _on_direct_fit_progress(self, done, total, message):
+        MainWindow._on_direct_fit_progress(self, done, total, message)
+
+    @QtCore.Slot(object)
+    def _on_direct_fit_metrics(self, report):
+        MainWindow._on_direct_fit_metrics(self, report)
+
+    @QtCore.Slot(str)
+    def _on_direct_fit_failed(self, message):
+        MainWindow._on_direct_fit_failed(self, message)
+
+    @QtCore.Slot()
+    def _on_direct_fit_finished(self):
+        MainWindow._on_direct_fit_finished(self)
+
+
+class DirectFitWorkflowTest(unittest.TestCase):
+    """Step 2 of the rig workflow with morph method "direct"."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.panel = RigModePanel(pose_dir=Path(self.temp.name))
+        self.panel.setChecked(True)
+        self.rig = make_rig()
+        self.panel.set_rigged_mesh(self.rig)
+        # Automatic saves must never touch the repository.
+        patch = mock.patch.object(primitive_set_io, "DEFAULT_PRIMITIVE_SET_DIR", Path(self.temp.name) / "sets")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def tearDown(self):
+        self.panel.deleteLater()
+        self.app.processEvents()
+
+    def host(self, library=None):
+        host = DirectHost(self.panel, library)
+        host._device = DEVICE
+        self.addCleanup(host.deleteLater)
+        return host
+
+    def test_direct_is_the_default_method_and_switches_the_panel(self):
+        panel = self.panel
+        self.assertEqual(panel.morph_method, "direct")
+        self.assertEqual(panel._btn_fit_morphs.text(), "2 · Fit Joint Functions")
+        self.assertTrue(panel._workflow_form.isRowVisible(panel._spin_function_poses))
+        self.assertFalse(panel._workflow_form.isRowVisible(panel._spin_morph_steps))
+        panel.set_morph_method("keys")
+        self.assertEqual(panel._btn_fit_morphs.text(), "2 · Fit Morph Poses")
+        self.assertEqual(panel._btn_workflow.text(), "▶ Fit Base + Morph Poses")
+        self.assertTrue(panel._workflow_form.isRowVisible(panel._spin_morph_steps))
+        self.assertFalse(panel._workflow_form.isRowVisible(panel._spin_function_steps))
+        keys = [key for key, _widget, _kind in panel.pose_tool_setting_specs()]
+        for key in ("morph_method", "function_poses", "function_steps", "function_form", "function_auto_stop"):
+            self.assertIn(key, keys)
+        self.assertFalse(panel._workflow_form.isRowVisible(panel._cmb_function_form))
+        panel.set_morph_method("direct")
+        self.assertTrue(panel._workflow_form.isRowVisible(panel._chk_function_autostop))
+        panel._spin_sweep_coverage.setValue(80)
+        self.assertAlmostEqual(panel.direct_fit_values()["coverage"], .8)
+
+    def test_step_two_follows_the_morph_method(self):
+        host = self.host(make_library(self.rig))
+        host._on_pose_corrective_fit_clicked = mock.Mock()
+        with mock.patch.object(MainWindow, "_start_direct_function_fit") as direct:
+            MainWindow._start_morph_stage(host)
+            direct.assert_called_once_with(host)
+            host._on_pose_corrective_fit_clicked.assert_not_called()
+            self.panel.set_morph_method("keys")
+            MainWindow._start_morph_stage(host)
+            host._on_pose_corrective_fit_clicked.assert_called_once_with(force_full_window=True)
+            host._api_job_id = "unity"
+            self.panel.set_morph_method("direct")
+            MainWindow._start_morph_stage(host)
+            self.assertEqual(host._on_pose_corrective_fit_clicked.call_count, 2, "API jobs keep their keys")
+            direct.assert_called_once()
+
+    def test_centres_have_their_own_setting(self):
+        """The pose-refit position lock is for key fits; the direct fit moves centres by default."""
+        host = self.host(make_library(self.rig))
+        self.assertTrue(app_settings.defaults()["direct_fit_position"])
+        self.assertEqual(dmf.DirectFitSettings().poses, 1000)
+        self.assertTrue(dmf.DirectFitSettings().optimize_centers)
+        host._settings = {"pose_fit_position": False}
+        settings = MainWindow._direct_fit_settings(host)
+        self.assertTrue(settings.optimize_centers)
+        self.assertEqual(settings.poses, self.panel._spin_function_poses.value())
+        host._settings = {"pose_fit_position": True, "direct_fit_position": False}
+        self.assertFalse(MainWindow._direct_fit_settings(host).optimize_centers)
+        host._settings = {"pose_fit_scale": False}
+        self.assertFalse(MainWindow._direct_fit_settings(host).optimize_radii, "other locks still apply")
+        self.assertTrue(app_settings.defaults()["direct_fit_ignore_buried"])
+        self.assertTrue(MainWindow._direct_fit_settings(host).ignore_buried)
+        host._settings = {"direct_fit_ignore_buried": False}
+        self.assertFalse(MainWindow._direct_fit_settings(host).ignore_buried)
+        form = self.panel._cmb_function_form
+        self.assertEqual(form.currentData(), 32, "32 units by default")
+        self.assertEqual([form.itemData(i) for i in range(form.count())], [0, 16, 32])
+        form.setCurrentIndex(form.findData(16))
+        self.panel._chk_function_autostop.setChecked(False)
+        settings = MainWindow._direct_fit_settings(host)
+        self.assertEqual((settings.hidden, settings.auto_stop), (16, False))
+
+    def run_fit(self, host):
+        self.panel._spin_function_poses.setValue(20)
+        self.panel._spin_function_steps.setValue(100)
+        MainWindow._start_direct_function_fit(host)
+        worker = host._pose_corrective_worker
+        self.assertIsInstance(worker, dmf.DirectFunctionWorker)
+        self.assertTrue(self.panel._pose_training_running)
+        self.assertTrue(worker.wait(120000))
+        return worker
+
+    def test_direct_fit_installs_and_saves_the_joint_functions(self):
+        library = make_library(self.rig)
+        host = self.host(library)
+        form = self.panel._cmb_function_form
+        form.setCurrentIndex(form.findData(16))
+        worker = self.run_fit(host)
+        self.app.processEvents()           # deliver the queued finished signal
+        self.assertEqual(worker.result.hidden_units, 16)
+        self.assertIsNone(host._pose_corrective_worker)
+        self.assertFalse(self.panel._pose_training_running)
+        self.assertIs(host._pose_correctives, library, "keys of the same base stay for comparison")
+        cached = host._joint_function
+        self.assertIs(cached[0], library)
+        self.assertIs(cached[2], worker.result)
+        self.assertIs(MainWindow._joint_function_for(host, library), worker.result)
+        self.assertEqual(self.panel.morph_model, "function")
+        saved = Path(self.temp.name) / "sets" / "custom_mesh_joint_functions.json"
+        self.assertTrue(saved.exists())
+        opened = primitive_set_io.load_primitive_set(self.rig, saved)
+        pose = hinge(self.rig, 70)
+        np.testing.assert_allclose(opened.curves.evaluate(pose).local_radii,
+                                   worker.result.evaluate(pose).local_radii, rtol=1e-5)
+        np.testing.assert_allclose(worker.result.evaluate(Pose.t_pose()).local_radii,
+                                   library.base.local_radii, rtol=1e-6)
+        self.assertIn("direct fit", self.panel._lbl_function.text())
+        self.assertIn("% of height", self.panel._lbl_function.text())
+        self.assertEqual(opened.curves.hidden_units, 16, "the saved set keeps the chosen width")
+
+    def test_direct_fit_reports_live_errors(self):
+        """Analysis curves (training, validation, no-morph level) and the rig-panel readout."""
+        host = self.host(make_library(self.rig))
+        tracker = host._run_tracker
+        texts = []
+        self.panel.set_fit_live_text = mock.Mock(side_effect=lambda text: texts.append(text))
+        worker = self.run_fit(host)
+        self.app.processEvents()
+        tracker.begin_run.assert_called_once()
+        self.assertEqual(tracker.begin_run.call_args.kwargs["method"], "joint functions (direct)")
+        (level, label), _ = tracker.set_reference.call_args
+        self.assertEqual(label, "no morph")
+        self.assertAlmostEqual(level, 100 * worker.start_stats.mean / worker.height)
+        validated = [args[0] for args, _ in tracker.record_validation.call_args_list]
+        self.assertEqual(validated, [0, 50, 100])
+        self.assertEqual(tracker.record_validation.call_args_list[0].args[1], level)
+        trained = [args[0] for args, _ in tracker.record_step.call_args_list]
+        self.assertEqual(trained, list(range(1, 101)))
+        tracker.finish_run.assert_called_once()
+        self.assertTrue(any("validation poses" in text for text in texts))
+        self.assertEqual(texts[-1], "", "the live readout is cleared when the fit ends")
+        self.assertAlmostEqual(worker.best_stats.loss, worker.best_loss, msg="summary uses the kept coefficients")
+
+    def test_stop_discards_the_running_fit(self):
+        host = self.host(make_library(self.rig))
+        self.panel._spin_function_steps.setValue(100000)
+        MainWindow._start_direct_function_fit(host)
+        worker = host._pose_corrective_worker
+        MainWindow._stop_pose_corrective_fit(host)
+        self.assertTrue(worker.isFinished())
+        self.app.processEvents()
+        self.assertIsNone(host._pose_corrective_worker)
+        self.assertIsNone(worker.result)
+        self.assertIsNone(getattr(host, "_joint_function", None))
+        self.assertFalse(self.panel._pose_training_running)
+
+
+if __name__ == "__main__":
+    unittest.main()
