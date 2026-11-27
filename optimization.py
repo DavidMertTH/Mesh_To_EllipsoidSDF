@@ -2711,6 +2711,14 @@ class OptimizationWorker(QtCore.QThread):
         # downstream flat-index / kernel launch / world↔voxel mapping matches it.
         self._nz, self._ny, self._nx = (int(s) for s in self._sdf_target_np.shape)
         self._shape = (self._nz, self._ny, self._nx)
+        # ``max_ellipsoids`` is the population ceiling of the whole fit, so a
+        # fresh initialisation never starts above it.  (A given initial set
+        # defines its own count below.)
+        max_ellipsoids = max(1, int(max_ellipsoids))
+        if initial_centers is None and int(num_ellipsoids) > max_ellipsoids:
+            print(f"[Budget] initial count {int(num_ellipsoids)} exceeds the "
+                  f"maximum {max_ellipsoids}; starting with {max_ellipsoids}")
+            num_ellipsoids = max_ellipsoids
         self._num_ellipsoids = num_ellipsoids
         self._method = method
         self._num_steps = num_steps
@@ -3870,12 +3878,15 @@ class OptimizationWorker(QtCore.QThread):
         bone_caps: np.ndarray | None,
         eps: np.ndarray | None = None,
         bend: np.ndarray | None = None,
+        cut: tuple | None = None,
     ) -> bool:
         """Reserve the real per-bone population delta of one split.
 
         A split removes one parent and adds two children.  The parent bone must
         have spare add-capacity before the split starts, and the final child
-        placement may not increase any already-full bone.
+        placement may not increase any already-full bone.  ``cut`` is the
+        ``(axis, offset)`` of a joint cut; the children are then placed by
+        ``_split_primitive_at`` exactly as the split itself will place them.
         """
         if bone_counts is None or bone_caps is None:
             return True
@@ -3891,8 +3902,12 @@ class OptimizationWorker(QtCore.QThread):
 
         e = None if eps is None else np.asarray(eps)[i]
         b = None if bend is None else np.asarray(bend)[i]
-        child_c, _child_r, _child_q, _child_e, _child_b = self._split_primitive(
-            centers[i], radii[i], rotations[i], e, b)
+        if cut is not None:
+            child_c = self._split_primitive_at(
+                centers[i], radii[i], rotations[i], e, b, cut[0], cut[1])[0]
+        else:
+            child_c = self._split_primitive(
+                centers[i], radii[i], rotations[i], e, b)[0]
         child_assign = self._nearest_growth_region_indices_np(child_c)
         if child_assign is None:
             return True
@@ -7727,35 +7742,145 @@ class OptimizationWorker(QtCore.QThread):
         flat, spiky = self._degenerate_axis_flags(radii)
         return np.where(flat | spiky)[0]
 
-    def _removable_primitives(
-        self, centers, radii, rotations, candidates, eps=None, bend=None,
-    ) -> np.ndarray:
-        """The subset of ``candidates`` that can be deleted without harm.
+    # Axis scales tried for a flagged needle/disk before it is deleted
+    # (applied to its two longest axes).
+    _DEGENERATE_SHRINK_SCALES = (1.0, 0.7, 0.5, 0.35, 0.25, 0.15)
 
-        Candidates are tested smallest-volume-first against the survivors
-        (as in :meth:`_detect_redundant_ellipsoids`), so of two overlapping
-        candidates at most the redundant one goes.  A candidate stays when
-        its removal worsens the critical local samples it covers
-        (:meth:`_critical_replacement_worse`).  A collapsed sliver covers no
-        grid sample and is always removable.
+    def _resolve_degenerate_primitives(
+        self, centers, radii, rotations, candidates, eps=None, bend=None,
+    ) -> tuple[np.ndarray, np.ndarray, int]:
+        """Keep, shrink or delete each flagged needle/disk.
+
+        An extreme axis ratio alone does not make a primitive useless: with
+        few primitives a whole limb is one needle and a thin wall one disk.
+        Each candidate (smallest volume first, judged against the current
+        survivors, as in :meth:`_detect_redundant_ellipsoids`) gets the
+        action with the lowest local fit loss (:meth:`_degenerate_action`).
+
+        Returns ``(remove_idx, radii, n_shrunk)``: sorted rows to delete, a
+        copy of ``radii`` with the shrunk rows replaced, and their count.
         """
+        radii = np.array(radii, dtype=np.float32, copy=True)
         candidates = np.asarray(candidates, dtype=int).reshape(-1)
         if candidates.size == 0:
-            return candidates
+            return candidates, radii, 0
         eps, bend = self._shape_state_np(len(centers), eps, bend)
         vols = self._primitive_volume_proxies(radii[candidates], eps[candidates])
         alive = np.ones(len(centers), dtype=bool)
-        removed = []
+        removed, n_shrunk = [], 0
         for i in candidates[np.argsort(vols, kind="stable")]:
             rows = np.flatnonzero(alive)
-            if self._critical_replacement_worse(
-                    centers[rows], radii[rows], rotations[rows],
-                    np.flatnonzero(rows == int(i)),
-                    eps=eps[rows], bend=bend[rows]):
+            action = self._degenerate_action(
+                centers[rows], radii[rows], rotations[rows],
+                int(np.flatnonzero(rows == int(i))[0]), eps[rows], bend[rows])
+            if action is None:
                 continue
-            alive[int(i)] = False
-            removed.append(int(i))
-        return np.sort(np.asarray(removed, dtype=int))
+            if isinstance(action, str):              # "delete"
+                alive[int(i)] = False
+                removed.append(int(i))
+            else:
+                radii[int(i)] = action
+                n_shrunk += 1
+        return np.sort(np.asarray(removed, dtype=int)), radii, n_shrunk
+
+    def _degenerate_action(
+        self, centers, radii, rotations, index: int, eps, bend,
+        samples: int = 256, rel_eps: float = 0.03,
+    ):
+        """``None`` (keep), ``"delete"`` or new radii for primitive ``index``.
+
+        Two sample sets, both inside the primitive:
+
+        * the critical grid samples of :meth:`_critical_grid_points_for_indices`
+          (mesh interior and surface band, thin and uniquely covered points
+          first) — what a deletion could uncover;
+        * ``samples`` points drawn continuously in the primitive's own
+          volume, with the target SDF read trilinearly.  They also cover the
+          parts outside the mesh, including shapes thinner than one voxel
+          that no grid sample would hit.
+
+        Both are scored with the per-point training objective
+        (:meth:`_fit_loss_np`): a point inside the mesh that loses its cover
+        costs a miss, a point outside the mesh that the primitive covers
+        costs the quadratic protrusion penalty.  Compared are keeping the
+        primitive, deleting it, and shrinking its two longest axes
+        (:attr:`_DEGENERATE_SHRINK_SCALES`).  A collapsed sliver or a fully
+        covered duplicate is deleted; a limb needle is kept; a sheet that
+        covers a limb but reaches far out of it is shrunk onto the limb; a
+        sheet whose cover is not worth its protrusion is deleted.
+        """
+        crit_pts, crit_target = self._critical_grid_points_for_indices(
+            centers, radii, rotations, [int(index)], eps=eps, bend=bend)
+        own_pts = self._primitive_interior_points(
+            centers[index], radii[index], rotations[index], int(samples),
+            eps[index], bend[index], seed=0x5EED)
+        own_target = self._grid_values_trilinear(self._sdf_target_np, own_pts)
+        pts = np.vstack([np.asarray(crit_pts, np.float32).reshape(-1, 3),
+                         np.asarray(own_pts, np.float32).reshape(-1, 3)])
+        target = np.concatenate([np.asarray(crit_target, np.float32).reshape(-1),
+                                 np.asarray(own_target, np.float32).reshape(-1)])
+        if len(pts) == 0:
+            return "delete"
+        thickness = (self._grid_values(self._thickness_np, pts)
+                     if self._thickness_np is not None else None)
+        keep = np.ones(len(centers), dtype=bool)
+        keep[int(index)] = False
+        rest = self._union_sdf_np(
+            centers[keep], radii[keep], rotations[keep], pts, eps[keep], bend[keep])
+        sl = slice(int(index), int(index) + 1)
+
+        def loss_with(r_i) -> float:
+            own = self._primitive_sdf_np_batch(
+                centers[sl], np.asarray(r_i, np.float32)[None], rotations[sl],
+                pts, eps[sl], bend[sl])[0]
+            return float(np.mean(self._fit_loss_np(
+                np.minimum(rest, own), target, thickness)))
+
+        loss_keep = loss_with(radii[index])
+        loss_delete = float(np.mean(self._fit_loss_np(rest, target, thickness)))
+        best_r, loss_shrink = None, loss_keep
+        axes = np.argsort(-np.abs(radii[index]), kind="stable")
+        r_floor = 0.25 * float(self._dx)
+        for s0 in self._DEGENERATE_SHRINK_SCALES:
+            for s1 in self._DEGENERATE_SHRINK_SCALES:
+                if s0 == 1.0 and s1 == 1.0:
+                    continue
+                r = np.array(radii[index], dtype=np.float32, copy=True)
+                r[axes[0]] *= s0
+                r[axes[1]] *= s1
+                r = np.maximum(r, r_floor)
+                value = loss_with(r)
+                if value < loss_shrink:
+                    best_r, loss_shrink = r, value
+        tol = 1.0 + rel_eps
+        if loss_delete <= min(loss_keep, loss_shrink) * tol + 1.0e-12:
+            return "delete"
+        if best_r is not None and loss_shrink * tol < loss_keep:
+            return best_r
+        return None
+
+    def _fit_loss_np(self, pred, target, thickness=None) -> np.ndarray:
+        """Per-point value of the reconstruction objective of
+        ``_rmse_loss_kernel_batch`` (same weights, numpy)."""
+        sp = np.clip(np.asarray(pred, np.float64), -10.0, 10.0)
+        t = np.asarray(target, np.float64)
+        sigma = max(float(self._surface_sigma), 1.0e-6)
+        weight = 1.0 + float(self._surface_weight) * np.exp(-(t * t) / (sigma * sigma))
+        if thickness is not None and float(self._thin_weight_eff) > 0.0:
+            th = np.asarray(thickness, np.float64)
+            boost = np.where(th > 0.0, float(self._thick_ref) / np.maximum(th, 1.0e-12) - 1.0, 0.0)
+            weight = weight * np.minimum(
+                1.0 + float(self._thin_weight_eff) * np.maximum(boost, 0.0),
+                float(self._thin_max_factor))
+        limit = 0.1
+        diff = np.abs(limit * np.tanh(sp / limit) - limit * np.tanh(t / limit))
+        delta = max(float(self._loss_huber_delta), 1.0e-8)
+        base = np.where(diff < delta, 0.5 * diff * diff / delta, diff - 0.5 * delta)
+        miss = np.where((t < 0.0) & (sp > 0.0),
+                        float(self._miss_penalty_weight) * (sp - t), 0.0)
+        over = np.where((t > 0.0) & (sp < 0.0),
+                        float(self._outside_penalty_weight) * (t - sp) ** 2 / sigma, 0.0)
+        return weight * (base + miss + over)
 
     def _degenerate_axis_flags(
         self, radii: np.ndarray,
@@ -9434,8 +9559,8 @@ class OptimizationWorker(QtCore.QThread):
             deg_idx = np.empty(0, dtype=int)
         # An extreme axis ratio alone does not make a primitive useless: with
         # few primitives a whole limb is one needle and a thin wall one disk.
-        # Delete only the shapes whose removal leaves the local fit intact.
-        deg_idx = self._removable_primitives(
+        # Each flagged shape is kept, shrunk or deleted, whichever fits best.
+        deg_idx, radii, n_shrunk = self._resolve_degenerate_primitives(
             centers, radii, rotations, deg_idx, eps, bend)
         # Never wipe the whole population in one round (safety against a bad fit
         # transiently making everything degenerate).
@@ -9565,7 +9690,8 @@ class OptimizationWorker(QtCore.QThread):
                 if v not in seen and len(targets) < cap_over:
                     if not self._reserve_split_bone_capacity(
                             v, centers, radii, rotations,
-                            bone_assign, bone_counts, bone_caps, eps, bend):
+                            bone_assign, bone_counts, bone_caps, eps, bend,
+                            cut=joint_cuts.get(v)):
                         continue
                     seen.add(v)
                     targets.append(v)
@@ -9840,7 +9966,8 @@ class OptimizationWorker(QtCore.QThread):
 
         if ops:
             self.op_events.emit(step, ops)
-        if n_fused == 0 and n_split == 0 and n_spawn == 0 and not did_local:
+        if (n_fused == 0 and n_split == 0 and n_spawn == 0 and n_shrunk == 0
+                and not did_local):
             # Nothing changed this cycle (no densify moves, no local fit).
             self.maintenance_done.emit(step, n_before, 0, 0)
             return None

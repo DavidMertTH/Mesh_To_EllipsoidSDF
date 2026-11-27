@@ -69,8 +69,9 @@ def partition_mesh_by_bone(
     skin_weights : (V, K) blend weight per vertex influence.
     total_budget : total initial ellipsoid count, split across bones by their
         vertex share (proportional allocation).
-    total_max : total growth budget, split the same way (per-bone max is at
-        least the per-bone initial budget).
+    total_max : total growth budget, split the same way.  The per-bone
+        maxima never sum to more than ``total_max``; a bone's initial budget
+        never exceeds its maximum.
     min_faces : drop bone regions with fewer than this many triangles.
     influence_threshold : a vertex joins a bone's region when its skin weight
         toward that bone is at least this value (its dominant bone always
@@ -123,7 +124,7 @@ def partition_mesh_by_bone(
 
     parts: list[BonePart] = []
     for bi in range(n_bones):
-        if budget[bi] <= 0:
+        if budget[bi] <= 0 or max_bud[bi] <= 0:
             continue
 
         # Region membership by skin influence: a vertex is in bone bi's region
@@ -162,7 +163,8 @@ def partition_mesh_by_bone(
             bone_index=bi,
             vertices=mesh.vertices.astype(np.float32, copy=False),
             faces=mesh.faces.astype(np.int32, copy=False),
-            budget=int(budget[bi]),
-            max_budget=int(max(max_bud[bi], budget[bi])),
+            # Both allocations round independently: clamp the start to the max.
+            budget=int(min(budget[bi], max_bud[bi])),
+            max_budget=int(max_bud[bi]),
         ))
     return parts

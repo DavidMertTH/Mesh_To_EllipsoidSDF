@@ -215,6 +215,8 @@ def plan_full_fit(window, num: int, max_count: int) -> tuple[int, int, object]:
         plan.vertices = vertices
         plan.faces = faces
         plan.jobs = _zone_jobs(window, plan)
+        # Zones without a fit stay with the main fit, and so does their share.
+        plan.global_max = plan.total_max - int(sum(z.reserve for z in plan.zones))
         plan.worker_kwargs = zone_worker_kwargs(window)
     except Exception as exc:          # never block a normal fit
         print(f"[DetailZones] planning failed, fitting without zones: {exc}")
@@ -242,9 +244,11 @@ def _zone_jobs(window, plan) -> list:
             n_min=int(window._mesh_sdf_panel.requested_n),
             n_max=int(settings.get("detail_zone_max_grid") or 320))
         partners = [z for z in plan.zones if z.mirror_of == zone.index]
-        budget = max(8, int(zone.reserve))
+        # The reserve is this zone's hard share of the total budget (each
+        # mirror partner holds the same share for its reflected copies).
+        budget = max(1, int(zone.reserve))
         job = dict(zone=zone, partners=partners, center=center, scale=scale, n=n,
-                   num=max(4, int(round(0.67 * budget))), max=budget,
+                   num=min(budget, max(4, int(round(0.67 * budget)))), max=budget,
                    vertices=norm_v, faces=sub_f.astype(np.int32))
         job["crop_faces"] = dz.face_indices_in_box(plan.vertices, plan.faces, zone.lo, zone.hi)
         if seam_settings(settings)["closed_target"] and zone.limb_seam:
@@ -412,7 +416,7 @@ class ZoneProcess(QtCore.QObject):
                 self.latest = self.result
                 updated = True
             elif kind == "check":
-                retry = " after refit with more primitives" if message.get("retry") else ""
+                retry = " after refit with the full zone budget" if message.get("retry") else ""
                 print(f"[DetailZones] zone {self.job['zone'].index}: "
                       f"{100.0 * float(message.get('uncovered', 0.0)):.1f} % of the surface "
                       f"uncovered with {message.get('primitives')} primitives{retry}")

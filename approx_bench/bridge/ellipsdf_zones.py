@@ -179,7 +179,7 @@ class ZoneRunner:
                 elif kind == "error":
                     zone.error = str(message.get("message"))
             if kind == "check":
-                retry = " after refit with more primitives" if message.get("retry") else ""
+                retry = " after refit with the full zone budget" if message.get("retry") else ""
                 self.log(f"[DetailZones] zone {index}: "
                          f"{100.0 * float(message.get('uncovered', 0.0)):.1f} % of the surface "
                          f"uncovered with {message.get('primitives')} primitives{retry}")

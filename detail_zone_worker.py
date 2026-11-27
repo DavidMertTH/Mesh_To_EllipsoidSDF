@@ -131,7 +131,9 @@ def run(job_path: str) -> int:
         return 3
 
     # Quality check: a whole finger or toe left uncovered is a few percent of
-    # the zone surface.  Refit once with more primitives and keep the better.
+    # the zone surface.  Refit once and keep the better.  ``max_count`` is the
+    # zone's share of the user's total budget, so the refit may not exceed it:
+    # it starts with the whole share instead of growing into it.
     capsule = base_kwargs.get("primitive_shape") == "capsule"
     inset = 0.25 * float(job.get("median_diameter", 0.0) or 0.0)
     query = lambda pts: computer.query_points(np.ascontiguousarray(pts, np.float32))  # noqa: E731
@@ -140,8 +142,7 @@ def run(job_path: str) -> int:
         missing = dz.uncovered_fraction(vertices, faces, query, params, inset, capsule=capsule)
         emit({"type": "check", "uncovered": missing, "primitives": int(len(params[0]))})
         if missing > limit and job.get("retry", True):
-            grow = float(job.get("retry_growth", 1.5))
-            retry, error = fit(int(round(num * grow)), int(round(max_count * grow)))
+            retry, error = fit(max_count, max_count)
             if retry is not None and not error:
                 retry_missing = dz.uncovered_fraction(vertices, faces, query, retry, inset,
                                                       capsule=capsule)

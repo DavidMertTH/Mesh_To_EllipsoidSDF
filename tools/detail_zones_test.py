@@ -145,6 +145,41 @@ class ZoneDetectionTest(unittest.TestCase):
         self.assertLessEqual(sum(z.reserve for z in zones), 20)
         self.assertGreaterEqual(capped.global_max, 10)
 
+    def test_budget_is_a_hard_ceiling(self):
+        """Main fit + every zone (mirror copies included) never exceed Max."""
+        for mirrored in (False, True):
+            for total_max in (1, 4, 8, 16, 19, 20, 26, 27, 40, 64, 200):
+                zones = dz.detect_detail_zones(self.v, self.f, self.d, self.dx, min_area_vox=2.0)
+                if mirrored:
+                    dz.pair_mirrored_zones(zones, self.v, self.f, shape_sdf, axis=0,
+                                           plane=0.0, dx=self.dx)
+                plan = dz.allocate_detail_zones(zones, self.v, self.f, self.d, self.dx,
+                                                total_max, total_max, weight=100.0)
+                label = f"max {total_max}, mirrored {mirrored}"
+                kept = {z.index: z for z in plan.zones}
+                self.assertLessEqual(plan.global_max + sum(z.reserve for z in plan.zones),
+                                     total_max, label)
+                self.assertGreaterEqual(plan.global_max, min(10, total_max), label)
+                self.assertLessEqual(plan.global_num, plan.global_max, label)
+                for zone in plan.zones:
+                    self.assertGreaterEqual(zone.reserve, 8, label)
+                    if zone.mirror_of is not None:     # copies of the source's primitives
+                        self.assertIn(zone.mirror_of, kept, label)
+                        self.assertEqual(zone.reserve, kept[zone.mirror_of].reserve, label)
+                for zone in zones:
+                    if zone.index not in kept:
+                        self.assertEqual(zone.reserve, 0, label)
+        # cap = min(0.6 * Max, Max - 10): 20 affords one rod zone, a mirror pair
+        # needs both rods (16) and therefore 27.
+        zones = dz.detect_detail_zones(self.v, self.f, self.d, self.dx, min_area_vox=2.0)
+        self.assertEqual(len(dz.allocate_detail_zones(
+            zones, self.v, self.f, self.d, self.dx, 20, 20, weight=100.0).zones), 1)
+        dz.pair_mirrored_zones(zones, self.v, self.f, shape_sdf, axis=0, plane=0.0, dx=self.dx)
+        self.assertEqual(len(dz.allocate_detail_zones(
+            zones, self.v, self.f, self.d, self.dx, 26, 26, weight=100.0).zones), 0)
+        self.assertEqual(len(dz.allocate_detail_zones(
+            zones, self.v, self.f, self.d, self.dx, 27, 27, weight=100.0).zones), 2)
+
 
 class CarveTest(unittest.TestCase):
     def setUp(self):

@@ -450,11 +450,21 @@ def allocate_detail_zones(zones: list, vertices: np.ndarray, faces: np.ndarray,
     Every region gets primitives in proportion to ``area / diameter**power``:
     surface area times a density that rises as features get thinner.  The main
     fit is weighted by the area and median diameter of everything outside the
-    zone cores; ``weight`` scales all zones.  Zones never get fewer than
-    ``min_zone`` primitives and together at most ``max_share`` of the budget.
+    zone cores; ``weight`` scales all zones.
+
+    ``total_max`` is a hard ceiling: main fit plus every zone (mirror copies
+    included) never exceeds it.  Zones get at least ``min_zone`` primitives
+    each and together at most ``max_share`` of the budget, and the main fit
+    keeps at least ``min_global``.  A mirror partner receives copies of its
+    source's primitives, so both share one count.  When the budget cannot give
+    every zone ``min_zone`` primitives, the least important zones (mirror pairs
+    together) are dropped: ``ZonePlan.zones`` lists only the kept zones, a
+    dropped zone keeps ``reserve == 0`` and stays with the main fit.
     """
     total_max = max(1, int(total_max))
     total_num = max(1, min(int(total_num), total_max))
+    min_zone = max(1, int(min_zone))
+    min_global = max(1, min(int(min_global), total_max))
     v = np.asarray(vertices, np.float32)
     d = np.asarray(diameters, np.float32)
     areas = vertex_areas(v, faces)
@@ -465,18 +475,61 @@ def allocate_detail_zones(zones: list, vertices: np.ndarray, faces: np.ndarray,
     body_diameter = float(np.median(d[~in_core])) if np.any(~in_core) else 1.0
     p = float(power)
     body_weight = body_area / max(body_diameter, 1e-12) ** p
-    zone_weights = np.array([float(weight) * z.area / max(z.median_diameter, 1e-12) ** p
-                             for z in zones], float)
-    total_weight = body_weight + float(zone_weights.sum())
-    budgets = (total_max * zone_weights / max(total_weight, 1e-12)) if len(zones) else zone_weights
-    budgets = np.maximum(budgets, float(min_zone))
-    cap = float(max_share) * total_max
-    if budgets.sum() > cap > 0.0:
-        budgets *= cap / budgets.sum()
-    budgets = np.floor(budgets + 0.5).astype(int)
-    for zone, budget in zip(zones, budgets):
-        zone.reserve = int(budget)
-    global_max = max(int(min_global), total_max - int(budgets.sum()))
+    zone_weights = {z.index: float(weight) * z.area / max(z.median_diameter, 1e-12) ** p
+                    for z in zones}
+    total_weight = body_weight + float(sum(zone_weights.values()))
+
+    # Mirror groups: a source zone plus the zones reflected from it.
+    by_index = {z.index: z for z in zones}
+    groups: dict[int, list] = {}
+    for zone in zones:
+        root = zone.mirror_of if zone.mirror_of in by_index else zone.index
+        groups.setdefault(root, []).append(zone)
+    group_list = list(groups.values())
+    desired = np.array([total_max * np.mean([zone_weights[z.index] for z in g])
+                        / max(total_weight, 1e-12) for g in group_list], float)
+    sizes = np.array([len(g) for g in group_list], int)
+
+    for zone in zones:
+        zone.reserve = 0
+    cap = int(np.floor(min(float(max_share) * total_max, total_max - min_global)))
+    # Keep the most important groups whose minimum still fits under the cap.
+    kept, used = [], 0
+    for gi in np.argsort(-desired, kind="stable"):
+        cost = min_zone * int(sizes[gi])
+        if used + cost <= cap:
+            kept.append(int(gi))
+            used += cost
+    kept.sort()
+    if kept:
+        want, size = desired[kept], sizes[kept]
+
+        def total(scale: float) -> float:
+            return float(np.sum(size * np.maximum(float(min_zone), scale * want)))
+
+        scale = 1.0
+        if total(1.0) > cap:          # shrink the shares above the floor to fit
+            lo, hi = 0.0, 1.0
+            for _ in range(60):
+                mid = 0.5 * (lo + hi)
+                lo, hi = (mid, hi) if total(mid) <= cap else (lo, mid)
+            scale = lo
+        exact = np.maximum(float(min_zone), scale * want)
+        budgets = np.maximum(min_zone, np.floor(exact + 0.5).astype(int))
+        # Rounding up must not break the ceiling: take back from the groups
+        # rounded up the most (never below the floor).
+        while int(np.sum(size * budgets)) > cap:
+            excess = np.where(budgets > min_zone, budgets - exact, -np.inf)
+            budgets[int(np.argmax(excess))] -= 1
+        for gi, budget in zip(kept, budgets):
+            for zone in group_list[gi]:
+                zone.reserve = int(budget)
+    dropped = [z.index for z in zones if z.reserve <= 0]
+    if dropped:
+        print(f"[DetailZones] budget {total_max} too small for zone(s) {dropped} "
+              f"(need {min_zone} primitives each); the main fit covers them")
+    zones = [z for z in zones if z.reserve > 0]
+    global_max = total_max - int(sum(z.reserve for z in zones))
     # The main fit keeps the user's initial count: its final population grows
     # only moderately beyond the start, and the carved mesh is almost all of
     # the original, so a proportionally smaller start would starve the body.

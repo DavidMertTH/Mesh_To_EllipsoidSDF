@@ -36,7 +36,7 @@ class SizeRegionBudgetRegressionTest(unittest.TestCase):
             'advanced_settings.pop("size_region_budget_enabled", True)',
             source,
         )
-        self.assertIn("if region_budget_enabled and not fixed_population:", source)
+        self.assertIn("if (region_budget_enabled and not fixed_population", source)
 
     def test_area_budget_is_exact_and_favours_small_regions_relatively(self) -> None:
         large = trimesh.creation.box(extents=(4.0, 4.0, 4.0))
@@ -103,6 +103,54 @@ class SizeRegionBudgetRegressionTest(unittest.TestCase):
         self.assertEqual(len(kept), 2)
         self.assertTrue(np.all(kept[:, 0] > 0.0))
         np.testing.assert_array_equal(counts, [1, 3])
+
+    @staticmethod
+    def _worker(**overrides) -> OptimizationWorker:
+        kwargs = dict(
+            sdf_target_np=np.full((8, 8, 8), -0.1, dtype=np.float32),
+            origin=np.array([-2.0, -2.0, -2.0], dtype=np.float32),
+            dx=0.5, n=8, num_ellipsoids=2, max_ellipsoids=4, num_steps=1,
+            sample_budget=64, local_fit=False)
+        kwargs.update(overrides)
+        return OptimizationWorker(**kwargs)
+
+    def test_initial_count_never_exceeds_the_maximum(self) -> None:
+        self.assertEqual(self._worker(num_ellipsoids=7, max_ellipsoids=3)._num_ellipsoids, 3)
+        self.assertEqual(self._worker(num_ellipsoids=3, max_ellipsoids=7)._num_ellipsoids, 3)
+        # A given initial set (pose refits) keeps its own count.
+        given = self._worker(
+            num_ellipsoids=1, max_ellipsoids=1,
+            initial_centers=np.zeros((2, 3), np.float32),
+            initial_radii=np.full((2, 3), 0.5, np.float32),
+            initial_rotations=np.tile(np.array([0, 0, 0, 1], np.float32), (2, 1)))
+        self.assertEqual(given._num_ellipsoids, 2)
+
+    def test_joint_cut_capacity_uses_the_cut_children(self) -> None:
+        # Centred split → children in the two open regions; the joint cut puts
+        # one child into the full region at x = +1.
+        worker = self._worker(
+            dx=0.05,              # the parent is long enough for an off-centre cut
+            spatial_budget_centers_np=np.array(
+                [[-0.5, 0.0, 0.0], [0.5, 0.0, 0.0], [1.0, 0.0, 0.0]], np.float32),
+            spatial_budget_caps_np=np.array([5, 5, 1], np.int32))
+        centers = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], np.float32)
+        radii = np.array([[1.0, 0.2, 0.2], [0.2, 0.2, 0.2]], np.float32)
+        rotations = np.tile(np.array([0, 0, 0, 1], np.float32), (2, 1))
+        cut = (0, 0.8)
+        cut_children = worker._split_primitive_at(
+            centers[0], radii[0], rotations[0], None, None, *cut)[0]
+        mid_children = worker._split_primitive(centers[0], radii[0], rotations[0])[0]
+        self.assertEqual(
+            sorted(worker._nearest_growth_region_indices_np(mid_children).tolist()), [0, 1])
+        self.assertIn(2, worker._nearest_growth_region_indices_np(cut_children).tolist())
+
+        def reserve(split_cut):
+            assign, counts, caps = worker._bone_growth_state(centers)
+            return worker._reserve_split_bone_capacity(
+                0, centers, radii, rotations, assign, counts, caps, cut=split_cut)
+
+        self.assertTrue(reserve(None))
+        self.assertFalse(reserve(cut))
 
 
 if __name__ == "__main__":

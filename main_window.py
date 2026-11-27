@@ -4520,16 +4520,20 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _plan_detail_zones(self) -> tuple[int, int]:
         """Budget of the next full-object fit after reserving detail zones."""
-        num = self._spin_num_ellipsoids.value()
-        max_count = self._spin_max_ellipsoids.value()
+        total_num, total_max = MainWindow._primitive_budget(self)
         self._detail_zone_plan_pending = None
         try:
-            num, max_count, plan = detail_zone_stage.plan_full_fit(self, num, max_count)
+            num, max_count, plan = detail_zone_stage.plan_full_fit(self, total_num, total_max)
         except Exception as exc:          # zones are an optional refinement
             print(f"[DetailZones] planning failed: {exc}")
-            return self._spin_num_ellipsoids.value(), self._spin_max_ellipsoids.value()
+            return total_num, total_max
         self._detail_zone_plan_pending = plan
         return num, max_count
+
+    def _primitive_budget(self) -> tuple[int, int]:
+        """``(initial count, maximum)`` of the next fit; Max is the hard ceiling."""
+        max_count = max(1, int(self._spin_max_ellipsoids.value()))
+        return min(int(self._spin_num_ellipsoids.value()), max_count), max_count
 
     def _effective_symmetry_enabled(self) -> bool:
         """Return the UI setting, unless an active API base fit overrides it."""
@@ -4711,8 +4715,8 @@ class MainWindow(QtWidgets.QMainWindow):
         try:
             parts = partition_mesh_by_bone(
                 verts, faces, skin_joints, skin_weights,
-                total_budget=self._spin_num_ellipsoids.value(),
-                total_max=self._spin_max_ellipsoids.value(),
+                total_budget=MainWindow._primitive_budget(self)[0],
+                total_max=MainWindow._primitive_budget(self)[1],
             )
         except Exception as e:
             if is_api and self._api_job_id is not None:
@@ -5119,8 +5123,8 @@ class MainWindow(QtWidgets.QMainWindow):
         try:
             parts = partition_mesh_by_bone(
                 rm.vertices, rm.faces, rm.skin_joints, rm.skin_weights,
-                total_budget=self._spin_num_ellipsoids.value(),
-                total_max=self._spin_max_ellipsoids.value(),
+                total_budget=MainWindow._primitive_budget(self)[0],
+                total_max=MainWindow._primitive_budget(self)[1],
             )
         except Exception as e:
             self._status.showMessage(f"Mesh Blowup: partition failed: {e}")
