@@ -438,6 +438,20 @@ SETTINGS_SPEC = [
             ("center_step_max_vox", "Center step max (vox)", "float", 0.1, 20.0, 0.1, 1, 4.0,
              "Maximum allowed centre movement per Adam step, in voxels."),
         ]),
+        ("Superquadric distance", [
+            ("sq_fast_union", "Fast union (winner-only backward)", "bool", 0, 1, 1, 0, True,
+             "Find the nearest superquadric per sample without recording it for\n"
+             "autodiff, then differentiate only that primitive. Same values and\n"
+             "gradients as the full scan, but faster. Straight SQs also skip\n"
+             "primitives that cannot be the nearest one (cheap distance bound)."),
+            ("sq_distance_refine_steps", "Distance refinement steps", "int", 0, 4, 1, 0, 0,
+             "Foot-point steps that move the gradient-based SQ distance towards\n"
+             "the exact Euclidean distance (straight SQs only; bent SQs are not\n"
+             "convex). 0 = gradient-based estimate (β − 1)/|∇β| as before.\n"
+             "Only the off-surface distance values in the loss change, not the\n"
+             "surface. Costs about 3 % fit time; in tests the fitted surface\n"
+             "did not get measurably better."),
+        ]),
         ("Symmetry", [
             ("symmetry_every", "Symmetry every (steps)", "int", 1, 1000, 10, 0, 100,
              "Re-project onto the mirror plane every N steps (when symmetry is on)."),

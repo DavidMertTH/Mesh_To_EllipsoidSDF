@@ -1508,6 +1508,335 @@ def _plain_superquadric_softmin_kernel_points(
     out_sdf[bid] = m - wp.log(s) / k
 
 
+# ── Superquadric hard union: argmin off the tape, winner-only backward ──────────
+# The hard union min_i d_i passes a gradient to the nearest primitive only.  The
+# scan kernels above still record every primitive on the tape, so the backward
+# pass replays the adjoint of all N distance evaluations per sample and needs a
+# (batch, N+1) scan buffer.  The fast path splits the union in two launches:
+#
+# 1. ``_sq_union_argmin_*`` (never recorded) scans all primitives and stores the
+#    winner per sample.  Straight SQs with ε₁, ε₂ ≤ 2 are convex, which adds two
+#    tools that bent SQs do not have:
+#      * a cheap lower bound of d_β (no log/exp) that skips primitives which
+#        cannot beat the running minimum, and
+#      * an optional foot-point refinement of d_β towards the exact Euclidean
+#        distance (``_sq_refine_support``).
+# 2. ``_sq_union_winner_*`` (recorded) evaluates the winner only.
+#
+# Without refinement the winner is evaluated with the same ``_sq_distance`` /
+# ``_bent_sq_distance`` as the scan kernels, so values and gradients equal the
+# full scan.  With refinement the winner's value is the tangent-plane bound
+# n*·p − h(n*), differentiated at fixed n* (Danskin).  The support value h(n*)
+# is written as n*·x*/β(x*) with the foot point x* fixed in the local frame;
+# x*/β(x*) is the surface point with normal n*, so its parameter derivative is
+# that of h (envelope theorem).
+
+@wp.func
+def _sq_prune_lower_bound(lp: wp.vec3, r: wp.vec3) -> float:
+    """Lower bound of d_β, hence of the exact SDF, for a straight SQ (ε ≤ 2).
+
+    The SQ lies between its octahedron and its box, so β_box ≤ β ≤ β_oct, and
+    d_β = (β − 1)·h(n̂) with the support value h between the octahedron's
+    inradius and |r|.
+    """
+    rx = wp.max(wp.abs(r[0]), float(1.0e-8))
+    ry = wp.max(wp.abs(r[1]), float(1.0e-8))
+    rz = wp.max(wp.abs(r[2]), float(1.0e-8))
+    beta_box = wp.max(
+        wp.max(wp.abs(lp[0]) / rx, wp.abs(lp[1]) / ry), wp.abs(lp[2]) / rz)
+    bound = float(0.0)
+    if beta_box >= 1.0:
+        r_in = 1.0 / wp.sqrt(
+            1.0 / (rx * rx) + 1.0 / (ry * ry) + 1.0 / (rz * rz))
+        bound = (beta_box - 1.0) * r_in
+    else:
+        bound = (beta_box - 1.0) * wp.sqrt(rx * rx + ry * ry + rz * rz)
+    return bound
+
+
+@wp.func
+def _sq_refine_support(lp: wp.vec3, r: wp.vec3, e1: float, e2: float,
+                       d0: float, n0: wp.vec3, steps: int):
+    """Foot-point refinement of the gradient-based distance of a convex SQ.
+
+    d_β is the distance from ``lp`` to the tangent plane at the radial point.
+    One step goes to the foot point x = lp − d·n on that plane, projects it
+    radially onto the surface (x/β(x)) and measures the distance to the tangent
+    plane there: d_k = n_k·lp − n_k·x/β(x).  Every tangent plane of a convex
+    body gives a lower bound of the signed distance, so the largest is kept.
+
+    Returns ``(d, n, x)``.  ``n`` stays the zero vector when no step improved
+    on d_β; the caller then keeps the plain d_β evaluation.
+    """
+    best_d = float(d0)
+    best_n = wp.vec3(0.0, 0.0, 0.0)
+    best_x = wp.vec3(0.0, 0.0, 0.0)
+    d = float(d0)
+    n = wp.vec3(n0)
+    active = bool(True)
+    for _k in range(steps):
+        if active:
+            x = lp - d * n
+            data = _sq_log_beta_grad(x, r, e1, e2)
+            g = wp.vec3(data[1], data[2], data[3])
+            g_len = wp.length(g)
+            # Foot points next to the centre (β < 1e-4, the centre gate of
+            # d_β) make the radial projection ill-conditioned; stop there.
+            if data[0] < float(-9.2) or g_len < float(1.0e-30):
+                active = False
+            else:
+                n = g / g_len
+                d = wp.dot(n, lp) - wp.dot(n, x) * wp.exp(-data[0])
+                if d > best_d:
+                    best_d = d
+                    best_n = n
+                    best_x = x
+    return best_d, best_n, best_x
+
+
+@wp.func
+def _sq_union_scan(
+    p: wp.vec3,
+    centers: wp.array(dtype=wp.vec3),
+    radii: wp.array(dtype=wp.vec3),
+    rot_flat: wp.array(dtype=wp.float32),
+    eps: wp.array(dtype=wp.float32),
+    bend: wp.array(dtype=wp.float32),
+    num_e: int,
+    bent: int,
+    prune: int,
+    steps: int,
+):
+    """Hard SQ union at ``p``: ``(winner, distance, n*, x*)``.
+
+    Ties keep the first primitive, like ``_last_hard_min_winner``.  The loop
+    deliberately has no ``continue``: on CUDA a divergent ``continue`` stopped
+    the warp from reconverging per primitive and made the pruned scan about
+    four times slower than the unpruned one.
+    """
+    best = float(1.0e6)
+    winner = int(-1)
+    best_n = wp.vec3(0.0, 0.0, 0.0)
+    best_x = wp.vec3(0.0, 0.0, 0.0)
+    for i in range(num_e):
+        base = i * 4
+        q = wp.normalize(wp.quat(
+            rot_flat[base + 0], rot_flat[base + 1],
+            rot_flat[base + 2], rot_flat[base + 3]))
+        be = i * 2
+        if bent != 0:
+            d_bent = _bent_sq_distance(
+                p, centers[i], radii[i], q,
+                eps[be], eps[be + 1], bend[be], bend[be + 1])
+            if d_bent < best:
+                best = d_bent
+                winner = i
+        else:
+            r = radii[i]
+            lp = wp.quat_rotate_inv(q, p - centers[i])
+            candidate = bool(True)
+            if prune != 0:
+                bound = _sq_prune_lower_bound(lp, r)
+                candidate = (bound <= best + float(1.0e-5) * wp.abs(best)
+                             + float(1.0e-9))
+            if candidate:
+                e1 = eps[be]
+                e2 = eps[be + 1]
+                data = _sq_log_beta_grad(lp, r, e1, e2)
+                g = wp.vec3(data[1], data[2], data[3])
+                d = _sq_normalized_distance(data[0], g, r)
+                if d < best:
+                    n_i = wp.vec3(0.0, 0.0, 0.0)
+                    x_i = wp.vec3(0.0, 0.0, 0.0)
+                    g_len = wp.length(g)
+                    if steps > 0 and g_len > float(1.0e-30):
+                        d, n_i, x_i = _sq_refine_support(
+                            lp, r, e1, e2, d, g / g_len, steps)
+                    if d < best:
+                        best = d
+                        winner = i
+                        best_n = n_i
+                        best_x = x_i
+    return winner, best, best_n, best_x
+
+
+@wp.func
+def _sq_union_winner_value(
+    p: wp.vec3,
+    centers: wp.array(dtype=wp.vec3),
+    radii: wp.array(dtype=wp.vec3),
+    rot_flat: wp.array(dtype=wp.float32),
+    eps: wp.array(dtype=wp.float32),
+    bend: wp.array(dtype=wp.float32),
+    w: int,
+    bent: int,
+    n_star: wp.vec3,
+    x_star: wp.vec3,
+) -> float:
+    """Differentiable distance of the winner ``w`` (recorded on the tape)."""
+    result = float(1.0e6)
+    if w >= 0:
+        base = w * 4
+        q = wp.normalize(wp.quat(
+            rot_flat[base + 0], rot_flat[base + 1],
+            rot_flat[base + 2], rot_flat[base + 3]))
+        be = w * 2
+        if bent != 0:
+            result = _bent_sq_distance(
+                p, centers[w], radii[w], q,
+                eps[be], eps[be + 1], bend[be], bend[be + 1])
+        elif wp.length_sq(n_star) > 0.0:
+            lp = wp.quat_rotate_inv(q, p - centers[w])
+            data = _sq_log_beta_grad(x_star, radii[w], eps[be], eps[be + 1])
+            result = wp.dot(n_star, lp) - wp.dot(n_star, x_star) * wp.exp(-data[0])
+        else:
+            result = _sq_distance(
+                p, centers[w], radii[w], q, eps[be], eps[be + 1])
+    return result
+
+
+@wp.func
+def _grid_voxel_center(tid: int, origin: wp.vec3, dx: float,
+                       nx: int, ny: int) -> wp.vec3:
+    ix = tid % nx
+    iy = (tid // nx) % ny
+    iz = tid // (nx * ny)
+    return origin + wp.vec3(
+        (float(ix) + 0.5) * dx, (float(iy) + 0.5) * dx, (float(iz) + 0.5) * dx)
+
+
+@wp.kernel
+def _sq_union_argmin_points(
+    centers: wp.array(dtype=wp.vec3),
+    radii: wp.array(dtype=wp.vec3),
+    rot_flat: wp.array(dtype=wp.float32),
+    eps: wp.array(dtype=wp.float32),
+    bend: wp.array(dtype=wp.float32),
+    num_e: int,
+    bent: int,
+    prune: int,
+    steps: int,
+    points: wp.array(dtype=wp.vec3),
+    indices: wp.array(dtype=wp.int32),
+    winner: wp.array(dtype=wp.int32),
+    n_star: wp.array(dtype=wp.vec3),
+    x_star: wp.array(dtype=wp.vec3),
+    out_best: wp.array(dtype=wp.float32),
+):
+    bid = wp.tid()
+    p = points[indices[bid]]
+    w, d, n, x = _sq_union_scan(
+        p, centers, radii, rot_flat, eps, bend, num_e, bent, prune, steps)
+    winner[bid] = w
+    n_star[bid] = n
+    x_star[bid] = x
+    out_best[bid] = d
+
+
+@wp.kernel
+def _sq_union_argmin_grid(
+    centers: wp.array(dtype=wp.vec3),
+    radii: wp.array(dtype=wp.vec3),
+    rot_flat: wp.array(dtype=wp.float32),
+    eps: wp.array(dtype=wp.float32),
+    bend: wp.array(dtype=wp.float32),
+    num_e: int,
+    bent: int,
+    prune: int,
+    steps: int,
+    origin: wp.vec3,
+    dx: float,
+    nx: int,
+    ny: int,
+    indices: wp.array(dtype=wp.int32),
+    winner: wp.array(dtype=wp.int32),
+    n_star: wp.array(dtype=wp.vec3),
+    x_star: wp.array(dtype=wp.vec3),
+    out_best: wp.array(dtype=wp.float32),
+):
+    bid = wp.tid()
+    p = _grid_voxel_center(indices[bid], origin, dx, nx, ny)
+    w, d, n, x = _sq_union_scan(
+        p, centers, radii, rot_flat, eps, bend, num_e, bent, prune, steps)
+    winner[bid] = w
+    n_star[bid] = n
+    x_star[bid] = x
+    out_best[bid] = d
+
+
+@wp.kernel
+def _sq_union_grid_chunk_fast(
+    centers: wp.array(dtype=wp.vec3),
+    radii: wp.array(dtype=wp.vec3),
+    rot_flat: wp.array(dtype=wp.float32),
+    eps: wp.array(dtype=wp.float32),
+    bend: wp.array(dtype=wp.float32),
+    num_e: int,
+    bent: int,
+    prune: int,
+    steps: int,
+    origin: wp.vec3,
+    dx: float,
+    nx: int,
+    ny: int,
+    flat_offset: int,
+    out_sdf: wp.array(dtype=wp.float32),
+):
+    """Inference-only union over consecutive voxels (pruned, refined)."""
+    bid = wp.tid()
+    p = _grid_voxel_center(flat_offset + bid, origin, dx, nx, ny)
+    w, d, n, x = _sq_union_scan(
+        p, centers, radii, rot_flat, eps, bend, num_e, bent, prune, steps)
+    out_sdf[bid] = d
+
+
+@wp.kernel
+def _sq_union_winner_points(
+    centers: wp.array(dtype=wp.vec3),
+    radii: wp.array(dtype=wp.vec3),
+    rot_flat: wp.array(dtype=wp.float32),
+    eps: wp.array(dtype=wp.float32),
+    bend: wp.array(dtype=wp.float32),
+    bent: int,
+    winner: wp.array(dtype=wp.int32),
+    n_star: wp.array(dtype=wp.vec3),
+    x_star: wp.array(dtype=wp.vec3),
+    points: wp.array(dtype=wp.vec3),
+    indices: wp.array(dtype=wp.int32),
+    out_sdf: wp.array(dtype=wp.float32),
+):
+    bid = wp.tid()
+    p = points[indices[bid]]
+    out_sdf[bid] = _sq_union_winner_value(
+        p, centers, radii, rot_flat, eps, bend, winner[bid], bent,
+        n_star[bid], x_star[bid])
+
+
+@wp.kernel
+def _sq_union_winner_grid(
+    centers: wp.array(dtype=wp.vec3),
+    radii: wp.array(dtype=wp.vec3),
+    rot_flat: wp.array(dtype=wp.float32),
+    eps: wp.array(dtype=wp.float32),
+    bend: wp.array(dtype=wp.float32),
+    bent: int,
+    winner: wp.array(dtype=wp.int32),
+    n_star: wp.array(dtype=wp.vec3),
+    x_star: wp.array(dtype=wp.vec3),
+    origin: wp.vec3,
+    dx: float,
+    nx: int,
+    ny: int,
+    indices: wp.array(dtype=wp.int32),
+    out_sdf: wp.array(dtype=wp.float32),
+):
+    bid = wp.tid()
+    p = _grid_voxel_center(indices[bid], origin, dx, nx, ny)
+    out_sdf[bid] = _sq_union_winner_value(
+        p, centers, radii, rot_flat, eps, bend, winner[bid], bent,
+        n_star[bid], x_star[bid])
+
+
 # ── Capsule SDF (exact) ─────────────────────────────────────────────────────────
 # A capsule is a line segment (along the local z-axis) swept by a sphere.  It maps
 # onto the existing parameters: radius = r[0], half-length = r[2] (r[1] is kept
@@ -1789,6 +2118,91 @@ def _primitive_normal_kernel_points(
         )
     else:
         out_normals[bid] = wp.vec3(0.0, 0.0, 0.0)
+
+
+@wp.func
+def _sq_union_winner_normal(
+    p: wp.vec3,
+    centers: wp.array(dtype=wp.vec3),
+    radii: wp.array(dtype=wp.vec3),
+    rot_flat: wp.array(dtype=wp.float32),
+    eps: wp.array(dtype=wp.float32),
+    bend: wp.array(dtype=wp.float32),
+    w: int,
+    shape_kind: int,
+    n_star: wp.vec3,
+    x_star: wp.vec3,
+) -> wp.vec3:
+    """Winner normal of the fast SQ union (see ``_sq_union_argmin_*``).
+
+    After a refinement step it is the normal at the refined surface point,
+    i.e. the gradient direction of the refined distance.
+    """
+    result = wp.vec3(0.0, 0.0, 0.0)
+    if w >= 0:
+        base = w * 4
+        q = wp.normalize(wp.quat(
+            rot_flat[base + 0], rot_flat[base + 1],
+            rot_flat[base + 2], rot_flat[base + 3]))
+        be = w * 2
+        if wp.length_sq(n_star) > 0.0:
+            data = _sq_log_beta_grad(x_star, radii[w], eps[be], eps[be + 1])
+            world = wp.quat_rotate(q, wp.vec3(data[1], data[2], data[3]))
+            length = wp.length(world)
+            if length > float(1.0e-8):
+                result = world / length
+        else:
+            result = _primitive_surface_normal(
+                p, centers[w], radii[w], q,
+                eps[be], eps[be + 1], bend[be], bend[be + 1], shape_kind)
+    return result
+
+
+@wp.kernel
+def _sq_union_normal_kernel_points(
+    centers: wp.array(dtype=wp.vec3),
+    radii: wp.array(dtype=wp.vec3),
+    rot_flat: wp.array(dtype=wp.float32),
+    eps: wp.array(dtype=wp.float32),
+    bend: wp.array(dtype=wp.float32),
+    winner: wp.array(dtype=wp.int32),
+    n_star: wp.array(dtype=wp.vec3),
+    x_star: wp.array(dtype=wp.vec3),
+    shape_kind: int,
+    points: wp.array(dtype=wp.vec3),
+    indices: wp.array(dtype=wp.int32),
+    out_normals: wp.array(dtype=wp.vec3),
+):
+    bid = wp.tid()
+    p = points[indices[bid]]
+    out_normals[bid] = _sq_union_winner_normal(
+        p, centers, radii, rot_flat, eps, bend, winner[bid], shape_kind,
+        n_star[bid], x_star[bid])
+
+
+@wp.kernel
+def _sq_union_normal_kernel_grid(
+    centers: wp.array(dtype=wp.vec3),
+    radii: wp.array(dtype=wp.vec3),
+    rot_flat: wp.array(dtype=wp.float32),
+    eps: wp.array(dtype=wp.float32),
+    bend: wp.array(dtype=wp.float32),
+    winner: wp.array(dtype=wp.int32),
+    n_star: wp.array(dtype=wp.vec3),
+    x_star: wp.array(dtype=wp.vec3),
+    shape_kind: int,
+    origin: wp.vec3,
+    dx: float,
+    nx: int,
+    ny: int,
+    indices: wp.array(dtype=wp.int32),
+    out_normals: wp.array(dtype=wp.vec3),
+):
+    bid = wp.tid()
+    p = _grid_voxel_center(indices[bid], origin, dx, nx, ny)
+    out_normals[bid] = _sq_union_winner_normal(
+        p, centers, radii, rot_flat, eps, bend, winner[bid], shape_kind,
+        n_star[bid], x_star[bid])
 
 
 # ── Range-restricted SGD (SuperFit isolated local fitting) ──────────────────────
@@ -2668,6 +3082,9 @@ class OptimizationWorker(QtCore.QThread):
         sq_eps_lr_mult: float = 0.25,
         sq_bend_lr_mult: float = 0.10,
         sq_bend_kappa_max: float = 2.5,
+        sq_fast_union: bool = True,
+        sq_union_prune: bool = True,
+        sq_distance_refine_steps: int = 0,
         initial_centers: np.ndarray | None = None,
         initial_radii: np.ndarray | None = None,
         initial_rotations: np.ndarray | None = None,
@@ -3221,6 +3638,17 @@ class OptimizationWorker(QtCore.QThread):
         # κ = k*r_z is dimensionless.  Bounding κ instead of physical k keeps
         # the same allowable bend across tiny fingers and large body primitives.
         self._bend_kappa_max = max(0.1, float(sq_bend_kappa_max))
+        # Hard SQ union through argmin + winner-only backward (identical
+        # gradients, see ``_sq_union_argmin_*``).  Pruning and the distance
+        # refinement need convex shapes and only apply to straight SQs.
+        self._sq_fast_union = bool(sq_fast_union)
+        self._sq_union_prune = bool(sq_union_prune)
+        # The scan kernels cannot refine; refinement implies the fast union.
+        self._sq_refine_steps = (
+            max(0, min(8, int(sq_distance_refine_steps)))
+            if self._sq_fast_union and self._primitive_shape == "superquadric"
+            else 0)
+        self._sq_union_scratch_buffers: dict = {}
         self._sym_axis = None         # world axis 0/1/2, set by _detect_symmetry_axis
         self._sym_plane = None        # world-space plane coordinate on that axis
         # Symmetry is auto-gated: detection runs once and may resolve to "no
@@ -5031,6 +5459,88 @@ class OptimizationWorker(QtCore.QThread):
             device=device,
         )
 
+    def _needs_union_scan_buffer(self) -> bool:
+        """Whether the (batch, N+1) union scan buffer is needed.
+
+        The scan kernels and the soft-min union keep one running value per
+        primitive for their backward pass.  The fast SQ union does not, so the
+        buffer is only allocated where a scan can still run.  ``None`` takes its
+        place otherwise: an unexpected use then fails loudly instead of
+        writing past a placeholder.
+        """
+        return not (self._superquadric and self._sq_fast_union) or self._soft_union
+
+    def _sq_union_flags(self) -> tuple[int, int, int]:
+        """``(bent, prune, refine_steps)`` for the fast SQ union kernels."""
+        if self._bent:
+            return 1, 0, 0
+        return 0, int(self._sq_union_prune), int(self._sq_refine_steps)
+
+    def _sq_union_scratch(self, count: int):
+        """Per-sample winner buffers, reused across steps of equal size."""
+        count = int(count)
+        buffers = self._sq_union_scratch_buffers.get(count)
+        if buffers is None:
+            buffers = (
+                wp.empty(count, dtype=wp.int32, device=device),
+                wp.empty(count, dtype=wp.vec3, device=device),
+                wp.empty(count, dtype=wp.vec3, device=device),
+                wp.empty(count, dtype=wp.float32, device=device),
+            )
+            self._sq_union_scratch_buffers[count] = buffers
+        return buffers
+
+    def _launch_sq_fast_union(
+        self,
+        *,
+        centers,
+        radii,
+        rotations,
+        eps,
+        bend,
+        num_e: int,
+        count: int,
+        indices,
+        out_sdf,
+        points=None,
+        origin=None,
+        dx: float | None = None,
+        nx: int | None = None,
+        ny: int | None = None,
+    ):
+        """Hard SQ union: argmin scan off the tape, winner evaluated on it.
+
+        Returns the ``(winner, n_star, x_star)`` arrays for the normal launch.
+        Without refinement the values and gradients equal the scan kernels.
+        """
+        winner, n_star, x_star, best = self._sq_union_scratch(count)
+        bent, prune, steps = self._sq_union_flags()
+        head = [centers, radii, rotations, eps, bend]
+        if points is not None:
+            wp.launch(
+                _sq_union_argmin_points, dim=int(count),
+                inputs=head + [int(num_e), bent, prune, steps, points, indices,
+                               winner, n_star, x_star, best],
+                device=device, record_tape=False)
+            wp.launch(
+                _sq_union_winner_points, dim=int(count),
+                inputs=head + [bent, winner, n_star, x_star, points, indices,
+                               out_sdf],
+                device=device)
+        else:
+            wp.launch(
+                _sq_union_argmin_grid, dim=int(count),
+                inputs=head + [int(num_e), bent, prune, steps, origin,
+                               float(dx), int(nx), int(ny), indices,
+                               winner, n_star, x_star, best],
+                device=device, record_tape=False)
+            wp.launch(
+                _sq_union_winner_grid, dim=int(count),
+                inputs=head + [bent, winner, n_star, x_star, origin,
+                               float(dx), int(nx), int(ny), indices, out_sdf],
+                device=device)
+        return winner, n_star, x_star
+
     def _normal_shape_kind(self) -> int:
         if self._isotropic:
             return 1
@@ -5059,7 +5569,27 @@ class OptimizationWorker(QtCore.QThread):
         ny: int | None = None,
         nz: int | None = None,
         record_tape: bool = True,
+        union=None,
     ) -> None:
+        if union is not None:
+            # Fast SQ union: the winner comes from the argmin launch.
+            winner, n_star, x_star = union
+            head = [centers, radii, rotations, eps, bend, winner, n_star,
+                    x_star, self._normal_shape_kind()]
+            if points is not None:
+                wp.launch(
+                    _sq_union_normal_kernel_points,
+                    dim=int(pred_normals.shape[0]),
+                    inputs=head + [points, indices, pred_normals],
+                    device=device, record_tape=record_tape)
+            else:
+                wp.launch(
+                    _sq_union_normal_kernel_grid,
+                    dim=int(pred_normals.shape[0]),
+                    inputs=head + [origin, float(dx), int(nx), int(ny),
+                                   indices, pred_normals],
+                    device=device, record_tape=record_tape)
+            return
         if points is not None:
             wp.launch(
                 _primitive_normal_kernel_points,
@@ -5179,10 +5709,12 @@ class OptimizationWorker(QtCore.QThread):
             pred_radii, num_e)
         if progress_cb is not None:
             progress_cb(0.84, "allocating work buffers")
-        min_d_cache = wp.zeros(
-            shape=(batch_size, num_e + 1),
-            dtype=wp.float32, device=device, requires_grad=True,
-        )
+        min_d_cache = None
+        if self._needs_union_scan_buffer():
+            min_d_cache = wp.zeros(
+                shape=(batch_size, num_e + 1),
+                dtype=wp.float32, device=device, requires_grad=True,
+            )
         sdf_pred = wp.empty(
             batch_size, dtype=wp.float32, device=device, requires_grad=True,
         )
@@ -5407,6 +5939,11 @@ class OptimizationWorker(QtCore.QThread):
             raise ValueError("primitive population arrays must have equal length")
         if self._superquadric:
             e, b = self._shape_state_np(len(c), eps, bend)
+            # Deliberately without ``sq_distance_refine_steps``: maintenance
+            # evaluates every primitive at every probe on the CPU, and the
+            # refinement roughly doubled (1 step) or tripled (2 steps) its
+            # cost.  The surface and the sign are the same, and near the
+            # surface d_β agrees with the refined distance to first order.
             return _sq_signed_distance_batch(c, r, q, e, p, b)
         return self._ellipsoid_sdf_np_batch(c, r, q, p)
 
@@ -6011,7 +6548,19 @@ class OptimizationWorker(QtCore.QThread):
             wp_origin = wp.vec3(*(float(v) for v in self._origin))
             for start in range(0, total, chunk_size):
                 count = min(chunk_size, total - start)
-                if self._bent:
+                if self._sq_fast_union:
+                    bent_flag, prune, steps = self._sq_union_flags()
+                    if wp_bend is None:
+                        wp_bend = wp.zeros(2 * num_e, dtype=wp.float32,
+                                           device=device)
+                    wp.launch(
+                        _sq_union_grid_chunk_fast, dim=count,
+                        inputs=[wp_centers, wp_radii, wp_rot, wp_eps, wp_bend,
+                                num_e, bent_flag, prune, steps, wp_origin,
+                                float(self._dx), self._nx, self._ny, start,
+                                out],
+                        device=device)
+                elif self._bent:
                     wp.launch(
                         _superquadric_sdf_grid_chunk, dim=count,
                         inputs=[wp_centers, wp_radii, wp_rot, wp_eps, wp_bend,
@@ -6082,6 +6631,46 @@ class OptimizationWorker(QtCore.QThread):
         wp_bend = wp.array(
             np.ascontiguousarray(bend_np.reshape(-1)),
             dtype=wp.float32, device=device)
+
+        if self._superquadric and self._sq_fast_union:
+            # No per-primitive scan buffer: one argmin launch per chunk.
+            bent_flag, prune, steps = self._sq_union_flags()
+            result = np.empty(len(points), dtype=np.float32)
+            normal_result = (
+                np.empty((len(points), 3), dtype=np.float32)
+                if return_normals else None)
+            chunk_size = min(len(points), 1_048_576)
+            for start in range(0, len(points), chunk_size):
+                stop = min(start + chunk_size, len(points))
+                count = int(stop - start)
+                wp_points = wp.array(points[start:stop], dtype=wp.vec3,
+                                     device=device)
+                wp_indices = wp.array(np.arange(count, dtype=np.int32),
+                                      dtype=wp.int32, device=device)
+                winner = wp.empty(count, dtype=wp.int32, device=device)
+                n_star = wp.empty(count, dtype=wp.vec3, device=device)
+                x_star = wp.empty(count, dtype=wp.vec3, device=device)
+                out = wp.empty(count, dtype=wp.float32, device=device)
+                wp.launch(
+                    _sq_union_argmin_points, dim=count,
+                    inputs=[wp_centers, wp_radii, wp_rot, wp_eps, wp_bend,
+                            num_e, bent_flag, prune, steps, wp_points,
+                            wp_indices, winner, n_star, x_star, out],
+                    device=device)
+                result[start:stop] = out.numpy()
+                if return_normals:
+                    normal_out = wp.empty(count, dtype=wp.vec3, device=device)
+                    wp.launch(
+                        _sq_union_normal_kernel_points, dim=count,
+                        inputs=[wp_centers, wp_radii, wp_rot, wp_eps, wp_bend,
+                                winner, n_star, x_star,
+                                self._normal_shape_kind(), wp_points,
+                                wp_indices, normal_out],
+                        device=device)
+                    normal_result[start:stop] = normal_out.numpy()
+            if return_normals:
+                return result, normal_result
+            return result
 
         # The point kernels retain a per-sample scan over all primitives.  Chunk
         # launches to keep that temporary below roughly 32 MiB even for a large
@@ -7998,7 +8587,10 @@ class OptimizationWorker(QtCore.QThread):
                 self._decode_shape_parameters(
                     pred_eps_raw, pred_eps, pred_bend_raw, pred_bend,
                     pred_radii, num_e)
-                min_d_cache.zero_()
+                fast_sq = self._superquadric and self._sq_fast_union
+                sq_union = None
+                if not fast_sq:
+                    min_d_cache.zero_()
                 if self._isotropic:
                     wp.launch(
                         _sphere_sdf_kernel_batch,
@@ -8008,6 +8600,13 @@ class OptimizationWorker(QtCore.QThread):
                                 wp_indices, sdf_pred],
                         device=device,
                     )
+                elif fast_sq:
+                    sq_union = self._launch_sq_fast_union(
+                        centers=pred_centers, radii=pred_radii,
+                        rotations=pred_rot_flat, eps=pred_eps, bend=pred_bend,
+                        num_e=num_e, count=bs, indices=wp_indices,
+                        out_sdf=sdf_pred, origin=wp_origin, dx=float(dx),
+                        nx=nx, ny=ny)
                 elif self._superquadric:
                     wp.launch(
                         (_superquadric_sdf_kernel_batch if self._bent
@@ -8051,6 +8650,7 @@ class OptimizationWorker(QtCore.QThread):
                         indices=wp_indices,
                         origin=wp_origin,
                         dx=float(dx), nx=nx, ny=ny, nz=nz,
+                        union=sq_union,
                     )
                 loss.zero_()
                 wp.launch(
@@ -9111,7 +9711,10 @@ class OptimizationWorker(QtCore.QThread):
                     self._decode_shape_parameters(
                         pred_eps_raw, pred_eps, pred_bend_raw, pred_bend,
                         pred_radii, num_e)
-                    min_d_cache.zero_()
+                    fast_sq = self._superquadric and self._sq_fast_union
+                    sq_union = None
+                    if not fast_sq:
+                        min_d_cache.zero_()
                     if self._isotropic:
                         wp.launch(
                             _sphere_sdf_kernel_points,
@@ -9119,6 +9722,13 @@ class OptimizationWorker(QtCore.QThread):
                             inputs=[pred_centers, pred_radii,
                                     min_d_cache, num_e, wp_points, wp_indices, sdf_pred],
                             device=device)
+                    elif fast_sq:
+                        sq_union = self._launch_sq_fast_union(
+                            centers=pred_centers, radii=pred_radii,
+                            rotations=pred_rot_flat, eps=pred_eps,
+                            bend=pred_bend, num_e=num_e, count=bs,
+                            indices=wp_indices, out_sdf=sdf_pred,
+                            points=wp_points)
                     elif self._superquadric:
                         wp.launch(
                             (_superquadric_sdf_kernel_points if self._bent
@@ -9156,6 +9766,7 @@ class OptimizationWorker(QtCore.QThread):
                             num_e=num_e,
                             indices=wp_indices,
                             points=wp_points,
+                            union=sq_union,
                         )
                     loss.zero_()
                     wp.launch(
@@ -10207,7 +10818,10 @@ class OptimizationWorker(QtCore.QThread):
                 self._decode_shape_parameters(
                     pred_eps_raw, pred_eps, pred_bend_raw, pred_bend,
                     pred_radii, num_e)
-                min_d_cache.zero_()
+                fast_sq = self._superquadric and self._sq_fast_union
+                sq_union = None
+                if not fast_sq:
+                    min_d_cache.zero_()
                 if self._isotropic:
                     wp.launch(
                         _sphere_sdf_kernel_batch,
@@ -10217,6 +10831,13 @@ class OptimizationWorker(QtCore.QThread):
                                 wp_indices, sdf_pred],
                         device=device,
                     )
+                elif fast_sq:
+                    sq_union = self._launch_sq_fast_union(
+                        centers=pred_centers, radii=pred_radii,
+                        rotations=pred_rot_flat, eps=pred_eps, bend=pred_bend,
+                        num_e=num_e, count=bs, indices=wp_indices,
+                        out_sdf=sdf_pred, origin=wp_origin, dx=float(dx),
+                        nx=nx, ny=ny)
                 elif self._superquadric:
                     wp.launch(
                         (_superquadric_sdf_kernel_batch if self._bent
@@ -10265,6 +10886,7 @@ class OptimizationWorker(QtCore.QThread):
                         dx=float(dx), nx=nx, ny=ny, nz=nz,
                         # Warm-up report steps: display only, keep off the tape.
                         record_tape=normal_weight > 0.0,
+                        union=sq_union,
                     )
                 loss.zero_()
                 wp.launch(
@@ -10541,9 +11163,12 @@ class OptimizationWorker(QtCore.QThread):
         parameter_anchor_wp = _upload_parameter_anchor(self._parameter_anchor)
         parameter_neighbor_wp = _upload_parameter_anchor(self._parameter_neighbor)
         parameter_bound_wp = _upload_parameter_anchor(self._parameter_bound)
-        # Second scan buffer for the soft-min (LogSumExp) union.
-        soft_s_cache = wp.zeros(
-            (bs, num_e + 1), dtype=wp.float32, device=device, requires_grad=True)
+        # Second scan buffer for the soft-min (LogSumExp) union, only when a
+        # soft-min phase can run at all.
+        soft_s_cache = (
+            wp.zeros((bs, num_e + 1), dtype=wp.float32, device=device,
+                     requires_grad=True)
+            if self._soft_union else None)
 
         # NB: sample the *whole* grid even for symmetric meshes.  A fixed-half
         # sampler starves the trained source ellipsoids of gradient whenever the
@@ -11007,9 +11632,10 @@ class OptimizationWorker(QtCore.QThread):
                 (pred_log_radii, opt_c, opt_r, opt_q, opt_eps, opt_bend,
                  prev_centers, grad_c, grad_r, grad_q, grad_eps, grad_bend) = \
                     _make_opts(previous_opt_state, optimizer_lineage)
-                soft_s_cache = wp.zeros(
-                    (bs, num_e + 1), dtype=wp.float32, device=device,
-                    requires_grad=True)
+                soft_s_cache = (
+                    wp.zeros((bs, num_e + 1), dtype=wp.float32, device=device,
+                             requires_grad=True)
+                    if self._soft_union else None)
 
                 motion_force = True
                 frozen_wp = None          # rows changed: the mask no longer applies
@@ -11040,7 +11666,6 @@ class OptimizationWorker(QtCore.QThread):
                     pred_eps_raw, pred_eps, pred_bend_raw, pred_bend,
                     pred_radii, num_e)
                 _refresh_parameter_world()
-                min_d_cache.zero_()
                 # Soft-min union only during the densification phase (dense
                 # gradients → faster, more complete coverage); switch to the
                 # exact HARD min for the refinement phase so the final fit has no
@@ -11048,6 +11673,11 @@ class OptimizationWorker(QtCore.QThread):
                 use_soft = (self._soft_union
                             and (not use_sample_targets or self._superquadric)
                             and step < self._densify_until_frac * self._num_steps)
+                fast_sq = (self._superquadric and self._sq_fast_union
+                           and not use_soft)
+                sq_union = None
+                if not fast_sq:
+                    min_d_cache.zero_()
                 if use_soft:
                     soft_s_cache.zero_()
                     if self._isotropic:
@@ -11127,6 +11757,15 @@ class OptimizationWorker(QtCore.QThread):
                                     nx, ny, nz, wp_indices, sdf_pred],
                             device=device,
                         )
+                elif fast_sq:
+                    sq_union = self._launch_sq_fast_union(
+                        centers=fit_centers, radii=pred_radii,
+                        rotations=fit_rot_flat, eps=pred_eps, bend=pred_bend,
+                        num_e=num_e, count=bs, indices=wp_indices,
+                        out_sdf=sdf_pred,
+                        points=(uploaded_samples.points
+                                if use_sample_targets else None),
+                        origin=wp_origin, dx=float(dx), nx=nx, ny=ny)
                 elif self._superquadric:
                     if use_sample_targets:
                         wp.launch(
@@ -11210,6 +11849,7 @@ class OptimizationWorker(QtCore.QThread):
                         dx=float(dx), nx=nx, ny=ny, nz=nz,
                         # Warm-up report steps: display only, keep off the tape.
                         record_tape=normal_weight > 0.0,
+                        union=sq_union,
                     )
                 loss.zero_()
                 wp.launch(

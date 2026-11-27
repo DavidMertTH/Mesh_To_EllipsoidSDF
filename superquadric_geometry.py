@@ -138,17 +138,59 @@ def beta_and_gradient_local(
     )
 
 
+def _refine_distance_local(
+    p: np.ndarray,
+    r: np.ndarray,
+    eps: np.ndarray,
+    d0: np.ndarray,
+    gradient_log: np.ndarray,
+    steps: int,
+) -> np.ndarray:
+    """Foot-point refinement of d_β; mirrors ``optimization._sq_refine_support``.
+
+    Each step goes to the foot point on the current tangent plane, projects it
+    radially onto the surface and measures the distance to the tangent plane
+    there.  For a convex SQ every such value is a lower bound of the exact
+    signed distance, so the largest one is kept.
+    """
+    best = d0.astype(np.float64).copy()
+    g_len = np.linalg.norm(gradient_log, axis=1)
+    active = g_len > 1.0e-30
+    n = gradient_log / np.maximum(g_len, 1.0e-30)[:, None]
+    d = best.copy()
+    for _ in range(int(steps)):
+        if not np.any(active):
+            break
+        x = p - d[:, None] * n
+        log_beta, g = _log_beta_and_gradient_log_local(x, r, eps, None)
+        gl = np.linalg.norm(g, axis=1)
+        active &= (log_beta >= -9.2) & (gl >= 1.0e-30)
+        n_new = g / np.maximum(gl, 1.0e-30)[:, None]
+        d_new = (np.einsum("ij,ij->i", n_new, p)
+                 - np.einsum("ij,ij->i", n_new, x)
+                 * np.exp(-np.clip(log_beta, -80.0, 80.0)))
+        n = np.where(active[:, None], n_new, n)
+        d = np.where(active, d_new, d)
+        best = np.where(active & (d_new > best), d_new, best)
+    return best
+
+
 def signed_distance_local(
     points_local: np.ndarray,
     radii: np.ndarray,
     eps: np.ndarray,
     bend: np.ndarray | None = None,
+    refine_steps: int = 0,
 ) -> np.ndarray:
     """First-order Euclidean signed distance to a local superquadric.
 
     Near every regular surface point, ``(beta - 1) / |grad(beta)|`` has unit
     normal derivative.  A smooth centre fallback is used only where the
     implicit gradient vanishes; that region is far from the fitted zero set.
+
+    ``refine_steps`` > 0 moves the estimate towards the exact Euclidean
+    distance (straight SQs only, see :func:`_refine_distance_local`).  Bent SQs
+    are not convex and ignore it.
     """
     p = np.asarray(points_local, dtype=np.float64).reshape(-1, 3)
     r = np.maximum(np.abs(np.asarray(radii, dtype=np.float64).reshape(3)), 1.0e-12)
@@ -177,6 +219,11 @@ def signed_distance_local(
             + center_gate ** 2
             + metric_epsilon ** 2)
         distance[inside] = (beta - 1.0) / denominator
+    straight = bend is None or not np.any(np.asarray(bend) != 0.0)
+    if int(refine_steps) > 0 and straight and len(p):
+        e = np.clip(np.asarray(eps, dtype=np.float64).reshape(2), EPS_MIN, EPS_MAX)
+        distance = _refine_distance_local(
+            p, r, e, distance, gradient_log, int(refine_steps))
     return np.nan_to_num(distance, nan=0.0, posinf=1.0e30, neginf=-1.0e30).astype(
         np.float32)
 
@@ -188,12 +235,13 @@ def signed_distance(
     eps: np.ndarray,
     points: np.ndarray,
     bend: np.ndarray | None = None,
+    refine_steps: int = 0,
 ) -> np.ndarray:
     """Evaluate one world-space superquadric at ``points``."""
     world = np.asarray(points, dtype=np.float64).reshape(-1, 3)
     matrix = quaternion_matrix(rotation)
     local = (world - np.asarray(center, dtype=np.float64).reshape(3)) @ matrix
-    return signed_distance_local(local, radii, eps, bend)
+    return signed_distance_local(local, radii, eps, bend, refine_steps)
 
 
 def signed_distance_batch(
@@ -203,6 +251,7 @@ def signed_distance_batch(
     eps: np.ndarray,
     points: np.ndarray,
     bend: np.ndarray | None = None,
+    refine_steps: int = 0,
 ) -> np.ndarray:
     """Evaluate ``E`` superquadrics at ``N`` points, returning ``(E, N)``."""
     c = np.asarray(centers, dtype=np.float32).reshape(-1, 3)
@@ -219,7 +268,7 @@ def signed_distance_batch(
             raise ValueError("bend population must match centers")
     p = np.asarray(points, dtype=np.float32).reshape(-1, 3)
     return np.stack(
-        [signed_distance(c[i], r[i], q[i], e[i], p, b[i])
+        [signed_distance(c[i], r[i], q[i], e[i], p, b[i], refine_steps)
          for i in range(len(c))],
         axis=0,
     ) if len(c) else np.empty((0, len(p)), dtype=np.float32)
