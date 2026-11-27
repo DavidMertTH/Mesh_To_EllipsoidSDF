@@ -18,3 +18,18 @@ __pycache__/
 
 # Clone of github.com/HIRO-group/MorphIt-1 used by "MorphIt (original code)".
 /approx_bench/third_party/
+
+# Fit results, study/benchmark outputs and run history (generated locally).
+/out/
+/morph_fits/
+/primitive_sets/
+/saved_runs/
+/eval_out.npz
+/perf.txt
+/report.pdf
+/tune_results.csv
+*.pyc
+
+# Claude Code: local permissions and worktrees.
+/.claude/settings.local.json
+/.claude/worktrees/
