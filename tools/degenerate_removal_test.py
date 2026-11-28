@@ -13,6 +13,7 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -112,6 +113,60 @@ class DegenerateRemovalTest(unittest.TestCase):
         radii = np.array([[0.85, 0.09, 0.09], [0.80, 0.085, 0.085]], np.float32)
         removed, _out, _n = _resolve(worker, centers, radii, [0, 1])
         self.assertEqual(removed.tolist(), [1])
+
+
+def _population(shape: str, seed: int, count: int = 40):
+    """A random, overlapping population around the rod (worker of *shape*)."""
+    worker = OptimizationWorker(
+        sdf_target_np=_rod_sdf(), origin=np.full(3, ORIGIN, dtype=np.float32), dx=DX, n=N,
+        num_ellipsoids=count, max_ellipsoids=count, primitive_shape=shape, num_steps=2,
+        maintenance_every=0, local_fit=False, symmetry_enabled=False)
+    rng = np.random.default_rng(seed)
+    centers = (rng.uniform(-1.0, 1.0, (count, 3)) * [0.9, 0.25, 0.25]).astype(np.float32)
+    radii = rng.uniform(0.02, 0.3, (count, 3)).astype(np.float32)
+    q = rng.normal(size=(count, 4))
+    q = (q / np.linalg.norm(q, axis=1, keepdims=True)).astype(np.float32)
+    eps = rng.uniform(0.3, 1.9, (count, 2)).astype(np.float32)
+    bend = np.zeros((count, 2), np.float32)
+    return worker, centers, radii, q, eps, bend
+
+
+class NearFirstEvaluationTest(unittest.TestCase):
+    """Skipping primitives whose box cannot contain the points changes no value and no decision."""
+
+    def test_union_values_are_identical(self) -> None:
+        for shape in ("ellipsoid", "superquadric"):
+            worker, c, r, q, e, b = _population(shape, 3)
+            rng = np.random.default_rng(7)
+            spread = rng.uniform(-1.1, 1.1, (400, 3)).astype(np.float32)
+            local = (c[0] + rng.normal(0, 0.05, (300, 3))).astype(np.float32)   # culling bites here
+            for pts in (spread, local):
+                np.testing.assert_array_equal(worker._union_sdf_np_near_first(c, r, q, pts, e, b),
+                                              worker._union_sdf_np(c, r, q, pts, e, b))
+            touching = worker._primitives_touching(c, r, q, b, local)
+            self.assertLess(len(touching), len(c), "the test exercises the far path")
+
+    def test_degenerate_decisions_are_identical(self) -> None:
+        kinds = set()
+        for shape, seed, tight in (("ellipsoid", 11, False), ("superquadric", 12, False),
+                                   ("superquadric", 13, True), ("ellipsoid", 14, True)):
+            worker, c, r, q, e, b = _population(shape, seed)
+            if tight:                         # along the rod: some are kept, some shrunk
+                c[:, 1:] *= 0.1
+                r = np.random.default_rng(seed).uniform(0.06, 0.16, r.shape).astype(np.float32)
+            candidates = np.arange(0, 40, 3)
+            new = worker._resolve_degenerate_primitives(c, r, q, candidates, e, b)
+            everything = lambda self, centers, *args: np.arange(len(centers), dtype=np.int64)  # noqa: E731
+            with mock.patch.object(OptimizationWorker, "_primitives_touching", everything),                     mock.patch.object(OptimizationWorker, "_union_sdf_np_near_first",
+                                      lambda self, c, r, q, p, e=None, b=None, aabbs=None: self._union_sdf_np(c, r, q, p, e, b)):
+                old = worker._resolve_degenerate_primitives(c, r, q, candidates, e, b)
+            np.testing.assert_array_equal(new[0], old[0])
+            np.testing.assert_array_equal(new[1], old[1])
+            self.assertEqual(new[2], old[2])
+            kinds.update({"delete"} if len(new[0]) else set())
+            kinds.update({"shrink"} if new[2] else set())
+            kinds.update({"keep"} if len(new[0]) + new[2] < len(candidates) else set())
+        self.assertEqual(kinds, {"delete", "shrink", "keep"}, "all three decisions are compared")
 
 
 if __name__ == "__main__":

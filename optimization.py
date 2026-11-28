@@ -3845,6 +3845,33 @@ class OptimizationWorker(QtCore.QThread):
     def set_live_metric(self, metric: str) -> None:
         self._live_metric = str(metric or "default")
 
+    def _signal_listened(self, signal) -> bool:
+        """True when *signal* is delivered somewhere (not blocked, at least one connection)."""
+        if self.signalsBlocked():
+            return False
+        try:
+            return bool(self.isSignalConnected(QtCore.QMetaMethod.fromSignal(signal)))
+        except Exception:  # noqa: BLE001 - unknown binding: assume a listener
+            return True
+
+    def _emit_final_quality_metrics(self, step, centers, radii, rotations, eps=None, bend=None) -> None:
+        """All per-primitive diagnostics of the published result (info panel, heatmaps), once."""
+        if not self._signal_listened(self.ellipsoid_metrics):
+            return
+        try:
+            centers = np.asarray(centers, dtype=np.float32).reshape(-1, 3)
+            radii = np.asarray(radii, dtype=np.float32).reshape(-1, 3)
+            rotations = np.asarray(rotations, dtype=np.float32).reshape(-1, 4)
+            eps, bend = self._shape_state_np(len(centers), eps, bend)
+            with self._detection_grid_scope():
+                regions = self._detect_worst_regions(
+                    centers, radii, rotations, self._analysis_region_k,
+                    min_severity=self._analysis_min_severity, eps=eps, bend=bend)
+            self.ellipsoid_metrics.emit(int(step), self._compute_ellipsoid_quality_metrics(
+                centers, radii, rotations, regions, eps=eps, bend=bend))
+        except Exception as exc:  # noqa: BLE001 - diagnostics must not fail a finished fit
+            print(f"[SuperFit] final quality metrics skipped: {exc}")
+
     def _emit_live_metric_if_needed(
         self,
         step: int,
@@ -5629,12 +5656,19 @@ class OptimizationWorker(QtCore.QThread):
         bend_np: np.ndarray | None = None,
         progress_cb=None,
         apply_initial_symmetry: bool = False,
+        upload_target: bool = True,
     ) -> dict:
-        src = self._sdf_target_np if sdf_target_np is None else sdf_target_np
+        """Device buffers of a population.  ``upload_target=False`` skips the
+        target (``sdf_target`` is then None): after maintenance the training
+        loop keeps its uploaded target, so flattening and uploading the whole
+        grid again (67 MB at 256³) was wasted on every population change."""
         provided_centers = centers_np is not None
         if progress_cb is not None:
             progress_cb(0.02, "preparing target buffer")
-        src_flat = np.ascontiguousarray(src.flatten(), dtype=np.float32)
+        src_flat = None
+        if upload_target:
+            src = self._sdf_target_np if sdf_target_np is None else sdf_target_np
+            src_flat = np.ascontiguousarray(src.flatten(), dtype=np.float32)
 
         if centers_np is None:
             if progress_cb is not None:
@@ -5669,7 +5703,7 @@ class OptimizationWorker(QtCore.QThread):
 
         if progress_cb is not None:
             progress_cb(0.56, "uploading SDF target")
-        sdf_target = wp.array(
+        sdf_target = None if src_flat is None else wp.array(
             src_flat,
             dtype=wp.float32, device=device, requires_grad=False,
         )
@@ -7603,6 +7637,7 @@ class OptimizationWorker(QtCore.QThread):
         max_points: int = 256,
         eps: np.ndarray | None = None,
         bend: np.ndarray | None = None,
+        aabbs=None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Local target-grid samples that a merge/fuse is not allowed to hurt.
 
@@ -7710,11 +7745,15 @@ class OptimizationWorker(QtCore.QThread):
             target_vals = target_vals[order]
             score = score[order]
 
-        all_sdf = self._primitive_sdf_np_batch(
-            centers, radii, rotations, pts, eps, bend)
-        cover = all_sdf < 0.0
+        # Only a primitive whose (conservative) box touches the points can
+        # contain one of them, so the coverage counts are exact on that subset.
+        near = np.union1d(self._primitives_touching(centers, radii, rotations, bend, pts, aabbs),
+                          np.asarray(idx, dtype=np.int64))
+        near_sdf = self._primitive_sdf_np_batch(
+            centers[near], radii[near], rotations[near], pts, eps[near], bend[near])
+        cover = near_sdf < 0.0
         cover_count = cover.sum(axis=0)
-        affected_only = np.any(cover[idx], axis=0)
+        affected_only = np.any(cover[np.searchsorted(near, idx)], axis=0)
         unique_to_affected = affected_only & (cover_count == 1)
         score[unique_to_affected] *= 4.0
 
@@ -7731,6 +7770,51 @@ class OptimizationWorker(QtCore.QThread):
             return np.full(len(pts), 1e6, dtype=np.float32)
         return np.min(self._primitive_sdf_np_batch(
             centers, radii, rotations, pts, eps, bend), axis=0).astype(np.float32)
+
+    def _primitives_touching(self, centers, radii, rotations, bend, pts, aabbs=None) -> np.ndarray:
+        """Sorted rows whose conservative AABB touches the bounding box of *pts*.
+
+        A primitive outside that set cannot contain any of the points.
+        *aabbs* = ``(lo, hi)`` of the rows when already known.
+        """
+        pts = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
+        if len(pts) == 0 or len(centers) == 0:
+            return np.empty(0, dtype=np.int64)
+        lo, hi = aabbs if aabbs is not None else self._primitive_aabbs(centers, radii, rotations, bend)
+        tol = 1.0e-6 + 1.0e-3 * float(self._dx)
+        p_lo, p_hi = pts.min(axis=0) - tol, pts.max(axis=0) + tol
+        touching = np.all(lo <= p_hi, axis=1) & np.all(hi >= p_lo, axis=1)
+        return np.flatnonzero(touching).astype(np.int64)
+
+    def _union_sdf_np_near_first(
+        self, centers, radii, rotations, pts, eps=None, bend=None, aabbs=None,
+    ) -> np.ndarray:
+        """``_union_sdf_np`` with the same values, far primitives evaluated only where needed.
+
+        Where a primitive near the points (box touching them) contains a point,
+        its negative value is the minimum: no far primitive contains the point.
+        Only the points no near primitive covers are measured against the rest.
+        On thin-walled shapes this was most of SuperFit's degenerate-shape
+        decisions (school bus: ~8 s of ~25 s per fit).
+        """
+        n = len(centers)
+        if n == 0:
+            return np.full(len(pts), 1e6, dtype=np.float32)
+        eps, bend = self._shape_state_np(n, eps, bend)
+        near = self._primitives_touching(centers, radii, rotations, bend, pts, aabbs)
+        if len(near) == n or len(near) == 0:
+            return self._union_sdf_np(centers, radii, rotations, pts, eps, bend)
+        out = np.min(self._primitive_sdf_np_batch(
+            centers[near], radii[near], rotations[near], pts, eps[near], bend[near]), axis=0)
+        open_rows = np.flatnonzero(~(out < 0.0))
+        if len(open_rows):
+            far = np.setdiff1d(np.arange(n), near)
+            far_min = np.min(self._primitive_sdf_np_batch(
+                centers[far], radii[far], rotations[far], np.asarray(pts)[open_rows],
+                eps[far], bend[far]), axis=0)
+            out = np.array(out, copy=True)
+            out[open_rows] = np.minimum(out[open_rows], far_min)
+        return out.astype(np.float32)
 
     def _critical_replacement_worse(
         self,
@@ -8357,11 +8441,14 @@ class OptimizationWorker(QtCore.QThread):
         vols = self._primitive_volume_proxies(radii[candidates], eps[candidates])
         alive = np.ones(len(centers), dtype=bool)
         removed, n_shrunk = [], 0
+        # Boxes once per round (they change only for a shrunk row).
+        box_lo, box_hi = self._primitive_aabbs(centers, radii, rotations, bend)
         for i in candidates[np.argsort(vols, kind="stable")]:
             rows = np.flatnonzero(alive)
             action = self._degenerate_action(
                 centers[rows], radii[rows], rotations[rows],
-                int(np.flatnonzero(rows == int(i))[0]), eps[rows], bend[rows])
+                int(np.flatnonzero(rows == int(i))[0]), eps[rows], bend[rows],
+                aabbs=(box_lo[rows], box_hi[rows]))
             if action is None:
                 continue
             if isinstance(action, str):              # "delete"
@@ -8370,11 +8457,14 @@ class OptimizationWorker(QtCore.QThread):
             else:
                 radii[int(i)] = action
                 n_shrunk += 1
+                lo_i, hi_i = self._primitive_aabbs(
+                    centers[i:i + 1], radii[i:i + 1], rotations[i:i + 1], bend[i:i + 1])
+                box_lo[int(i)], box_hi[int(i)] = lo_i[0], hi_i[0]
         return np.sort(np.asarray(removed, dtype=int)), radii, n_shrunk
 
     def _degenerate_action(
         self, centers, radii, rotations, index: int, eps, bend,
-        samples: int = 256, rel_eps: float = 0.03,
+        samples: int = 256, rel_eps: float = 0.03, aabbs=None,
     ):
         """``None`` (keep), ``"delete"`` or new radii for primitive ``index``.
 
@@ -8399,7 +8489,7 @@ class OptimizationWorker(QtCore.QThread):
         sheet whose cover is not worth its protrusion is deleted.
         """
         crit_pts, crit_target = self._critical_grid_points_for_indices(
-            centers, radii, rotations, [int(index)], eps=eps, bend=bend)
+            centers, radii, rotations, [int(index)], eps=eps, bend=bend, aabbs=aabbs)
         own_pts = self._primitive_interior_points(
             centers[index], radii[index], rotations[index], int(samples),
             eps[index], bend[index], seed=0x5EED)
@@ -8414,8 +8504,9 @@ class OptimizationWorker(QtCore.QThread):
                      if self._thickness_np is not None else None)
         keep = np.ones(len(centers), dtype=bool)
         keep[int(index)] = False
-        rest = self._union_sdf_np(
-            centers[keep], radii[keep], rotations[keep], pts, eps[keep], bend[keep])
+        rest = self._union_sdf_np_near_first(
+            centers[keep], radii[keep], rotations[keep], pts, eps[keep], bend[keep],
+            None if aabbs is None else (aabbs[0][keep], aabbs[1][keep]))
         sl = slice(int(index), int(index) + 1)
 
         def loss_with(r_i) -> float:
@@ -10256,11 +10347,18 @@ class OptimizationWorker(QtCore.QThread):
                            region_r_world) for reg in viz_regions],
             }
             self.analysis_regions.emit(step, analysis)
-            self.ellipsoid_metrics.emit(
-                step,
-                self._compute_ellipsoid_quality_metrics(
-                    centers, radii, rotations, viz_regions,
-                    eps=eps, bend=bend))
+            # Per round only the heatmap on screen (``set_live_metric``) needs
+            # values; the complete set (the coverage part evaluates every
+            # primitive on the CPU, ~80 % of a SuperFit round) is published once
+            # when the fit ends (``_emit_final_quality_metrics``).
+            metric = getattr(self, "_live_metric", "default")
+            if metric != "default" and self._signal_listened(self.ellipsoid_metrics):
+                self.ellipsoid_metrics.emit(
+                    step,
+                    self._compute_ellipsoid_quality_metrics(
+                        centers, radii, rotations, viz_regions, only={metric},
+                        eps=eps, bend=bend))
+                self._last_metric_emit_step = int(step)
 
         n_curr = len(centers)
         # Net additions allowed this cycle.  Zero outside the densify window (or
@@ -10790,8 +10888,8 @@ class OptimizationWorker(QtCore.QThread):
                 num_e = len(c_np)
                 buf = self._alloc_buffers(
                     num_e, bs, total, c_np, r_np, q_np,
-                    eps_np=eps_np, bend_np=bend_np)
-                buf['sdf_target'] = sdf_target
+                    eps_np=eps_np, bend_np=bend_np, upload_target=False)
+                buf['sdf_target'] = sdf_target          # the target does not change
                 pred_centers  = buf['pred_centers']
                 pred_radii    = buf['pred_radii']
                 pred_rot_flat = buf['pred_rot_flat']
@@ -11605,10 +11703,9 @@ class OptimizationWorker(QtCore.QThread):
                 primitive_ids = _advance_ids(old_ids, row_lineage)
                 self._primitive_ids = primitive_ids.copy()
                 buf = self._alloc_buffers(num_e, bs, train_total, c_np, r_np, q_np,
-                                          sdf_target_np=target_values_np
-                                          if use_sample_targets else None,
-                                          eps_np=eps_np, bend_np=bend_np)
-                buf['sdf_target'] = sdf_target
+                                          eps_np=eps_np, bend_np=bend_np,
+                                          upload_target=False)
+                buf['sdf_target'] = sdf_target          # the target does not change
                 pred_centers  = buf['pred_centers']
                 pred_radii    = buf['pred_radii']
                 pred_rot_flat = buf['pred_rot_flat']
@@ -12155,6 +12252,10 @@ class OptimizationWorker(QtCore.QThread):
                 best_step, best_loss_wp, best_centers_wp, best_radii_wp,
                 best_rot_wp, best_num, origin, dx, n,
                 pred_eps=best_eps_wp, pred_bend=best_bend_wp)
+            self._emit_final_quality_metrics(
+                best_step, best_state["world_centers"], best_state["radii"],
+                best_state["world_rotations"], best_state.get("eps"),
+                best_state.get("bend") if self._bent else None)
             if self._parameterized:
                 self.optimized_parameter_result = (
                     np.asarray(best_state["centers"], dtype=np.float32).copy(),
@@ -12173,6 +12274,12 @@ class OptimizationWorker(QtCore.QThread):
                 num_e, origin, dx, n,
                 pred_eps=pred_eps if self._superquadric else None,
                 pred_bend=pred_bend if self._bent else None)
+            if self._signal_listened(self.ellipsoid_metrics):
+                wp.synchronize_device(device)
+                self._emit_final_quality_metrics(
+                    final_step, fit_centers.numpy(), pred_radii.numpy(), fit_rot_flat.numpy(),
+                    pred_eps.numpy() if self._superquadric else None,
+                    pred_bend.numpy() if self._bent else None)
             if self._parameterized:
                 wp.synchronize_device(device)
                 self.optimized_parameter_result = (
