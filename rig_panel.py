@@ -386,6 +386,23 @@ class RigModePanel(QtWidgets.QGroupBox):
             "'Fit steps' is the maximum (most fits stop at ~3000-3600).\n"
             "Off: the learning rate follows a cosine over all 'Fit steps'.")
         form.addRow("Auto-stop:", self._chk_function_autostop)
+        self._spin_function_split = QtWidgets.QSpinBox()
+        self._spin_function_split.setRange(0, 500)
+        self._spin_function_split.setSingleStep(10)
+        self._spin_function_split.setValue(40)
+        self._spin_function_split.setPrefix("+")
+        self._spin_function_split.setSuffix(" primitives")
+        self._spin_function_split.setSpecialValueText("off")
+        self._spin_function_split.setToolTip(
+            "Motion split: after a first fit, halve the primitives that cause the most error in "
+            "motion (mirror twins together), refit the bind pose and fit the joint functions of "
+            "the larger base. Adds this many primitives (at most a quarter of the base); a rerun "
+            "starts again from the unsplit base.\n"
+            "T-Pose rig, +40 to 207: error on real clips −19 %, on random poses −18 %, "
+            "at the bind pose −26 %; the fit takes ~30 instead of ~12 s. The primitives stay "
+            "convex superquadrics.\n"
+            "off: fit the base as it is.")
+        form.addRow("Motion split:", self._spin_function_split)
         v.addLayout(form)
 
         self._btn_workflow = QtWidgets.QPushButton("▶ Fit Base + Morph Poses")
@@ -442,6 +459,7 @@ class RigModePanel(QtWidgets.QGroupBox):
         form.setRowVisible(self._spin_function_steps, direct)
         form.setRowVisible(self._cmb_function_form, direct)
         form.setRowVisible(self._chk_function_autostop, direct)
+        form.setRowVisible(self._spin_function_split, direct)
         if direct:
             self._lbl_workflow_hint.setText(
                 "1. Fit the base pose (main Steps / LR).\n"
@@ -687,7 +705,7 @@ class RigModePanel(QtWidgets.QGroupBox):
         return (self._cmb_joint, self._btn_edit_joint, self._btn_workflow,
                 self._btn_fit_base, self._btn_fit_morphs, self._spin_morph_steps,
                 self._cmb_morph_method, self._spin_function_poses, self._spin_function_steps,
-                self._cmb_function_form, self._chk_function_autostop,
+                self._cmb_function_form, self._chk_function_autostop, self._spin_function_split,
                 self._spin_sweep_step, self._spin_sweep_coverage,
                 self._spin_sweep_passes, self._chk_sweep_roots, self._btn_load_morph,
                 self._cmb_clip, self._btn_new_motion, self._btn_play, self._btn_stop_anim,
@@ -707,6 +725,7 @@ class RigModePanel(QtWidgets.QGroupBox):
             ("function_steps", self._spin_function_steps, "int"),
             ("function_form", self._cmb_function_form, "combo_data"),
             ("function_auto_stop", self._chk_function_autostop, "bool"),
+            ("function_split", self._spin_function_split, "int"),
             ("morph_preview", self._chk_morph_preview, "bool"),
             ("morph_context", self._spin_morph_context, "int"),
             ("morph_falloff", self._spin_morph_falloff, "float"),
@@ -744,6 +763,7 @@ class RigModePanel(QtWidgets.QGroupBox):
                 "steps": int(self._spin_function_steps.value()),
                 "hidden": int(self._cmb_function_form.currentData() or 0),
                 "auto_stop": bool(self._chk_function_autostop.isChecked()),
+                "split": int(self._spin_function_split.value()),
                 "coverage": float(self._spin_sweep_coverage.value()) / 100.0}
 
     def set_function_fit_info(self, text: str, path=None) -> None:

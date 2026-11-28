@@ -1098,6 +1098,233 @@ class DirectFunctionFit:
         return model
 
 
+# ── motion-aware split ──────────────────────────────────────────────────────
+#
+# Most of the motion error sits where single primitives cannot follow the
+# skin (thighs, hips, shins, upper arms, shoulders).  Halving exactly those
+# primitives, chosen by the error they win in motion (mirror twins together),
+# and refitting the bind pose gave on the T-Pose rig (207 SQ, 800 poses,
+# neural 32, 2026-11-27, fresh samples, % of height): +40 SQ -> random poses
+# 0.0579 -> 0.0477 (-18 %), real clips 0.0562 -> 0.0454 (-19 %), bind
+# 0.0459 -> 0.0340; the whole fit 12 -> 30 s.  40 more SQ in the torso gave
+# only -5 %; the static refit alone nothing in motion.  The primitives stay
+# convex superquadrics (bending would have matched it but is not convex).
+
+SPLIT_SHARE = 0.25          # at most this share of the base is halved
+SPLIT_LENGTH = 0.6          # each half keeps this share of the long radius ...
+SPLIT_OFFSET = 0.4          # ... and sits this share of it from the old centre (they overlap)
+SPLIT_PROBE_POSES = 60      # training poses whose errors choose the primitives
+REFIT_STEPS = 800
+REFIT_SAMPLES = 12000       # per sample kind and set at the bind pose
+REFIT_SETS = 4
+
+
+def split_count(requested: int, primitives: int) -> int:
+    """Primitives a split of *requested* adds to a base of *primitives* (at most ``SPLIT_SHARE``)."""
+    return max(0, min(int(requested), int(SPLIT_SHARE * int(primitives))))
+
+
+def primitive_error_mass(fit: DirectFunctionFit, data: PoseData, poses) -> np.ndarray:
+    """``|union SDF|`` of the visible surface samples of *poses*, summed onto the primitive winning them.
+
+    Refreshes ``data.candidates`` for the fit's current coefficients first.
+    """
+    torch = fit.torch
+    fit.refresh_candidates(data)
+    poses = np.asarray(poses, np.int64)
+    count = data.surface or int(data.points.shape[1])
+    mass = torch.zeros(fit.base.num_ellipsoids, dtype=torch.float32, device=data.points.device)
+    with torch.no_grad():
+        for s in range(0, len(poses), 16):
+            idx = torch.as_tensor(poses[s:s + 16], device=data.points.device)
+            c, q, log_r, log_e, _ = fit.posed(data, idx)
+            if fit.fast:
+                union, winner = winner_union_distance(torch, data.points[idx], c, q, log_r.exp(), log_e.exp(),
+                                                      data.candidates[idx])
+            else:
+                union, winner = union_distance(torch, data.points[idx], c, q, log_r.exp(), log_e.exp(),
+                                               data.candidates[idx].long())
+            error = union[:, :count].abs()
+            if data.keep is not None:
+                error = error * data.keep[idx, :count]
+            mass.index_add_(0, winner[:, :count].reshape(-1).long(), error.reshape(-1))
+    return mass.cpu().numpy().astype(np.float64)
+
+
+def mirror_partners(rigged, base: BoneLocalEllipsoids, base_pose, tolerance: float = 0.25) -> np.ndarray:
+    """Mirror twin of every primitive at the bind pose: its index, itself on the plane, -1 for none.
+
+    The plane comes from the skinned mesh (``detect_mirror_plane``).  Twins
+    are mutual nearest mirrored centres closer than *tolerance* × the
+    smallest radius, with radii within 15 %.
+    """
+    from bone_symmetry import detect_mirror_plane
+    count = base.num_ellipsoids
+    partner = np.full(count, -1, np.int64)
+    skeleton = rigged.skeleton
+    verts = deform_mesh(rigged.vertices, rigged.skin_joints, rigged.skin_weights,
+                        skeleton.compute_skin_matrices(base_pose))
+    plane = detect_mirror_plane(np.asarray(verts, np.float64))
+    if plane is None or count == 0:
+        return partner
+    axis, coord = plane
+    transform = RigWorldTransform(skeleton, base)
+    centers, radii, _ = transform.apply(base, transform.pose_map(base_pose))
+    centers, size = np.asarray(centers, np.float64), np.sort(np.asarray(radii, np.float64), axis=1)
+    mirrored = centers.copy()
+    mirrored[:, axis] = 2 * coord - mirrored[:, axis]
+    distance = np.linalg.norm(mirrored[:, None] - centers[None], axis=-1)
+    nearest = distance.argmin(axis=1)
+    rows = np.arange(count)
+    close = distance[rows, nearest] < tolerance * size[:, 0]
+    alike = np.abs(size - size[nearest]).max(axis=1) < .15 * size[:, 2]
+    mutual = nearest[nearest] == rows
+    found = close & alike & mutual
+    partner[found] = nearest[found]
+    return partner
+
+
+def choose_split(mass, partners, count: int) -> np.ndarray:
+    """Primitives to halve: the most error per added primitive; mirror twins are halved together."""
+    mass = np.asarray(mass, np.float64)
+    groups, seen = [], set()
+    for i in range(len(mass)):
+        if i in seen:
+            continue
+        j = int(partners[i]) if partners is not None else -1
+        group = [i] if j < 0 or j == i else sorted({i, j})
+        seen.update(group)
+        groups.append(group)
+    groups.sort(key=lambda g: -float(mass[g].sum()) / len(g))
+    chosen = []
+    for group in groups:
+        if float(mass[group].sum()) <= 0:
+            break
+        if len(chosen) + len(group) <= count:
+            chosen += group
+        if len(chosen) >= count:
+            break
+    return np.asarray(sorted(chosen), np.int64)
+
+
+def split_primitives(base: BoneLocalEllipsoids, chosen) -> BoneLocalEllipsoids:
+    """*base* with every chosen primitive halved along its longest axis.
+
+    The first half replaces the primitive (other indices stay), the second
+    is appended.  Both keep the rotation, the other radii, the exponents and
+    the bone of the original; they overlap (``SPLIT_LENGTH``, ``SPLIT_OFFSET``)
+    so the union has no waist.  ``refit_bind_pose`` then fits them to the skin.
+    """
+    chosen = np.asarray(sorted({int(i) for i in chosen}), np.int64)
+    if not len(chosen):
+        return base
+    radii = np.asarray(base.local_radii, np.float64).copy()
+    centers = np.asarray(base.local_centers, np.float64).copy()
+    q = _unit_quaternions(base.local_rotations)[chosen]
+    axis = np.argmax(radii[chosen], axis=1)
+    reach = np.zeros((len(chosen), 3))
+    reach[np.arange(len(chosen)), axis] = SPLIT_OFFSET * radii[chosen, axis]
+    t = 2 * np.cross(q[:, :3], reach)
+    offset = reach + q[:, 3:4] * t + np.cross(q[:, :3], t)              # rotate into bone-local space
+    second = centers[chosen] - offset
+    centers[chosen] += offset
+    radii[chosen, axis] *= SPLIT_LENGTH
+    rows = np.r_[np.arange(base.num_ellipsoids), chosen]
+
+    def col(values):
+        return None if values is None else np.asarray(values)[rows]
+
+    return BoneLocalEllipsoids(
+        local_centers=np.r_[centers, second].astype(np.float32),
+        local_radii=np.r_[radii, radii[chosen]].astype(np.float32),
+        local_rotations=np.asarray(col(base.local_rotations), np.float32),
+        bone_assignments=col(base.bone_assignments), attachment_joints=col(base.attachment_joints),
+        attachment_weights=col(base.attachment_weights), primitive_type=base.primitive_type,
+        shape_exponents=col(base.shape_exponents))
+
+
+def remap_pose_data(data: PoseData, rigged, base: BoneLocalEllipsoids) -> PoseData:
+    """*data* for another primitive set of the same rig: new pose maps, the same (shared) samples."""
+    transform = RigWorldTransform(rigged.skeleton, base)
+    maps = [transform.pose_map(pose) for pose in data.poses]
+
+    def t(values):
+        return data.features.new_tensor(np.asarray(values, np.float32))
+
+    out = PoseData(data.features, t([m[0] for m in maps]), t([m[1] for m in maps]), t([m[2] for m in maps]),
+                   data.points, data.targets, poses=list(data.poses))
+    out.seconds, out.surface, out.keep = data.seconds, data.surface, data.keep
+    return out
+
+
+class _BindPoseRefit(DirectFunctionFit):
+    """One set of free deltas shared by every pose of the data: a static refit at the bind pose."""
+
+    def __init__(self, torch, rigged, base, base_pose, *, radii_trust=6.0, device="cuda", fast=True):
+        super().__init__(torch, rigged, base, base_pose, radii_trust=radii_trust, device=device, fast=fast)
+        # Every primitive may change, whichever joints drive it.
+        self._out_mask = torch.tensor(np.repeat(self.active[None], base.num_ellipsoids, 0),
+                                      dtype=torch.float32, device=device)
+        self.free = torch.zeros((base.num_ellipsoids, OUTPUTS), device=device, requires_grad=True)
+
+    def parameters(self, fit_bias=False) -> list:
+        return [self.free]
+
+    def deltas(self, features, W=None, bias=None):
+        raw = self.free[None].expand(features.shape[0], -1, -1) * self._out_mask[None]
+        t = self.log_trust
+        return self.torch.cat([raw[..., :3], raw[..., 3:6].clamp(-t, t), raw[..., 6:]], -1)
+
+    def baked(self) -> BoneLocalEllipsoids:
+        """The base with the deltas applied (bone-local parameters)."""
+        torch, base = self.torch, self.base
+        with torch.no_grad():
+            d = self.deltas(self.free[:1])[0]
+            centers = self._base_c + d[:, 0:3] * self._size[:, None]
+            radii = (self._base_logr + d[:, 3:6]).exp()
+            q = quat_mul(torch, self._base_q, rot_exp(torch, d[:, 6:9]))
+            q = q / q.norm(dim=-1, keepdim=True)
+            exponents = (self._base_loge + d[:, 9:11]).clamp(LOG_EPS_LO, LOG_EPS_HI).exp()
+        return BoneLocalEllipsoids(
+            local_centers=centers.cpu().numpy().astype(np.float32),
+            local_radii=radii.cpu().numpy().astype(np.float32),
+            local_rotations=q.cpu().numpy().astype(np.float32),
+            bone_assignments=base.bone_assignments, attachment_joints=base.attachment_joints,
+            attachment_weights=base.attachment_weights, primitive_type=base.primitive_type,
+            shape_exponents=(None if base.shape_exponents is None
+                             else np.clip(exponents.cpu().numpy(), EPS_MIN, EPS_MAX).astype(np.float32)))
+
+
+def refit_bind_pose(torch, rigged, base: BoneLocalEllipsoids, base_pose, *, scale, device="cuda", fast=True,
+                    steps=REFIT_STEPS, samples=REFIT_SAMPLES, sets=REFIT_SETS, radii_trust=6.0,
+                    skip_buried=True, seed=21, should_stop=None) -> BoneLocalEllipsoids:
+    """*base* refitted to the skinned mesh at the bind pose (all parameters, dense samples).
+
+    Used after ``split_primitives``.  The same geometry loss as the direct
+    fit on ``sets`` independent sample sets of the bind pose; on the T-Pose
+    rig it also lowered the bind error of an unsplit base (0.0459 -> 0.0414 %
+    of height on fresh samples).
+    """
+    data = build_pose_data(torch, rigged, base, base_pose, [base_pose] * int(sets), device=device,
+                           surface=samples, near=samples, wide=samples, scale=scale, seed=seed,
+                           skip_buried=skip_buried, log=None, should_stop=should_stop, fast=fast)
+    fit = _BindPoseRefit(torch, rigged, base, base_pose, radii_trust=radii_trust, device=device, fast=fast)
+    fit.refresh_candidates(data, k=24)
+    optimizer = torch.optim.Adam([fit.free], lr=3e-3)
+    idx = torch.arange(len(data), device=device)
+    for step in range(int(steps)):
+        if should_stop is not None and should_stop():
+            raise DirectFitCanceled("stopped while refitting the bind pose")
+        geometry, _, log_r = fit.geometry(data, idx, scale)
+        loss = geometry + fit.regularizer(log_r, ridge=0.0)
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        optimizer.step()
+        if (step + 1) % 200 == 0 and step + 1 < steps:
+            fit.refresh_candidates(data, k=24)
+    return fit.baked()
+
+
 # ── app worker ──────────────────────────────────────────────────────────────
 
 @dataclass(frozen=True)
@@ -1131,6 +1358,10 @@ class DirectFitSettings:
     # GPU fast path (fused Warp kernels, CUDA graph, batched sampling); same
     # quality, a whole fit ~10× faster on the T-Pose rig (2026-11-27).
     fast: bool = True
+    # Motion-aware split: halve the primitives with the most error in motion
+    # (at most SPLIT_SHARE of the base), refit the bind pose, then fit the
+    # joint functions of the larger base.  0 = off.
+    split: int = 40
     stop_window: int = 500
     stop_gain: float = 0.01
     stop_tail: int = 500
@@ -1148,6 +1379,8 @@ class DirectFitSettings:
             raise ValueError("Range coverage must be between 5% and 100%")
         if not float(self.radii_trust) > 1.0:
             raise ValueError("The radius trust factor must be above 1")
+        if not 0 <= int(self.split) <= 5000:
+            raise ValueError("The motion split must add between 0 and 5000 primitives")
 
 
 class DirectFunctionWorker(QtCore.QThread):
@@ -1160,6 +1393,13 @@ class DirectFunctionWorker(QtCore.QThread):
     On success ``result`` is the ``JointFunctionModel`` and ``library`` the
     morph library it belongs to: the given one when it shares the base (its
     keys stay available for comparison), else a key-less one.
+
+    With a motion split (``settings.split``) the run fits the given base
+    first, halves the primitives with the most error in motion, refits the
+    bind pose and fits again: ``base`` is then the new, larger base
+    (``base.motion_split_source`` is the given one, so a rerun starts from it
+    again) and ``split_indices`` the halved primitives of the given base.
+    The live metrics follow the final fit only.
     """
 
     progress = QtCore.Signal(int, int, str)
@@ -1190,6 +1430,9 @@ class DirectFunctionWorker(QtCore.QThread):
         self.seconds = 0.0
         self.steps_done = 0
         self.plateau_step: int | None = None
+        self.source_base = base
+        self.base = base                      # the fitted base (a new one after a motion split)
+        self.split_indices = np.zeros(0, np.int64)
 
     def request_stop(self, reason: str | None = None) -> None:
         self._stop = True
@@ -1225,14 +1468,61 @@ class DirectFunctionWorker(QtCore.QThread):
         form = (f"neural joint functions ({self.result.hidden_units} units)" if self.result.hidden_units
                 else "polynomial joint functions")
         stopped = (f" (auto-stop: plateau at {self.plateau_step:,})" if self.plateau_step is not None else "")
+        split = (f" · motion split: {len(self.split_indices)} primitives halved "
+                 f"({self.source_base.num_ellipsoids} → {self.base.num_ellipsoids})" if len(self.split_indices) else "")
         return (f"direct fit of {form} on {self.pose_count} random poses · {steps:,} steps{stopped} · "
-                f"{quality} · {self.result.coefficient_count:,} coefficients · {self.seconds:.0f} s")
+                f"{quality} · {self.result.coefficient_count:,} coefficients{split} · {self.seconds:.0f} s")
 
     def report(self, step: int, total: int, *, latest: ValidationStats | None = None,
                **fields) -> DirectFitReport:
         """A ``DirectFitReport`` of the current state (*latest* defaults to the last validation)."""
         latest = latest or self.latest_stats or self.start_stats
         return DirectFitReport(int(step), int(total), self.start_stats, latest, height=self.height, **fields)
+
+    def _new_fit(self, torch, base, device) -> DirectFunctionFit:
+        s = self.settings
+        return DirectFunctionFit(torch, self._rigged, base, self._base_pose, optimize_centers=s.optimize_centers,
+                                 optimize_radii=s.optimize_radii, optimize_rotations=s.optimize_rotations,
+                                 optimize_exponents=s.optimize_exponents, radii_trust=s.radii_trust,
+                                 hidden=s.hidden, init_seed=s.seed, device=device, fast=s.fast)
+
+    def _train(self, fit, data, validation, scale, **callbacks) -> float:
+        s = self.settings
+        return fit.train(data, validation=validation, scale=scale, steps=s.steps, batch=s.batch, lr=s.lr,
+                         ridge=s.ridge, eval_every=s.eval_every, log=None, should_stop=self._stopped,
+                         stop_window=s.stop_window if s.auto_stop else 0, stop_gain=s.stop_gain,
+                         stop_tail=s.stop_tail, **callbacks)
+
+    def _motion_split(self, torch, base, data, validation, scale, device, count, first, last):
+        """Fit *base*, halve its ``count`` primitives with the most error in motion, refit the bind pose.
+
+        Progress runs from *first* to *last*.  Returns the new base.
+        """
+        rigged, base_pose, s = self._rigged, self._base_pose, self.settings
+        fit = self._new_fit(torch, base, device)
+        self.progress.emit(first, self.TOTAL, "Motion split: joint functions of the unsplit base…")
+        fit.refresh_candidates(data)
+        fit.refresh_candidates(validation)
+        span = int(.9 * (last - first))
+
+        def training(step, total, _train):
+            self.progress.emit(first + int(span * step / max(1, total)), self.TOTAL,
+                               f"Motion split · unsplit base · step {step:,}/{total:,}")
+
+        self._train(fit, data, validation, scale, progress=training)
+        probe = np.arange(1, min(len(data), 1 + SPLIT_PROBE_POSES))     # pose 0 is the bind pose
+        mass = primitive_error_mass(fit, data, probe if len(probe) else np.arange(len(data)))
+        del fit
+        chosen = choose_split(mass, mirror_partners(rigged, base, base_pose), count)
+        self.progress.emit(first + span, self.TOTAL,
+                           f"Motion split: halving {len(chosen)} primitives, refitting the bind pose…")
+        split = split_primitives(base, chosen)
+        if len(chosen):
+            split = refit_bind_pose(torch, rigged, split, base_pose, scale=scale, device=device, fast=s.fast,
+                                    radii_trust=s.radii_trust, skip_buried=s.ignore_buried,
+                                    should_stop=self._stopped)
+        self.split_indices = chosen
+        return split
 
     def _run(self) -> None:
         import torch
@@ -1259,6 +1549,7 @@ class DirectFunctionWorker(QtCore.QThread):
                                        f"Sampling the skinned mesh: pose {done}/{sampled}")
             return report
 
+        # The samples do not depend on the primitives: a motion split reuses them.
         data = build_pose_data(torch, rigged, base, base_pose, poses, device=device, surface=n, near=n,
                                wide=n, scale=scale, seed=1, skip_buried=s.ignore_buried, log=None,
                                should_stop=self._stopped, progress=sampling(0), fast=s.fast)
@@ -1266,11 +1557,18 @@ class DirectFunctionWorker(QtCore.QThread):
                                      surface=n, near=n, wide=n, scale=scale, seed=2,
                                      skip_buried=s.ignore_buried, log=None, should_stop=self._stopped,
                                      progress=sampling(len(poses)), fast=s.fast)
-        fit = DirectFunctionFit(torch, rigged, base, base_pose, optimize_centers=s.optimize_centers,
-                                optimize_radii=s.optimize_radii, optimize_rotations=s.optimize_rotations,
-                                optimize_exponents=s.optimize_exponents, radii_trust=s.radii_trust,
-                                hidden=s.hidden, init_seed=s.seed, device=device, fast=s.fast)
-        self.progress.emit(share, self.TOTAL, "Finding the nearby primitives of every sample…")
+        train_from = share
+        count = split_count(s.split, base.num_ellipsoids)
+        if count:
+            train_from = self.TOTAL // 2
+            split = self._motion_split(torch, base, data, validation, scale, device, count, share, train_from)
+            if split is not base:
+                split.motion_split_source = base
+                base = split
+                data, validation = remap_pose_data(data, rigged, base), remap_pose_data(validation, rigged, base)
+        self.base = base
+        fit = self._new_fit(torch, base, device)
+        self.progress.emit(train_from, self.TOTAL, "Finding the nearby primitives of every sample…")
         fit.refresh_candidates(data)
         fit.refresh_candidates(validation)
         if self._stop:
@@ -1294,15 +1592,11 @@ class DirectFunctionWorker(QtCore.QThread):
         def training(step, total, train):
             report = self.report(step, total, train_loss=train.loss, train_surface=train.surface,
                                  rate=rate(step), plateau=fit.plateau_step)
-            self.progress.emit(share + int((self.TOTAL - share) * step / max(1, total)), self.TOTAL,
+            self.progress.emit(train_from + int((self.TOTAL - train_from) * step / max(1, total)), self.TOTAL,
                                report.short_text())
             self.metrics.emit(report)
 
-        self.best_loss = fit.train(data, validation=validation, scale=scale, steps=s.steps, batch=s.batch,
-                                   lr=s.lr, ridge=s.ridge, eval_every=s.eval_every, log=None,
-                                   should_stop=self._stopped, progress=training, evaluated=evaluated,
-                                   stop_window=s.stop_window if s.auto_stop else 0,
-                                   stop_gain=s.stop_gain, stop_tail=s.stop_tail)
+        self.best_loss = self._train(fit, data, validation, scale, progress=training, evaluated=evaluated)
         self.steps_done, self.plateau_step = fit.planned_steps, fit.plateau_step
         model = fit.to_model(data)
         library = self._library

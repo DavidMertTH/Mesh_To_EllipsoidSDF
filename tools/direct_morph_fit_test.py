@@ -23,6 +23,7 @@ import direct_morph_fit as dmf
 import primitive_set_io
 from bone_ellipsoid_mapper import BoneLocalEllipsoids
 from sdf_compute import SdfComputer
+from pose_correctives import PoseCorrectiveLibrary
 from skinning import deform_mesh
 from main_window import MainWindow
 from morph_error import pair_signed_distance
@@ -492,6 +493,106 @@ class DirectFitFastPathTest(unittest.TestCase):
         torch.testing.assert_close(data.linear, plain.linear)
 
 
+class MotionSplitTest(unittest.TestCase):
+    """Motion-aware split: choose the primitives, halve them, refit the bind pose, remap the samples."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.rig = make_rig()
+        cls.base = several_primitives()
+
+    def test_split_halves_along_the_longest_axis(self):
+        base = self.base
+        split = dmf.split_primitives(base, [3, 1])
+        self.assertEqual(split.num_ellipsoids, base.num_ellipsoids + 2)
+        keep = [0, 2, 4, 5]
+        np.testing.assert_array_equal(split.local_centers[keep], base.local_centers[keep])
+        np.testing.assert_array_equal(split.local_radii[keep], base.local_radii[keep])
+        for i, j in ((1, 6), (3, 7)):                 # the first half replaces, the second is appended
+            r = base.local_radii[i]
+            axis = int(np.argmax(r))
+            np.testing.assert_allclose((split.local_centers[i] + split.local_centers[j]) / 2,
+                                       base.local_centers[i], atol=1e-6)
+            q = base.local_rotations[i].astype(np.float64)
+            x, y, z, w = q / np.linalg.norm(q)
+            R = np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+                          [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+                          [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]])
+            along = R.T @ (split.local_centers[i] - base.local_centers[i])
+            expected = np.zeros(3)
+            expected[axis] = dmf.SPLIT_OFFSET * r[axis]
+            np.testing.assert_allclose(along, expected, atol=1e-6, err_msg="moved along its own longest axis")
+            radii = r.copy()
+            radii[axis] *= dmf.SPLIT_LENGTH
+            for k in (i, j):
+                np.testing.assert_allclose(split.local_radii[k], radii, rtol=1e-6)
+                np.testing.assert_array_equal(split.local_rotations[k], base.local_rotations[i])
+                np.testing.assert_array_equal(split.shape_exponents[k], base.shape_exponents[i])
+                self.assertEqual(split.bone_assignments[k], base.bone_assignments[i])
+        self.assertIs(dmf.split_primitives(base, []), base)
+
+    def test_choose_split_takes_mirror_twins_together(self):
+        mass = np.array([5., 1., 4., 4.5, .5, 0.])
+        partners = np.array([-1, 2, 1, 3, -1, -1])   # 1 and 2 are twins, 3 lies on the mirror plane
+        self.assertEqual(dmf.choose_split(mass, partners, 2).tolist(), [0, 3])
+        self.assertEqual(dmf.choose_split(mass, partners, 4).tolist(), [0, 1, 2, 3])
+        self.assertEqual(dmf.choose_split(mass, partners, 3).tolist(), [0, 3, 4], "a pair that does not fit waits")
+        self.assertEqual(dmf.choose_split(mass, partners, 10).tolist(), [0, 1, 2, 3, 4], "no error, no split")
+        self.assertEqual((dmf.split_count(40, 207), dmf.split_count(40, 100), dmf.split_count(40, 1)), (40, 25, 0))
+
+    def test_mirror_partners_pair_mirrored_primitives(self):
+        # All on the root bone, which sits at the origin in the bind pose: world = local.
+        centers = np.array([[-.3, 0, 0], [.3, 0, 0], [0, .1, 0], [.5, .2, 0], [-.31, .4, 0], [.31, .4, 0]],
+                           np.float32)
+        radii = np.array([[.1, .05, .05]] * 5 + [[.2, .05, .05]], np.float32)    # the last twin is bigger
+        base = BoneLocalEllipsoids(
+            local_centers=centers, local_radii=radii, local_rotations=np.tile([0, 0, 0, 1], (6, 1)).astype(np.float32),
+            bone_assignments=np.zeros(6, np.int32), attachment_joints=np.zeros((6, 1), np.int32),
+            attachment_weights=np.ones((6, 1), np.float32), primitive_type="superquadric",
+            shape_exponents=np.ones((6, 2), np.float32))
+        with mock.patch("bone_symmetry.detect_mirror_plane", return_value=(0, 0.0)):
+            partners = dmf.mirror_partners(self.rig, base, Pose.t_pose())
+        self.assertEqual(partners.tolist(), [1, 0, 2, -1, -1, -1])
+        with mock.patch("bone_symmetry.detect_mirror_plane", return_value=None):
+            self.assertEqual(dmf.mirror_partners(self.rig, base, Pose.t_pose()).tolist(), [-1] * 6)
+
+    def test_remap_gives_the_pose_maps_of_the_new_base(self):
+        poses = [Pose.t_pose(), hinge(self.rig, 40), hinge(self.rig, -30)]
+        data = dmf.build_pose_data(torch, self.rig, self.base, Pose.t_pose(), poses, device=DEVICE,
+                                   surface=50, near=50, wide=50, scale=.01, log=None)
+        split = dmf.split_primitives(self.base, [2])
+        remapped = dmf.remap_pose_data(data, self.rig, split)
+        fresh = dmf.build_pose_data(torch, self.rig, split, Pose.t_pose(), poses, device=DEVICE,
+                                    with_samples=False, log=None)
+        for name in ("features", "linear", "offset", "prefix"):
+            torch.testing.assert_close(getattr(remapped, name), getattr(fresh, name))
+        self.assertIs(remapped.points, data.points)
+        self.assertIs(remapped.keep, data.keep)
+        self.assertIsNone(remapped.candidates)
+        self.assertEqual(remapped.surface, data.surface)
+
+    def test_bind_refit_fits_the_split_base_to_the_skin(self):
+        split = dmf.split_primitives(self.base, [0, 1, 2])
+        bind = dmf.build_pose_data(torch, self.rig, split, Pose.t_pose(), [Pose.t_pose()], device=DEVICE,
+                                   surface=600, near=600, wide=600, scale=.01, seed=5, log=None)
+
+        def error(base):
+            fit = dmf.DirectFunctionFit(torch, self.rig, base, Pose.t_pose(), device=DEVICE)
+            data = dmf.remap_pose_data(bind, self.rig, base)
+            fit.refresh_candidates(data)
+            return fit.validation_stats(data, .01).mean
+
+        refit = dmf.refit_bind_pose(torch, self.rig, split, Pose.t_pose(), scale=.01, device=DEVICE, steps=150,
+                                    samples=600, sets=2)
+        self.assertEqual(refit.num_ellipsoids, split.num_ellipsoids)
+        self.assertLess(error(refit), .8 * error(split))
+        np.testing.assert_array_equal(refit.bone_assignments, split.bone_assignments)
+        self.assertTrue(np.all((refit.shape_exponents >= .1) & (refit.shape_exponents <= 2)))
+        with self.assertRaises(dmf.DirectFitCanceled):
+            dmf.refit_bind_pose(torch, self.rig, split, Pose.t_pose(), scale=.01, device=DEVICE, steps=5,
+                                samples=50, sets=1, should_stop=lambda: True)
+
+
 class DirectHost(WindowHost):
     """Real slots: PySide cannot deliver queued signals to ``__getattr__`` methods."""
 
@@ -667,6 +768,33 @@ class DirectFitWorkflowTest(unittest.TestCase):
         self.assertTrue(any("validation poses" in text for text in texts))
         self.assertEqual(texts[-1], "", "the live readout is cleared when the fit ends")
         self.assertAlmostEqual(worker.best_stats.loss, worker.best_loss, msg="summary uses the kept coefficients")
+
+    @unittest.skipUnless(DEVICE == "cuda", "three fits with a bind-pose refit are slow on the CPU")
+    def test_motion_split_installs_the_larger_base_and_reruns_from_the_source(self):
+        source = several_primitives()
+        host = self.host(PoseCorrectiveLibrary(source, [], base_pose=Pose.t_pose()))
+        self.assertEqual(self.panel._spin_function_split.value(), 40, "on by default")
+        self.assertEqual(self.panel.direct_fit_values()["split"], 40)
+        worker = self.run_fit(host)                  # 40 is capped at a quarter of 6 primitives: +1
+        self.app.processEvents()
+        base = self.panel.bone_local
+        self.assertEqual(base.num_ellipsoids, 7)
+        self.assertIs(base.motion_split_source, source)
+        self.assertIs(worker.base, base)
+        self.assertEqual(len(worker.split_indices), 1)
+        self.assertIs(host._joint_function[0].base, base)
+        self.assertEqual(len(worker.result.contexts), 7)
+        self.assertIn("motion split: 1 primitives halved (6 → 7)", self.panel._lbl_function.text())
+
+        again = self.run_fit(host)
+        self.app.processEvents()
+        self.assertIs(again.source_base, source, "a rerun starts from the unsplit base")
+        self.assertEqual(self.panel.bone_local.num_ellipsoids, 7)
+
+        self.panel._spin_function_split.setValue(0)
+        self.run_fit(host)
+        self.app.processEvents()
+        self.assertIs(self.panel.bone_local, source, "off fits the unsplit base again")
 
     def test_stop_discards_the_running_fit(self):
         host = self.host(make_library(self.rig))

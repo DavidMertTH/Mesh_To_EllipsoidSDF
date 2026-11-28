@@ -3453,6 +3453,7 @@ class MainWindow(QtWidgets.QMainWindow):
         return DirectFitSettings(
             poses=values["poses"], steps=values["steps"], coverage=values["coverage"],
             hidden=values.get("hidden", 0), auto_stop=values.get("auto_stop", True),
+            split=values.get("split", 0),
             ignore_buried=bool(self._settings.get("direct_fit_ignore_buried", True)),
             fast=bool(self._settings.get("direct_fit_fast", True)),
             optimize_centers=bool(self._settings.get("direct_fit_position", True)),
@@ -3482,13 +3483,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self._morph_preview_timer.stop()
         self.stop_optimization()
         self._stop_pose_corrective_fit()
+        # A base that a motion split made is refitted from its unsplit source, so
+        # repeated fits do not keep adding primitives.
+        source = getattr(base, "motion_split_source", None) or base
         library = self._pose_correctives
-        if library is not None and library.base is not base:
+        if library is not None and library.base is not source:
             library = None
         worker = DirectFunctionWorker(
-            rigged_mesh=rm, base=base,
+            rigged_mesh=rm, base=source,
             base_pose=library.base_pose if library is not None else Pose.t_pose(),
             settings=settings, library=library, device=self._device, parent=self)
+        worker.started_from = base
         worker.progress.connect(self._on_direct_fit_progress)
         worker.metrics.connect(self._on_direct_fit_metrics)
         worker.failed.connect(self._on_direct_fit_failed)
@@ -3573,9 +3578,12 @@ class MainWindow(QtWidgets.QMainWindow):
                                      else message or "Joint-function fit stopped.")
             return
         library = worker.library
-        if library.base is not panel.bone_local:
+        if panel.bone_local is not getattr(worker, "started_from", library.base):
             self._status.showMessage("The base changed during the joint-function fit; result discarded.")
             return
+        if library.base is not panel.bone_local:
+            # Motion split (or a rerun from the unsplit source): the fit made a new base.
+            panel.set_bone_local(library.base)
         # Keys of the same base stay for comparison (Show: Morph keys, Pose Error);
         # the cached joint functions are the direct fit, not a regression on them.
         self._pose_correctives = library
