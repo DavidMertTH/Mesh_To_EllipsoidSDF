@@ -62,6 +62,14 @@ SETTINGS_SPEC = [
             ("spawn_per_round", "Spawns per cycle", "int", 0, 50, 1, 0, 3,
              "How many 60%-of-local-thickness growth seeds may be spawned\n"
              "directly at under-represented regions per maintenance cycle."),
+            ("spawn_fill_budget", "Fill the budget", "bool", 0, 1, 1, 0, False,
+             "When fewer regions than 'Spawns per cycle' miss by more than the\n"
+             "severity floor, spawn at the next-worst regions anyway, so the\n"
+             "primitives grow to 'Max' instead of stalling. Without it the lion\n"
+             "and mug test meshes stayed at ~155 of 200 primitives.\n"
+             "8 meshes, 2 seeds (150 → 200 SQ, 5000 steps): alone −4 % Chamfer;\n"
+             "with SuperFit every 150, 6 splits/spawns per cycle and densify\n"
+             "until 60 %: −14 % Chamfer, −16 % Hausdorff-95, better on 16/16."),
         ]),
         ("Split", [
             ("split_per_round", "Splits per cycle", "int", 0, 50, 1, 0, 7,

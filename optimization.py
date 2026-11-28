@@ -3004,6 +3004,7 @@ class OptimizationWorker(QtCore.QThread):
         region_radius_vox: float = 6.0,
         spawn_per_round: int = 3,
         spawn_underrep: bool = True,
+        spawn_fill_budget: bool = False,
         split_enabled: bool = True,
         split_per_round: int = 7,
         split_margin_vox: float = 0.5,
@@ -3374,6 +3375,10 @@ class OptimizationWorker(QtCore.QThread):
         self._region_candidate_cache: dict[tuple, np.ndarray] = {}
         self._spawn_per_round = spawn_per_round
         self._spawn_underrep = spawn_underrep
+        # Fill the spawn quota of a round with the next-worst regions below the
+        # severity floor when too few regions reach it, so the primitive budget
+        # does not stay unused on shapes the detectors consider "covered".
+        self._spawn_fill_budget = bool(spawn_fill_budget)
         self._split_enabled = split_enabled
         self._split_per_round = split_per_round
         self._split_margin_vox = split_margin_vox
@@ -10158,6 +10163,26 @@ class OptimizationWorker(QtCore.QThread):
         self._last_local_fit_lineage = local_lineage
         return out_c, out_r, out_q, out_e, out_b
 
+    def _fill_spawn_regions(self, centers, radii, rotations, regions, count, eps=None, bend=None):
+        """*regions* topped up to *count* with the next-worst regions below the severity floor.
+
+        Greedy peak picking already keeps regions apart; regions whose seed
+        lies within one region radius of a chosen one are skipped.
+        """
+        with self._detection_grid_scope():
+            worst = self._detect_worst_regions(
+                centers, radii, rotations, max(int(count) * 3, self._analysis_region_k),
+                min_severity=0.0, eps=eps, bend=bend)
+        chosen = list(regions)
+        apart = float(self._region_radius_vox) * float(self._dx)
+        for region in worst:
+            if len(chosen) >= int(count):
+                break
+            seed = np.asarray(region["seed_world"], np.float64)
+            if all(np.linalg.norm(seed - np.asarray(c["seed_world"], np.float64)) > apart for c in chosen):
+                chosen.append(region)
+        return chosen
+
     def _maybe_superfit(self, step, pred_centers, pred_radii, pred_rot_flat,
                         pred_eps=None, pred_bend=None):
         """SuperFit cycle (adaptive density control, à la Gaussian Splatting).
@@ -10419,6 +10444,9 @@ class OptimizationWorker(QtCore.QThread):
             # The worst-first viz regions are a superset; the action path only
             # needs the top-``n_dens`` (greedy peak order is identical).
             regions = viz_regions[:n_dens] if n_dens > 0 else []
+            if self._spawn_fill_budget and len(regions) < n_dens:
+                regions = self._fill_spawn_regions(
+                    centers, radii, rotations, regions, n_dens, eps, bend)
             split_tgts, spawn_regions = self._densify_regions(
                 centers, radii, rotations, regions, budget - len(targets), exclude=seen,
                 split_enabled=self._split_enabled,
