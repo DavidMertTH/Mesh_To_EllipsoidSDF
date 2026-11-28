@@ -76,9 +76,12 @@ class DetailZoneAppTest(unittest.TestCase):
         w = cls.window
         w._settings = dict(w._settings)
         # Seam handling pinned on: the user's saved settings may have it off.
+        # The tiny budget (12 -> 30) keeps the run short; it is far below the
+        # 20 primitives per zone the planner needs by default, so that rule is
+        # off here (these tests cover the zone mechanics, not the budget rule).
         w._settings.update(detail_zones=True, detail_zone_threshold_vox=4.0,
                            detail_zone_max_grid=160, use_sparse_sdf=True,
-                           detail_zone_seams=True)
+                           detail_zone_seams=True, detail_zone_min_primitives=0)
         w._spin_max_steps.setValue(300)
         w._spin_num_ellipsoids.setValue(12)
         w._spin_max_ellipsoids.setValue(30)

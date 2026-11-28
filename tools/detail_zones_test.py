@@ -145,6 +145,27 @@ class ZoneDetectionTest(unittest.TestCase):
         self.assertLessEqual(sum(z.reserve for z in zones), 20)
         self.assertGreaterEqual(capped.global_max, 10)
 
+    def test_zones_below_the_useful_minimum_stay_with_the_main_fit(self):
+        """A zone whose share is below ``min_useful`` primitives is not fitted; the rest gain its share."""
+        zones = dz.detect_detail_zones(self.v, self.f, self.d, self.dx, min_area_vox=2.0)
+        self.assertGreaterEqual(len(zones), 2)
+        free = dz.allocate_detail_zones(zones, self.v, self.f, self.d, self.dx, 150, 200, max_share=0.95)
+        shares = {z.index: z.reserve for z in free.zones}
+        smallest = min(shares.values())
+        zones = dz.detect_detail_zones(self.v, self.f, self.d, self.dx, min_area_vox=2.0)
+        ruled = dz.allocate_detail_zones(zones, self.v, self.f, self.d, self.dx, 150, 200,
+                                         max_share=0.95, min_useful=smallest + 1)
+        kept = {z.index: z.reserve for z in ruled.zones}
+        self.assertLess(len(kept), len(shares), "the weakest zone is dropped")
+        for index, reserve in kept.items():
+            self.assertGreaterEqual(reserve, smallest + 1)
+            self.assertGreaterEqual(reserve, shares[index], "the kept zones lose nothing")
+        self.assertEqual(ruled.global_max, 200 - sum(kept.values()))
+        zones = dz.detect_detail_zones(self.v, self.f, self.d, self.dx, min_area_vox=2.0)
+        none = dz.allocate_detail_zones(zones, self.v, self.f, self.d, self.dx, 150, 200,
+                                        max_share=0.95, min_useful=10_000)
+        self.assertEqual((len(none.zones), none.global_max), (0, 200), "no zone: the main fit has it all")
+
     def test_budget_is_a_hard_ceiling(self):
         """Main fit + every zone (mirror copies included) never exceed Max."""
         for mirrored in (False, True):

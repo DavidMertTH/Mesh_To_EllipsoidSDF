@@ -153,6 +153,13 @@ SETTINGS_SPEC = [
              "Share of the primitive budget for the zones. Every region gets\n"
              "primitives in proportion to area / diameter^1.25; this weight\n"
              "scales the zones' share."),
+            ("detail_zone_min_primitives", "Zone min. primitives", "int", 0, 200, 1, 0, 20,
+             "A detail zone is only fitted when its share of the budget is at\n"
+             "least this many primitives; otherwise the main fit covers that\n"
+             "region and keeps the share. Hands with 9-13 primitives were 2-6x\n"
+             "worse than no zone, with 16-32 primitives 2-4x better (4 figures).\n"
+             "With 200 primitives a figure keeps its hand zones; with 100 or\n"
+             "fewer it fits without zones. 0: every detected zone is fitted."),
             ("detail_zone_voxels_per_feature", "Zone voxels per feature", "float",
              2.0, 24.0, 1.0, 1, 8.0,
              "Zone grid resolution: a zone's median feature diameter spans this\n"

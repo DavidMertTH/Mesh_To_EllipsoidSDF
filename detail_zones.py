@@ -443,7 +443,7 @@ def allocate_detail_zones(zones: list, vertices: np.ndarray, faces: np.ndarray,
                           diameters: np.ndarray, dx: float, total_num: int, total_max: int, *,
                           weight: float = 1.0, power: float = 1.25, min_zone: int = 8,
                           max_share: float = 0.6, min_global: int = 10,
-                          growth: float = 0.1,
+                          growth: float = 0.1, min_useful: int = 0,
                           settings: Optional[dict] = None) -> ZonePlan:
     """Split the primitive budget between the main fit and the zones up front.
 
@@ -460,6 +460,10 @@ def allocate_detail_zones(zones: list, vertices: np.ndarray, faces: np.ndarray,
     every zone ``min_zone`` primitives, the least important zones (mirror pairs
     together) are dropped: ``ZonePlan.zones`` lists only the kept zones, a
     dropped zone keeps ``reserve == 0`` and stays with the main fit.
+
+    ``min_useful`` > 0 also drops every zone whose proportional share is
+    below that many primitives (shares recomputed after each drop): it would
+    fit its region worse than the main fit.
     """
     total_max = max(1, int(total_max))
     total_num = max(1, min(int(total_num), total_max))
@@ -486,8 +490,28 @@ def allocate_detail_zones(zones: list, vertices: np.ndarray, faces: np.ndarray,
         root = zone.mirror_of if zone.mirror_of in by_index else zone.index
         groups.setdefault(root, []).append(zone)
     group_list = list(groups.values())
-    desired = np.array([total_max * np.mean([zone_weights[z.index] for z in g])
-                        / max(total_weight, 1e-12) for g in group_list], float)
+    # A zone whose share would stay below ``min_useful`` primitives fits its
+    # region worse than the main fit does and still takes the body's budget
+    # (4 figures, 2026-11-28: hands with 9-13 primitives 2-6x the error of no
+    # zone, with 16-32 primitives 2-4x better).  Such zones stay with the main
+    # fit, weakest first; their area then counts at the body's density.
+    weak: set = set()
+    if int(min_useful) > 0:
+        while True:
+            live = [gi for gi in range(len(group_list)) if gi not in weak]
+            body_like = body_weight + sum(z.area / max(body_diameter, 1e-12) ** p
+                                          for gi in weak for z in group_list[gi])
+            live_weight = body_like + sum(zone_weights[z.index] for gi in live for z in group_list[gi])
+            share = {gi: total_max * np.mean([zone_weights[z.index] for z in group_list[gi]])
+                     / max(live_weight, 1e-12) for gi in live}
+            below = [gi for gi in live if share[gi] < int(min_useful)]
+            if not below:
+                break
+            weak.add(min(below, key=lambda gi: share[gi]))
+        if weak:
+            total_weight = live_weight
+    desired = np.array([0.0 if gi in weak else total_max * np.mean([zone_weights[z.index] for z in g])
+                        / max(total_weight, 1e-12) for gi, g in enumerate(group_list)], float)
     sizes = np.array([len(g) for g in group_list], int)
 
     for zone in zones:
@@ -496,6 +520,8 @@ def allocate_detail_zones(zones: list, vertices: np.ndarray, faces: np.ndarray,
     # Keep the most important groups whose minimum still fits under the cap.
     kept, used = [], 0
     for gi in np.argsort(-desired, kind="stable"):
+        if int(gi) in weak:
+            continue
         cost = min_zone * int(sizes[gi])
         if used + cost <= cap:
             kept.append(int(gi))
@@ -526,8 +552,9 @@ def allocate_detail_zones(zones: list, vertices: np.ndarray, faces: np.ndarray,
                 zone.reserve = int(budget)
     dropped = [z.index for z in zones if z.reserve <= 0]
     if dropped:
-        print(f"[DetailZones] budget {total_max} too small for zone(s) {dropped} "
-              f"(need {min_zone} primitives each); the main fit covers them")
+        reason = (f"share below {int(min_useful)} primitives" if weak
+                  else f"need {min_zone} primitives each")
+        print(f"[DetailZones] zone(s) {dropped} left to the main fit ({reason}, budget {total_max})")
     zones = [z for z in zones if z.reserve > 0]
     global_max = total_max - int(sum(z.reserve for z in zones))
     # The main fit keeps the user's initial count: its final population grows

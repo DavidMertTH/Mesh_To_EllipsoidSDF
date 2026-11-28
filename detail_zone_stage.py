@@ -72,6 +72,8 @@ SETTING_KEYS = (
 DEFAULT_PAD_VOX = 4.0
 DEFAULT_RELATIVE = 0.24
 DEFAULT_STITCH_STEPS = 300
+# A zone gets at least this many primitives or none (``allocate_detail_zones(min_useful)``).
+DEFAULT_MIN_PRIMITIVES = 20
 
 
 def _setting(settings: dict, key: str, default):
@@ -211,6 +213,7 @@ def plan_full_fit(window, num: int, max_count: int) -> tuple[int, int, object]:
             zones, vertices, faces, diameters, float(result.dx), num, max_count,
             weight=float(settings.get("detail_zone_budget", 1.0)),
             growth=float(settings.get("detail_zone_growth") if settings.get("detail_zone_growth") is not None else 0.1),
+            min_useful=int(_setting(settings, "detail_zone_min_primitives", DEFAULT_MIN_PRIMITIVES)),
             settings={key: settings.get(key) for key in SETTING_KEYS})
         plan.vertices = vertices
         plan.faces = faces
