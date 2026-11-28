@@ -3454,6 +3454,7 @@ class MainWindow(QtWidgets.QMainWindow):
             poses=values["poses"], steps=values["steps"], coverage=values["coverage"],
             hidden=values.get("hidden", 0), auto_stop=values.get("auto_stop", True),
             ignore_buried=bool(self._settings.get("direct_fit_ignore_buried", True)),
+            fast=bool(self._settings.get("direct_fit_fast", True)),
             optimize_centers=bool(self._settings.get("direct_fit_position", True)),
             optimize_radii=flags["optimize_radii"],
             optimize_rotations=flags["optimize_rotations"],
@@ -5209,7 +5210,7 @@ class MainWindow(QtWidgets.QMainWindow):
             "pose_fit_size_tolerance_pct", "pose_fit_color_span_pct", "pose_fit_growth_color",
             "pose_fit_shrink_color", "pose_fit_neutral_color",
             "pose_fit_neutral_reference", "bone_motion_poses", "direct_fit_position",
-            "direct_fit_ignore_buried",
+            "direct_fit_ignore_buried", "direct_fit_fast",
             *detail_zone_stage.SETTING_KEYS,
         }
         ignored = sorted(

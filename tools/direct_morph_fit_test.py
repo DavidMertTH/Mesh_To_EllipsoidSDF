@@ -18,8 +18,12 @@ import torch
 from PySide6 import QtCore, QtWidgets
 
 import app_settings
+import direct_fit_kernels as kernels
 import direct_morph_fit as dmf
 import primitive_set_io
+from bone_ellipsoid_mapper import BoneLocalEllipsoids
+from sdf_compute import SdfComputer
+from skinning import deform_mesh
 from main_window import MainWindow
 from morph_error import pair_signed_distance
 from rig_panel import RigModePanel
@@ -325,6 +329,169 @@ class DirectMorphFitTest(unittest.TestCase):
         self.assertAlmostEqual(stats.p95, reference.p95, places=7)
 
 
+def several_primitives(count=6, seed=4):
+    """Random superquadrics on both bones of ``make_rig`` (the library there has only one)."""
+    rng = np.random.default_rng(seed)
+    q = rng.normal(size=(count, 4))
+    bones = rng.integers(0, 2, count)
+    return BoneLocalEllipsoids(
+        local_centers=np.c_[rng.uniform(-.1, .4, count), rng.normal(0, .03, (count, 2))].astype(np.float32),
+        local_radii=rng.uniform(.03, .12, (count, 3)).astype(np.float32),
+        local_rotations=(q / np.linalg.norm(q, axis=1, keepdims=True)).astype(np.float32),
+        bone_assignments=bones.astype(np.int32),
+        attachment_joints=bones[:, None].astype(np.int32),
+        attachment_weights=np.ones((count, 1), np.float32),
+        primitive_type="superquadric",
+        shape_exponents=rng.uniform(.4, 1.6, (count, 2)).astype(np.float32))
+
+
+@unittest.skipUnless(DEVICE == "cuda", "the fast path needs CUDA")
+class DirectFitFastPathTest(unittest.TestCase):
+    """GPU fast path: fused Warp kernels, winner-only union, CUDA graph and batched sampling."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.rig = make_rig()
+        cls.base = several_primitives()
+        cls.poses = [Pose.t_pose()] + [hinge(cls.rig, a) for a in (-50, -20, 15, 40, 70, 85)]
+        cls.data = dmf.build_pose_data(torch, cls.rig, cls.base, Pose.t_pose(), cls.poses, device=DEVICE,
+                                       surface=300, near=300, wide=300, scale=.01, log=None)
+
+    def fit(self, **kw):
+        return dmf.DirectFunctionFit(torch, self.rig, self.base, Pose.t_pose(), hidden=4, init_seed=1,
+                                     device=DEVICE, **kw)
+
+    def test_kernels_match_the_torch_distance(self):
+        g = torch.Generator().manual_seed(0)
+        B, P, N, K = 2, 700, 9, 4
+        centers = (torch.randn(B, N, 3, generator=g) * .3).to(DEVICE).requires_grad_(True)
+        rotations = torch.randn(B, N, 4, generator=g).to(DEVICE).requires_grad_(True)
+        radii = (torch.rand(B, N, 3, generator=g) * .4 + .05).to(DEVICE).requires_grad_(True)
+        exponents = (torch.rand(B, N, 2, generator=g) * 1.8 + .15).to(DEVICE).requires_grad_(True)
+        points = (torch.randn(B, P, 3, generator=g) * .5).to(DEVICE)
+        prims = (centers, rotations, radii, exponents)
+        packed = dmf.pack_primitives(torch, *prims)
+        with torch.no_grad():
+            want = dmf.packed_distance(torch, points[:, :, None], packed[:, None])
+            matrix = kernels.distance_matrix(torch, points, packed)
+            full, _ = dmf.union_distance(torch, points, *prims)
+        torch.testing.assert_close(matrix, want, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(want.min(-1).values, full, atol=1e-6, rtol=1e-5)  # == the einsum form
+
+        candidates = torch.stack([torch.randperm(N, generator=g)[:K] for _ in range(B * P)]).reshape(B, P, K)
+        candidates = candidates.to(DEVICE)
+        local = torch.gather(want, 2, candidates)
+        winner = kernels.candidate_argmin(torch, points, packed, candidates.to(torch.int16)).long()
+        expected = torch.gather(candidates, 2, local.argmin(-1, keepdim=True))[..., 0]
+        top2 = local.topk(2, dim=-1, largest=False).values
+        clear = (top2[..., 1] - top2[..., 0]) > 1e-3        # no near-ties between the two evaluations
+        self.assertGreater(int(clear.sum()), B * P // 2)
+        torch.testing.assert_close(winner[clear], expected[clear])
+
+        def grads(fn):
+            for t in prims:
+                t.grad = None
+            value, _ = fn(torch, points, *prims, candidates)
+            (value * torch.linspace(-1, 2, P, device=DEVICE)).sum().backward()
+            return value.detach(), [t.grad.clone() for t in prims]
+
+        v0, g0 = grads(lambda *a: dmf.union_distance(*a[:-1], a[-1]))
+        v1, g1 = grads(lambda *a: dmf.winner_union_distance(*a[:-1], a[-1].to(torch.int16)))
+        torch.testing.assert_close(v1, v0, atol=1e-6, rtol=1e-5)
+        for a, b in zip(g1, g0):
+            # Sums of ~700 float32 terms of both signs: compare as a whole, not per entry.
+            self.assertLess(float((a - b).norm() / b.norm()), 1e-4)
+
+    def test_fast_fit_equals_the_plain_fit(self):
+        plain, fast = self.fit(fast=False), self.fit()
+        self.assertEqual((plain.fast, fast.fast), (False, True))
+        with torch.no_grad():
+            plain.W.normal_(0, .05)
+            fast.W.copy_(plain.W)
+        torch.testing.assert_close(fast.W1, plain.W1)
+        plain.refresh_candidates(self.data, k=4)
+        want = self.data.candidates.long().sort(-1).values
+        fast.refresh_candidates(self.data, k=4)
+        self.assertEqual(self.data.candidates.dtype, torch.int16)
+        torch.testing.assert_close(self.data.candidates.long().sort(-1).values, want)
+        idx = torch.arange(len(self.poses), device=DEVICE)
+        results = []
+        for fit in (plain, fast):
+            for p in fit.parameters():
+                p.grad = None
+            geometry, union, log_r = fit.geometry(self.data, idx, .01)
+            (geometry + fit.regularizer(log_r)).backward()
+            results.append((geometry.detach(), union.detach(), [p.grad.clone() for p in fit.parameters()]))
+        torch.testing.assert_close(results[1][0], results[0][0], atol=1e-6, rtol=1e-5)
+        torch.testing.assert_close(results[1][1], results[0][1], atol=1e-6, rtol=1e-5)
+        for a, b in zip(results[1][2], results[0][2]):
+            torch.testing.assert_close(a, b, atol=1e-6, rtol=1e-4)
+        a, b = fast.validation_stats(self.data, .01), plain.validation_stats(self.data, .01, batch=7)
+        self.assertAlmostEqual(a.loss, b.loss, places=5)
+        np.testing.assert_allclose(a.surface, b.surface, rtol=1e-5)
+
+    def test_refresh_keeps_the_tensor_a_captured_step_reads(self):
+        fit = self.fit()
+        fit.refresh_candidates(self.data)
+        pointer = self.data.candidates.data_ptr()
+        with torch.no_grad():
+            fit.W.normal_(0, .1)
+        fit.refresh_candidates(self.data)
+        self.assertEqual(self.data.candidates.data_ptr(), pointer)
+
+    def test_graph_replays_match_eager_steps(self):
+        fits = []
+        for graph in (False, True):
+            fit = self.fit()
+            fit.cuda_graph = graph
+            fit.refresh_candidates(self.data)
+            fit.train(self.data, scale=.01, steps=14, batch=3, lr=1e-2, refresh_every=5, eval_every=4, log=None)
+            fits.append(fit)
+        eager, graphed = fits
+        self.assertEqual((eager.graph_replays, graphed.graph_replays), (0, 14 - dmf.GRAPH_WARMUP))
+        self.assertTrue(graphed.cuda_graph, "the capture worked")
+        np.testing.assert_allclose([h[1] for h in graphed.history], [h[1] for h in eager.history], rtol=1e-4)
+        for a, b in zip(graphed.parameters(), eager.parameters()):
+            torch.testing.assert_close(a, b, atol=1e-5, rtol=1e-4)
+
+    def test_batch_schedule_draws_one_choice_per_step(self):
+        schedule = dmf._BatchSchedule(torch, np.random.default_rng(5), 7, 3, DEVICE)
+        schedule.BLOCK = 4                            # crosses block boundaries
+        rows = [schedule.next().cpu().numpy() for _ in range(10)]
+        gen = np.random.default_rng(5)
+        np.testing.assert_array_equal(rows, [gen.choice(7, size=3, replace=False) for _ in range(10)])
+
+    def test_sampling_orients_flipped_faces_and_matches_the_mesh_sdf(self):
+        # Ray parity: the winding number follows a flipped face (its jump turns with
+        # the face), so only the parity sign makes the flip visible.
+        rig = make_rig()
+        computer = SdfComputer(device=DEVICE, winding_sign=False)
+        computer.set_mesh(rig.vertices, rig.faces)
+        before, unsure = dmf.outward_face_signs(computer, rig.vertices, rig.faces)
+        self.assertFalse(unsure.any())
+        rig.faces[0] = rig.faces[0][::-1].copy()
+        computer.set_mesh(rig.vertices, rig.faces)
+        after, unsure = dmf.outward_face_signs(computer, rig.vertices, rig.faces)
+        np.testing.assert_array_equal(after, before * [-1, 1, 1, 1])
+        self.assertFalse(unsure.any())
+        data = dmf.build_pose_data(torch, rig, self.base, Pose.t_pose(), self.poses, device=DEVICE,
+                                   surface=300, near=300, wide=300, scale=.01, log=None, winding_sign=False)
+        # An inward normal would put the visibility probe inside: the convex mesh has no buried skin.
+        self.assertEqual(float(data.keep.min()), 1.0)
+        self.assertLess(float(data.targets[:, :300].abs().max()), 1e-5, "surface samples lie on the mesh")
+        for s in (0, 4):
+            verts = deform_mesh(rig.vertices, rig.skin_joints, rig.skin_weights,
+                                rig.skeleton.compute_skin_matrices(self.poses[s]))
+            computer.set_mesh(np.asarray(verts, np.float32), rig.faces)
+            np.testing.assert_allclose(data.targets[s].cpu().numpy(),
+                                       computer.query_points(data.points[s].cpu().numpy()), atol=1e-6)
+        plain = dmf.build_pose_data(torch, rig, self.base, Pose.t_pose(), self.poses, device=DEVICE,
+                                    surface=300, near=300, wide=300, scale=.01, log=None, fast=False)
+        self.assertEqual(tuple(plain.points.shape), tuple(data.points.shape))
+        torch.testing.assert_close(data.features, plain.features)
+        torch.testing.assert_close(data.linear, plain.linear)
+
+
 class DirectHost(WindowHost):
     """Real slots: PySide cannot deliver queued signals to ``__getattr__`` methods."""
 
@@ -428,6 +595,10 @@ class DirectFitWorkflowTest(unittest.TestCase):
         self.assertTrue(MainWindow._direct_fit_settings(host).ignore_buried)
         host._settings = {"direct_fit_ignore_buried": False}
         self.assertFalse(MainWindow._direct_fit_settings(host).ignore_buried)
+        self.assertTrue(app_settings.defaults()["direct_fit_fast"])
+        self.assertTrue(dmf.DirectFitSettings().fast)
+        host._settings = {"direct_fit_fast": False}
+        self.assertFalse(MainWindow._direct_fit_settings(host).fast)
         form = self.panel._cmb_function_form
         self.assertEqual(form.currentData(), 32, "32 units by default")
         self.assertEqual([form.itemData(i) for i in range(form.count())], [0, 16, 32])

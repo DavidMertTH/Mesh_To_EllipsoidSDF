@@ -45,6 +45,19 @@ closed mesh calls ~0.5 % of the offset samples "outside" although they lie
 where two body parts overlap (folds, arms pressed into the chest).  Together
 this lowered the error on visible skin of the T-Pose rig by 26 % (knee 32 %,
 hip 21 %, chest 53 %; 2026-11-26, neural 32, 3500 steps).
+
+Speed (``fast``, CUDA only; 2026-11-27, T-Pose rig, 207 SQ, 800 poses, neural
+32): a whole fit took ~110-135 s, now ~12 s with the same test error
+(0.0577-0.0581 vs 0.0582/0.0592 % of height on 60 fresh poses).  The torch
+union evaluated all K candidates on the autograd tape, through a batched
+3×3 einsum that ran as cuBLAS GEMV (10 of 29 ms per step) and an indexed
+gather whose backward was another 5 ms; then ~800 kernel launches per step
+bound it.  Now a fused Warp scan picks each point's winner and only the
+winner is on the tape (``winner_union_distance``), the step is replayed as
+a CUDA graph (29 → 1.4 ms), the candidate refresh is a fused distance
+matrix (6 → 0.3 ms per pose) and sampling queries 16 posed meshes per
+launch with the outward face sides taken once from the rest pose (35 →
+7 ms per pose).  Kernels: ``direct_fit_kernels``.
 """
 
 from __future__ import annotations
@@ -55,6 +68,7 @@ from dataclasses import dataclass, field
 import numpy as np
 from PySide6 import QtCore
 
+import direct_fit_kernels as kernels
 from animation_preview import random_multi_axis_poses
 from bone_ellipsoid_mapper import BoneLocalEllipsoids
 from detail_zones import surface_samples
@@ -72,6 +86,11 @@ VALIDATION_POSES = 30
 # A skin point is buried when the mesh SDF this far outside its own face (in
 # sample-scale units, ~0.3 voxel at grid 256) is negative: it lies inside another body part.
 BURIED_OFFSET = 0.3
+# Fast path: posed meshes per winding-number launch, distance-matrix entries per
+# refresh launch (128 MB), eager steps before the training step is captured.
+SAMPLE_GROUP = 16
+REFRESH_ELEMENTS = 1 << 25
+GRAPH_WARMUP = 3
 
 
 class DirectFitCanceled(RuntimeError):
@@ -183,6 +202,41 @@ def union_distance(torch, points, centers, rotations, radii, exponents, candidat
     return v, torch.gather(candidates, 2, a[..., None])[..., 0]
 
 
+def rotate_inverse(torch, q, v):
+    """``R(q)ᵀ v`` for unit xyzw quaternions (``einsum("...i,...ij->...j", v, quat_matrix(q))``)."""
+    u, w = -q[..., :3], q[..., 3:4]
+    t = 2 * torch.linalg.cross(u, v, dim=-1)
+    return v + w * t + torch.linalg.cross(u, t, dim=-1)
+
+
+def pack_primitives(torch, centers, rotations, radii, exponents):
+    """``(..., 12)`` rows: centre, unit quaternion, radii, exponents (``direct_fit_kernels`` layout)."""
+    q = rotations / rotations.norm(dim=-1, keepdim=True).clamp_min(1e-15)
+    return torch.cat([centers, q, radii, exponents], -1)
+
+
+def packed_distance(torch, points, packed, floor: float = 1e-4):
+    """``sq_signed_distance`` of world *points* to packed primitives (broadcasting)."""
+    local = rotate_inverse(torch, packed[..., 3:7], points - packed[..., 0:3])
+    return sq_signed_distance(torch, local, packed[..., 7:10], packed[..., 10:12], floor)
+
+
+def winner_union_distance(torch, points, centers, rotations, radii, exponents, candidates, floor: float = 1e-4):
+    """``union_distance`` with candidates, evaluated for the winning candidate only.
+
+    The hard minimum passes its gradient to the winner alone, so a fused Warp
+    scan (off the autograd tape) picks the winner among the K candidates and
+    torch evaluates only that one: same values and gradients as
+    ``union_distance``, without K × the distance and its backward on the tape.
+    """
+    B, N = int(centers.shape[0]), int(centers.shape[1])
+    packed = pack_primitives(torch, centers, rotations, radii, exponents)              # (B, N, 12)
+    winner = kernels.candidate_argmin(torch, points, packed, candidates.to(torch.int16), floor).long()
+    rows = (winner + (torch.arange(B, device=points.device) * N)[:, None]).reshape(-1)
+    chosen = packed.reshape(B * N, -1).index_select(0, rows).reshape(B, int(points.shape[1]), -1)
+    return packed_distance(torch, points, chosen, floor), winner
+
+
 # ── training data ───────────────────────────────────────────────────────────
 
 @dataclass
@@ -223,7 +277,7 @@ def visible_skin(computer, points, normals, offset) -> np.ndarray:
 def build_pose_data(torch, rigged, base: BoneLocalEllipsoids, base_pose, poses, *, device="cuda",
                     surface=8000, near=8000, wide=8000, scale=0.0086, seed=0, with_samples=True,
                     skip_buried=True, winding_sign=None, log=print, should_stop=None,
-                    progress=None) -> PoseData:
+                    progress=None, fast=True) -> PoseData:
     """Joint features, pose maps and (optionally) SDF samples of *poses*.
 
     ``scale`` is the length unit of the offsets (about one voxel at grid 256):
@@ -232,12 +286,22 @@ def build_pose_data(torch, rigged, base: BoneLocalEllipsoids, base_pose, poses, 
     part (``PoseData.keep``), see the module notes.  ``winding_sign`` (default:
     like ``skip_buried``) signs the targets by winding number, so points where
     two body parts overlap count as inside (ray parity calls them outside).
+
+    ``fast`` (on CUDA) samples on the GPU and queries the mesh SDF of
+    ``SAMPLE_GROUP`` poses per launch, with the outward side of every face
+    taken from the rest pose (``outward_face_signs``): about 7 instead of
+    35 ms per pose on the T-Pose rig.  The samples follow the same
+    distribution but are other random draws than the NumPy path.
     """
+    winding = skip_buried if winding_sign is None else bool(winding_sign)
+    if with_samples and fast and kernels.available(device) and torch.cuda.is_available():
+        return _build_pose_data_fast(torch, rigged, base, base_pose, poses, device=device, surface=surface,
+                                     near=near, wide=wide, scale=scale, seed=seed, skip_buried=skip_buried,
+                                     winding=winding, log=log, should_stop=should_stop, progress=progress)
     started = time.perf_counter()
     skeleton = rigged.skeleton
     transform = RigWorldTransform(skeleton, base)
     features, linear, offset, prefix, points, targets, keep = [], [], [], [], [], [], []
-    winding = skip_buried if winding_sign is None else bool(winding_sign)
     computer = SdfComputer(device=device, winding_sign=winding) if with_samples else None
     faces = np.asarray(rigged.faces, np.int32)
     rng = np.random.default_rng(seed)
@@ -282,6 +346,134 @@ def build_pose_data(torch, rigged, base: BoneLocalEllipsoids, base_pose, poses, 
     data.surface = int(surface) if with_samples else 0
     data.keep = t(keep) if with_samples and skip_buried else None
     return data
+
+
+def outward_face_signs(computer, vertices, faces):
+    """``(sign, unsure)`` per face at the rest pose held by *computer*.
+
+    ``sign`` × the face's winding normal points out of the mesh.  Four
+    interior points per face are tested like the per-sample test of
+    ``build_pose_data`` (SDF just in front minus just behind).  Skinning keeps
+    the winding, so the result holds in every pose.  ``unsure`` marks faces
+    whose four tests disagree (e.g. rest-pose skin inside another body part);
+    the fast sampling tests their samples again in each pose.
+    """
+    v = np.asarray(vertices, np.float64)
+    tri = v[np.asarray(faces, np.int64)]
+    cross = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    normal = (cross / np.maximum(np.linalg.norm(cross, axis=1, keepdims=True), 1e-30)).astype(np.float32)
+    tiny = np.float32(1e-4 * float(np.max(np.ptp(v, axis=0))))
+    centres = [(tri * np.asarray(b)[None, :, None]).sum(1).astype(np.float32)
+               for b in ((1 / 3, 1 / 3, 1 / 3), (.6, .2, .2), (.2, .6, .2), (.2, .2, .6))]
+    probes = np.concatenate([c + s * tiny * normal for c in centres for s in (1, -1)])
+    sdf = computer.query_points(probes).reshape(len(centres), 2, len(normal))
+    votes = np.sign(sdf[:, 0] - sdf[:, 1]).sum(axis=0)
+    return np.where(votes >= 0, 1.0, -1.0).astype(np.float32), np.abs(votes) < len(centres)
+
+
+def _surface_samples_torch(torch, vertices, faces, count, generator):
+    """``surface_samples`` on the device: area-uniform points, unit winding normals and their faces."""
+    tri = vertices[faces]                                                     # (F, 3, 3)
+    cross = torch.linalg.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0], dim=1)
+    area = .5 * cross.norm(dim=1)
+    face = torch.multinomial(area, int(count), replacement=True, generator=generator)
+    r1 = torch.rand(int(count), device=vertices.device, generator=generator)
+    r2 = torch.rand(int(count), device=vertices.device, generator=generator)
+    s1 = r1.sqrt()
+    bary = torch.stack([1 - s1, s1 * (1 - r2), s1 * r2], 1)
+    points = (bary[:, :, None] * tri[face]).sum(1)
+    return points, cross[face] / (2 * area[face, None]).clamp_min(1e-30), face
+
+
+def _build_pose_data_fast(torch, rigged, base, base_pose, poses, *, device, surface, near, wide, scale, seed,
+                          skip_buried, winding, log, should_stop, progress) -> PoseData:
+    """``build_pose_data`` with samples on the GPU (see its ``fast`` notes)."""
+    import warp as wp
+    started = time.perf_counter()
+    skeleton = rigged.skeleton
+    transform = RigWorldTransform(skeleton, base)
+    faces = np.asarray(rigged.faces, np.int32)
+    computer = SdfComputer(device=device, winding_sign=winding)
+    computer.set_mesh(np.asarray(rigged.vertices, np.float32), faces)
+    use_winding = computer._winding_flag == 1
+    sign, unsure = outward_face_signs(computer, rigged.vertices, faces)
+    face_index = torch.as_tensor(faces.astype(np.int64), device=device)
+    indices = face_index.to(torch.int32).reshape(-1).contiguous()          # shared by every posed mesh
+    sign_t = torch.as_tensor(sign, device=device)
+    unsure_t = torch.as_tensor(unsure, device=device) if unsure.any() else None
+    total, count = surface + near + wide, len(poses)
+    points = torch.empty((count, total, 3), dtype=torch.float32, device=device)
+    targets = torch.empty((count, total), dtype=torch.float32, device=device)
+    keep = torch.empty((count, total), dtype=torch.float32, device=device) if skip_buried else None
+    sigma = torch.cat([torch.zeros(surface), torch.full((near,), .5 * scale),
+                       torch.full((wide,), 3.0 * scale)]).to(device)
+    generator = torch.Generator(device=device)
+    generator.manual_seed(int(seed))
+    features, linear, offset, prefix = [], [], [], []
+    with wp.ScopedStream(wp.stream_from_torch(torch.cuda.current_stream())):
+        for first in range(0, count, SAMPLE_GROUP):
+            group = poses[first:first + SAMPLE_GROUP]
+            meshes, queries, visible = [], [], []
+            for k, pose in enumerate(group):
+                s = first + k
+                if should_stop is not None and should_stop():
+                    raise DirectFitCanceled("stopped while sampling poses")
+                if progress is not None:
+                    progress(s, count)
+                features.append(joint_features(pose_rotation_logs(skeleton, base_pose, pose)))
+                lin, off, pre = transform.pose_map(pose)
+                linear.append(lin)
+                offset.append(off)
+                prefix.append(pre)
+                verts = deform_mesh(rigged.vertices, rigged.skin_joints, rigged.skin_weights,
+                                    skeleton.compute_skin_matrices(pose))
+                v = torch.as_tensor(np.asarray(verts, np.float32), device=device)
+                mesh = wp.Mesh(points=wp.from_torch(v, dtype=wp.vec3), indices=wp.from_torch(indices),
+                               support_winding_number=use_winding)
+                meshes.append((mesh, v))
+                pts, nrm, face = _surface_samples_torch(torch, v, face_index, total, generator)
+                nrm = nrm * sign_t[face, None]
+                if unsure_t is not None:
+                    nrm = _orient_unsure(torch, mesh, v, pts, nrm, unsure_t[face], use_winding)
+                shift = torch.randn(total, device=device, generator=generator) * sigma
+                p = pts + shift[:, None] * nrm
+                points[s] = p
+                queries.append(p)
+                if skip_buried:
+                    visible.append(pts + float(BURIED_OFFSET * scale) * nrm)
+                if log is not None and (s + 1) % 50 == 0:
+                    log(f"  samples {s + 1}/{count} ({time.perf_counter() - started:.1f} s)")
+            n = len(group)
+            sdf = kernels.multi_mesh_sdf(torch, [mesh.id for mesh, _ in meshes], torch.cat(queries + visible),
+                                         total, use_winding)
+            targets[first:first + n] = sdf[:n * total].view(n, total)
+            if skip_buried:
+                keep[first:first + n] = (sdf[n * total:].view(n, total) >= 0).float()
+            torch.cuda.current_stream().synchronize()        # the meshes must outlive the launch
+
+    def t(values):
+        return torch.tensor(np.asarray(values), dtype=torch.float32, device=device)
+
+    data = PoseData(t(features), t(linear), t(offset), t(prefix), points, targets, poses=list(poses))
+    data.seconds = time.perf_counter() - started
+    data.surface = int(surface)
+    data.keep = keep
+    return data
+
+
+def _orient_unsure(torch, mesh, vertices, points, normals, unsure, use_winding):
+    """Per-pose outward test (as the NumPy path) for samples on faces the rest pose left open."""
+    pick = torch.nonzero(unsure).squeeze(1)
+    if len(pick) == 0:
+        return normals
+    tiny = 1e-4 * float((vertices.max(0).values - vertices.min(0).values).max())
+    p, n = points[pick], normals[pick]
+    sdf = kernels.multi_mesh_sdf(torch, [mesh.id], torch.cat([p + tiny * n, p - tiny * n]), 2 * len(pick),
+                                 use_winding)
+    flip = torch.where(sdf[:len(pick)] - sdf[len(pick):] >= 0, 1.0, -1.0)
+    normals = normals.clone()
+    normals[pick] = n * flip[:, None]
+    return normals
 
 
 # ── progress measures ───────────────────────────────────────────────────────
@@ -401,6 +593,31 @@ class DirectFitReport:
         return f"{first[0].upper()}{first[1:]}\n" + " · ".join(second)
 
 
+class _BatchSchedule:
+    """Minibatch pose indices on the device: ``size`` distinct poses per step.
+
+    Drawn in blocks with one ``choice`` call per step, as the loop always did,
+    so a seed gives the same batches.  Each step copies its row on the device:
+    a captured step must not read a host buffer that the CPU, running ahead of
+    the GPU, may already have overwritten (that silently repeated batches).
+    """
+
+    BLOCK = 1000
+
+    def __init__(self, torch, generator, count: int, size: int, device):
+        self.torch, self.generator, self.count, self.size, self.device = torch, generator, count, size, device
+        self._rows, self._next = None, 0
+
+    def next(self):
+        if self._rows is None or self._next >= len(self._rows):
+            block = np.stack([self.generator.choice(self.count, size=self.size, replace=False)
+                              for _ in range(self.BLOCK)])
+            self._rows = self.torch.as_tensor(block, dtype=self.torch.long, device=self.device)
+            self._next = 0
+        self._next += 1
+        return self._rows[self._next - 1]
+
+
 # ── the model ───────────────────────────────────────────────────────────────
 
 class DirectFunctionFit:
@@ -410,13 +627,24 @@ class DirectFunctionFit:
     every context joint.  ``hidden`` > 0: a small neural network per primitive
     on the same features (one tanh layer of ``hidden`` units, then linear),
     minus its value at the bind pose, so the base stays exact there.
+
+    ``fast`` (CUDA only, else ignored): the union evaluates only each point's
+    winning candidate on the autograd tape (``winner_union_distance``), the
+    candidate refresh uses a fused Warp distance matrix, and ``train``
+    replays the optimiser step as a CUDA graph (``cuda_graph``).  Same loss
+    and gradients as the plain torch path; a step took 1.4 instead of 29 ms
+    on the T-Pose rig (207 SQ, batch 8 × 18k samples).  The gradient sums use
+    atomics, so repeated runs differ slightly (seed-noise level), unlike the
+    plain path.
     """
 
     def __init__(self, torch, rigged, base: BoneLocalEllipsoids, base_pose: Pose | None, *,
                  varying=None, optimize_centers=True, optimize_radii=True,
                  optimize_rotations=True, optimize_exponents=True, radii_trust=6.0,
-                 hidden=0, init_seed=0, device="cuda"):
+                 hidden=0, init_seed=0, device="cuda", fast=True):
         self.torch, self.rigged, self.base, self.device = torch, rigged, base, device
+        self.fast = bool(fast) and kernels.available(device) and torch.cuda.is_available()
+        self.cuda_graph = self.fast
         self.base_pose = base_pose if base_pose is not None else Pose.t_pose()
         skeleton = rigged.skeleton
         count, bones = base.num_ellipsoids, skeleton.num_bones
@@ -527,8 +755,12 @@ class DirectFunctionFit:
 
     # ── training ──
     def refresh_candidates(self, data: PoseData, k=16, chunk=4000):
+        """The K primitives with the smallest signed distance of every sample (``data.candidates``)."""
         torch = self.torch
         k = min(int(k), self.base.num_ellipsoids)
+        if self.fast:
+            self._refresh_candidates_fast(data, k)
+            return
         out = []
         with torch.no_grad():
             for s in range(len(data)):
@@ -547,12 +779,38 @@ class DirectFunctionFit:
         # int16 keeps hundreds of poses × tens of thousands of points on the GPU.
         data.candidates = torch.cat(out, 0)
 
+    def _refresh_candidates_fast(self, data: PoseData, k: int):
+        """Top-k of a fused Warp distance matrix, several poses per launch.
+
+        Writes into the existing candidate tensor when it fits, so a captured
+        training step keeps reading the current candidates.
+        """
+        torch = self.torch
+        count, size = int(data.points.shape[0]), int(data.points.shape[1])
+        out = data.candidates
+        if out is None or tuple(out.shape) != (count, size, k) or out.dtype != torch.int16:
+            out = torch.empty((count, size, k), dtype=torch.int16, device=data.points.device)
+        group = max(1, min(count, REFRESH_ELEMENTS // max(1, size * self.base.num_ellipsoids)))
+        with torch.no_grad():
+            for s in range(0, count, group):
+                idx = torch.arange(s, min(s + group, count), device=self.device)
+                c, q, log_r, log_e, _ = self.posed(data, idx)
+                packed = pack_primitives(torch, c, q, log_r.exp(), log_e.exp())
+                dist = kernels.distance_matrix(torch, data.points[s:s + group], packed)
+                # Signed distance, as in the torch path: a point deep inside a big primitive keeps it.
+                out[s:s + group] = dist.topk(k, dim=-1, largest=False).indices.to(torch.int16)
+        data.candidates = out
+
     def geometry(self, data: PoseData, idx, scale, *, outside_weight=1.0, miss_weight=1.0):
         """Geometry loss of poses *idx*, the union SDF at their samples and the posed log radii."""
         torch = self.torch
         c, q, log_r, log_e, _ = self.posed(data, idx)
-        union, _ = union_distance(torch, data.points[idx], c, q, log_r.exp(), log_e.exp(),
-                                  data.candidates[idx].long())
+        if self.fast:
+            union, _ = winner_union_distance(torch, data.points[idx], c, q, log_r.exp(), log_e.exp(),
+                                             data.candidates[idx])
+        else:
+            union, _ = union_distance(torch, data.points[idx], c, q, log_r.exp(), log_e.exp(),
+                                      data.candidates[idx].long())
         T = data.targets[idx]
         res = (union - T) / scale
         weight = torch.where(T.abs() < 3.0 * scale, 1.0, .25)
@@ -587,9 +845,13 @@ class DirectFunctionFit:
                                            miss_weight=miss_weight)
         return geometry + self.regularizer(log_r, ridge=ridge, elongation_weight=elongation_weight), geometry
 
-    def validation_stats(self, data: PoseData, scale, batch=8, **weights) -> ValidationStats:
-        """Geometry loss plus the surface error of every pose (``|union SDF|`` on its visible surface samples)."""
+    def validation_stats(self, data: PoseData, scale, batch=None, **weights) -> ValidationStats:
+        """Geometry loss plus the surface error of every pose (``|union SDF|`` on its visible surface samples).
+
+        ``batch`` poses per forward pass (default 32 on the fast path, else 8).
+        """
         torch = self.torch
+        batch = int(batch) if batch else (32 if self.fast else 8)
         total, surface, visible = 0.0, [], []
         with torch.no_grad():
             for s in range(0, len(data), batch):
@@ -609,7 +871,7 @@ class DirectFunctionFit:
             per_pose, p95 = np.full(len(data), np.nan), float("nan")
         return ValidationStats(total / len(data), per_pose, p95)
 
-    def validation(self, data: PoseData, scale, batch=8, **weights):
+    def validation(self, data: PoseData, scale, batch=None, **weights):
         return self.validation_stats(data, scale, batch, **weights).loss
 
     def train(self, data: PoseData, *, validation: PoseData | None = None, scale=0.0086,
@@ -641,27 +903,56 @@ class DirectFunctionFit:
         ``progress(step, planned, TrainingReport)`` runs about 100 times;
         ``evaluated(step, ValidationStats, improved)`` after every validation
         (``improved``: these coefficients are the kept ones now).
+
+        On the fast path (``cuda_graph``) the first ``GRAPH_WARMUP`` steps run
+        eagerly, then the step (forward, backward, Adam) is captured once as
+        a CUDA graph and replayed: the ~800 kernel launches per step were the
+        bottleneck.  If the capture fails, the fit continues eagerly.
         """
         torch = self.torch
         started = time.perf_counter()
         params = self.parameters(fit_bias)
-        optimizer = torch.optim.Adam(params, lr=lr)
+        graphed = self.fast and self.cuda_graph
+        # A captured Adam step reads its learning rate from a device tensor.
+        lr_now = torch.tensor(float(lr), device=self.device) if graphed else None
+        optimizer = torch.optim.Adam(params, lr=lr_now if graphed else lr, capturable=graphed)
         steps = int(steps)
         floor = lr * .05
-        gen = np.random.default_rng(seed)
+        schedule = _BatchSchedule(torch, np.random.default_rng(seed), len(data), min(batch, len(data)),
+                                  self.device)
         for target in (data, validation):
             if target is not None and target.candidates is None:
                 self.refresh_candidates(target)
         self.planned_steps, self.plateau_step = steps, None
         self.learning_rates = []        # the rate of every step (schedule check)
+        self.graph_replays = 0          # steps run as a CUDA graph replay
         auto_stop = int(stop_window) > 0 and validation is not None
         tail_start, tail_lr = None, lr
         best = (np.inf, None)
         best_curve = []                 # (step, best validation loss so far)
-        # Means since the last report stay on the device: no sync per step.
-        window_loss = window_surface = None
+        idx = torch.zeros(schedule.size, dtype=torch.long, device=self.device)
+        # Sums since the last report stay on the device: no sync per step.
+        sums = torch.zeros(2, device=self.device)          # geometry loss, surface error
         window_steps = 0
         report_every = max(1, steps // 100)      # about 100 reports at the maximum length
+
+        def body():
+            """One optimiser step on the poses in ``idx`` (what the CUDA graph replays)."""
+            geometry, union, log_r = self.geometry(data, idx, scale, outside_weight=outside_weight,
+                                                   miss_weight=miss_weight)
+            loss = geometry + self.regularizer(log_r, ridge=ridge)
+            loss.backward()
+            optimizer.step()
+            with torch.no_grad():
+                if data.surface:
+                    errors, keep = self.surface_errors(data, idx, union)
+                    surface = (errors * keep).sum() / keep.sum().clamp_min(1.0)
+                else:
+                    surface = torch.full_like(geometry, float("nan"))
+                sums.add_(torch.stack([geometry.detach(), surface]))
+            return geometry.detach()
+
+        graph = side = last = None
         step = 0
         while step < self.planned_steps:
             step += 1
@@ -676,32 +967,36 @@ class DirectFunctionFit:
                 left = (self.planned_steps - step + 1) / max(1, self.planned_steps - tail_start)
                 rate = floor + (tail_lr - floor) * left
             self.learning_rates.append(float(rate))
-            for group in optimizer.param_groups:
-                group["lr"] = rate
-            idx = torch.tensor(gen.choice(len(data), size=min(batch, len(data)), replace=False),
-                               device=self.device)
-            geometry, union, log_r = self.geometry(data, idx, scale, outside_weight=outside_weight,
-                                                   miss_weight=miss_weight)
-            loss = geometry + self.regularizer(log_r, ridge=ridge)
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            optimizer.step()
-            if progress is not None:
-                with torch.no_grad():
-                    if data.surface:
-                        errors, keep = self.surface_errors(data, idx, union)
-                        batch_surface = (errors * keep).sum() / keep.sum().clamp_min(1.0)
-                    else:
-                        batch_surface = geometry.new_tensor(float("nan"))
-                    window_loss = geometry.detach() + (0 if window_loss is None else window_loss)
-                    window_surface = batch_surface + (0 if window_surface is None else window_surface)
-                window_steps += 1
+            if lr_now is not None:
+                lr_now.fill_(rate)
+            else:
+                for group in optimizer.param_groups:
+                    group["lr"] = rate
+            idx.copy_(schedule.next())
+            if graph is None and graphed and step > GRAPH_WARMUP:
+                graph, last = self._capture(body, optimizer)
+                graphed = graph is not None
+            if graph is not None:
+                graph.replay()
+                self.graph_replays += 1
+            elif graphed:
+                # The warm-up steps before the capture run on a side stream, as CUDA graphs require.
+                side = side or torch.cuda.Stream()
+                side.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(side):
+                    optimizer.zero_grad(set_to_none=True)
+                    last = body()
+                torch.cuda.current_stream().wait_stream(side)
+            else:
+                optimizer.zero_grad(set_to_none=True)
+                last = body()
+            window_steps += 1
             if refresh_every and step % refresh_every == 0 and step < self.planned_steps:
                 self.refresh_candidates(data)
                 if validation is not None:
                     self.refresh_candidates(validation)
             if step % eval_every == 0 or step == self.planned_steps:
-                train_loss = float(geometry.detach())
+                train_loss = float(last)
                 stats = (self.validation_stats(validation, scale, outside_weight=outside_weight,
                                                miss_weight=miss_weight)
                          if validation is not None else None)
@@ -724,19 +1019,38 @@ class DirectFunctionFit:
                         + ("  plateau: stopping" if self.plateau_step == step else ""))
                 if evaluated is not None and stats is not None:
                     evaluated(step, stats, improved)
-            if progress is not None and window_steps and (step % report_every == 0
-                                                          or step == self.planned_steps):
-                report = TrainingReport(float(window_loss) / window_steps,
-                                        float(window_surface) / window_steps, best[0])
-                window_loss = window_surface = None
+            if progress is not None and (step % report_every == 0 or step == self.planned_steps):
+                loss_sum, surface_sum = sums.tolist()
+                sums.zero_()
+                report = TrainingReport(loss_sum / window_steps, surface_sum / window_steps, best[0])
                 window_steps = 0
                 progress(step, self.planned_steps, report)
+        optimizer.zero_grad(set_to_none=True)      # drops the gradients held in the graph's memory
         if best[1] is not None:
             with torch.no_grad():
                 for param, kept in zip(params, best[1]):
                     param.copy_(kept)
         self.fit_seconds = time.perf_counter() - started
         return best[0]
+
+    def _capture(self, body, optimizer):
+        """``(graph, output)`` of *body* captured as a CUDA graph, or ``(None, None)`` if that fails.
+
+        Capturing records the step without running it.  ``thread_local``: the
+        GUI thread may use CUDA while the worker captures.
+        """
+        torch = self.torch
+        graph = torch.cuda.CUDAGraph()
+        optimizer.zero_grad(set_to_none=True)      # backward allocates the gradients in the graph's pool
+        try:
+            with torch.cuda.graph(graph, capture_error_mode="thread_local"):
+                out = body()
+        except Exception as exc:  # noqa: BLE001 - the eager step computes the same thing
+            print(f"[Direct fit] CUDA graph capture failed, continuing without it: {exc}")
+            self.cuda_graph = False
+            optimizer.zero_grad(set_to_none=True)
+            return None, None
+        return graph, out
 
     # ── export ──
     def to_model(self, data: PoseData):
@@ -814,6 +1128,9 @@ class DirectFitSettings:
     auto_stop: bool = True
     # Ignore samples of skin that skinning pushed inside another body part.
     ignore_buried: bool = True
+    # GPU fast path (fused Warp kernels, CUDA graph, batched sampling); same
+    # quality, a whole fit ~10× faster on the T-Pose rig (2026-11-27).
+    fast: bool = True
     stop_window: int = 500
     stop_gain: float = 0.01
     stop_tail: int = 500
@@ -944,15 +1261,15 @@ class DirectFunctionWorker(QtCore.QThread):
 
         data = build_pose_data(torch, rigged, base, base_pose, poses, device=device, surface=n, near=n,
                                wide=n, scale=scale, seed=1, skip_buried=s.ignore_buried, log=None,
-                               should_stop=self._stopped, progress=sampling(0))
+                               should_stop=self._stopped, progress=sampling(0), fast=s.fast)
         validation = build_pose_data(torch, rigged, base, base_pose, validation_poses, device=device,
                                      surface=n, near=n, wide=n, scale=scale, seed=2,
                                      skip_buried=s.ignore_buried, log=None, should_stop=self._stopped,
-                                     progress=sampling(len(poses)))
+                                     progress=sampling(len(poses)), fast=s.fast)
         fit = DirectFunctionFit(torch, rigged, base, base_pose, optimize_centers=s.optimize_centers,
                                 optimize_radii=s.optimize_radii, optimize_rotations=s.optimize_rotations,
                                 optimize_exponents=s.optimize_exponents, radii_trust=s.radii_trust,
-                                hidden=s.hidden, init_seed=s.seed, device=device)
+                                hidden=s.hidden, init_seed=s.seed, device=device, fast=s.fast)
         self.progress.emit(share, self.TOTAL, "Finding the nearby primitives of every sample…")
         fit.refresh_candidates(data)
         fit.refresh_candidates(validation)

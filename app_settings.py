@@ -319,6 +319,14 @@ SETTINGS_SPEC = [
              "parts overlap count as inside (winding-number sign). On the\n"
              "T-Pose rig this lowered the error on visible skin by ~26 %\n"
              "(knee ~32 %, hip ~21 %). Sampling takes about twice as long."),
+            ("direct_fit_fast", "Fast GPU path", "bool", 0, 1, 1, 0, True,
+             "Run the direct fit with fused GPU kernels: only each sample's\n"
+             "nearest primitive is differentiated, the training step is\n"
+             "replayed as a CUDA graph, and the skinned mesh is sampled for\n"
+             "16 poses at once. Same loss and quality; on the T-Pose rig a\n"
+             "whole fit took ~12 s instead of ~2 min. Repeated runs differ\n"
+             "slightly (GPU atomics), like a different seed.\n"
+             "Off: the plain torch path (bit-reproducible). CUDA only."),
         ]),
     ]),
 
