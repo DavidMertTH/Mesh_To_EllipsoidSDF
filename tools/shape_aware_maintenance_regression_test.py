@@ -178,6 +178,38 @@ class ShapeAwareMaintenanceRegressionTest(unittest.TestCase):
         self.assertEqual(len(centers), 1)
         np.testing.assert_allclose(radii[0], 0.25 * dx, atol=1.0e-7)
 
+    def test_surface_seed_reads_feature_thickness_and_moves_inside(self) -> None:
+        # Slab |x| <= 0.55; voxel centres at x = -1.5 + 0.1 i.  The thickness
+        # field is 0 in the outer interior layer (x = 0.5), as the error-peak
+        # seeds see it, and 1.1 one voxel deeper.
+        size, dx, half_width = 31, 0.1, 0.55
+        origin = np.full(3, -1.55, dtype=np.float32)
+        x = origin[0] + (np.arange(size, dtype=np.float32) + 0.5) * dx
+        sdf = np.broadcast_to(
+            (np.abs(x) - half_width)[None, None, :], (size, size, size)).copy()
+        thickness = np.where(sdf < -dx, 2.0 * half_width, 0.0).astype(np.float32)
+        worker = _worker(
+            sdf, origin=origin, dx=dx, thickness_np=thickness,
+            primitive_shape="ellipsoid", num_ellipsoids=1, max_ellipsoids=3)
+        region = {
+            "seed_world": np.array([0.5, 0.0, 0.0], dtype=np.float32),
+            "seed_depth": 0.05,
+            "seed_thickness": 0.0,
+            "severity": 3.0,
+        }
+
+        centers, radii, _rotations, sites = worker._spawn_in_regions(
+            [region], budget=1)
+
+        # 60 % of the 1.1 feature thickness as diameter, not the 0.25-voxel
+        # minimum the zero thickness at the seed voxel used to give.
+        expected_radius = 0.5 * 0.60 * 2.0 * half_width
+        np.testing.assert_allclose(radii[0], expected_radius, atol=1.0e-6)
+        # Moved along -x until it touches the surface from inside.
+        np.testing.assert_allclose(
+            centers[0], [half_width - expected_radius, 0.0, 0.0], atol=1.0e-5)
+        np.testing.assert_allclose(sites[0][0], centers[0])
+
     def test_boxy_sq_coverage_includes_corner_missed_by_ellipsoid_proxy(self) -> None:
         dx = 0.2
         origin = np.full(3, -1.1, dtype=np.float32)
