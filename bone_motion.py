@@ -48,6 +48,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+import os
+
 import numpy as np
 import warp as wp
 
@@ -402,6 +404,59 @@ def zone_fit_kwargs(kwargs: dict, data: "RigMotionData | None", global_voxel: fl
     return kwargs
 
 
+KNN_K = 20
+_vec_knn_f = wp.types.vector(length=KNN_K, dtype=wp.float32)
+_vec_knn_i = wp.types.vector(length=KNN_K, dtype=wp.int32)
+
+
+@wp.kernel
+def _knn_kernel(points: wp.array(dtype=wp.vec3), verts: wp.array(dtype=wp.vec3), num_verts: int,
+                out: wp.array(dtype=wp.int32)):
+    """The KNN_K vertices nearest to every point (brute force, insertion into a sorted list)."""
+    i = wp.tid()
+    p = points[i]
+    best_d = _vec_knn_f()
+    best_i = _vec_knn_i()
+    for j in range(KNN_K):
+        best_d[j] = 3.0e38
+        best_i[j] = -1
+    for v in range(num_verts):
+        d = wp.length_sq(verts[v] - p)
+        if d < best_d[KNN_K - 1]:
+            j = KNN_K - 1
+            while j > 0 and best_d[j - 1] > d:
+                best_d[j] = best_d[j - 1]
+                best_i[j] = best_i[j - 1]
+                j = j - 1
+            best_d[j] = d
+            best_i[j] = v
+    for j in range(KNN_K):
+        out[i * KNN_K + j] = best_i[j]
+
+
+def _knn_gpu(data: RigMotionData, centers: np.ndarray, k: int):
+    """(n, k) indices of the k nearest rest-pose vertices per centre, or None without CUDA."""
+    if not wp.is_cuda_available() or os.environ.get("DPC_KNN_GPU", "1") == "0":
+        return None
+    device = wp.get_device()
+    if not device.is_cuda:
+        device = wp.get_device("cuda:0")
+    cache = getattr(data, "_knn_verts", None)
+    if cache is None:
+        cache = wp.array(np.ascontiguousarray(data.vertices, np.float32), dtype=wp.vec3, device=device)
+        try:
+            object.__setattr__(data, "_knn_verts", cache)
+        except (AttributeError, TypeError):
+            return None
+    pts = wp.array(np.ascontiguousarray(centers, np.float32).reshape(-1, 3), dtype=wp.vec3, device=device)
+    out = wp.empty(len(centers) * KNN_K, dtype=wp.int32, device=device)
+    wp.launch(_knn_kernel, dim=len(centers), inputs=[pts, cache, int(cache.shape[0]), out], device=device)
+    near = out.numpy().reshape(len(centers), KNN_K).astype(np.int64)
+    if (near < 0).any():
+        return None
+    return near[:, :k]
+
+
 def attachments_for_centers(data: RigMotionData, centers: np.ndarray,
                             k_nearest: int = 20) -> tuple[np.ndarray, np.ndarray]:
     """Attachment bones/weights exactly as ``BoneEllipsoidMapper`` assigns them.
@@ -418,12 +473,19 @@ def attachments_for_centers(data: RigMotionData, centers: np.ndarray,
     verts = data.vertices.astype(np.float64)
     k = min(int(k_nearest), len(verts))
     bones = data.num_bones
+    gpu_near = _knn_gpu(data, c, k) if (k == KNN_K and k < len(verts)) else None
     for start in range(0, n, 64):
         cc = c[start:start + 64]
-        d = np.linalg.norm(verts[None, :, :] - cc[:, None, :], axis=2)
-        near = (np.argpartition(d, k - 1, axis=1)[:, :k] if k < len(verts)
-                else np.broadcast_to(np.arange(len(verts)), (len(cc), len(verts))))
-        inv = 1.0 / np.maximum(np.take_along_axis(d, near, axis=1), 1.0e-8)
+        if gpu_near is not None:
+            # k nearest vertices found on the GPU (float32 search); distances of
+            # the chosen vertices in float64 as in the brute-force search below
+            near = gpu_near[start:start + 64]
+            inv = 1.0 / np.maximum(np.linalg.norm(verts[near] - cc[:, None, :], axis=2), 1.0e-8)
+        else:
+            d = np.linalg.norm(verts[None, :, :] - cc[:, None, :], axis=2)
+            near = (np.argpartition(d, k - 1, axis=1)[:, :k] if k < len(verts)
+                    else np.broadcast_to(np.arange(len(verts)), (len(cc), len(verts))))
+            inv = 1.0 / np.maximum(np.take_along_axis(d, near, axis=1), 1.0e-8)
         sj = data.skin_joints[near]                      # (m, k, 4)
         sw = data.skin_weights[near].astype(np.float64)  # (m, k, 4)
         scores = np.zeros((len(cc), bones))
@@ -753,7 +815,7 @@ def _surface_penalty_kernel(
     planes: wp.array(dtype=wp.vec4),
     tol: float,
     band: float,
-    coeff: float,
+    coeff_arr: wp.array(dtype=wp.float32),
     loss: wp.array(dtype=wp.float32),
 ):
     # One thread per (primitive, probe, test pose): squared poke-out / retreat
@@ -769,7 +831,7 @@ def _surface_penalty_kernel(
     probe = i * num_dirs + k
     s = _plane_distance(planes[probe * num_poses + p], y)
     e = _surface_excess(s, _plane_distance(base_planes[probe], x), tol, band)
-    wp.atomic_add(loss, 0, coeff * (e[0] * e[0] + e[1] * e[1]))
+    wp.atomic_add(loss, 0, coeff_arr[0] * (e[0] * e[0] + e[1] * e[1]))
 
 
 @wp.kernel
@@ -903,6 +965,10 @@ class BoneMotionField:
         self._since_attach = 0
         self._points = self._skin_j = self._skin_w = None
         self._att_j = self._att_w = None
+        # Coefficient of the surface penalty on the device; with external_coeff
+        # the optimizer sets it (set_penalty_coeff) outside a captured CUDA graph.
+        self._coeff = None
+        self.external_coeff = False
         self.attachment_joints = None
         self.attachment_weights = None
 
@@ -931,8 +997,16 @@ class BoneMotionField:
     def set_attachments(self, centers_np: np.ndarray):
         joints, weights = attachments_for_centers(self.data, centers_np)
         self.attachment_joints, self.attachment_weights = joints, weights
-        self._att_j = wp.array(joints.reshape(-1), dtype=wp.int32, device=self.device)
-        self._att_w = wp.array(weights.reshape(-1), dtype=wp.float32, device=self.device)
+        flat_j = np.ascontiguousarray(joints.reshape(-1), dtype=np.int32)
+        flat_w = np.ascontiguousarray(weights.reshape(-1), dtype=np.float32)
+        # Overwrite in place when the size is unchanged, so arrays captured in
+        # a CUDA graph by the optimizer stay valid.
+        if self._att_j is not None and int(self._att_j.shape[0]) == flat_j.size:
+            self._att_j.assign(flat_j)
+            self._att_w.assign(flat_w)
+        else:
+            self._att_j = wp.array(flat_j, dtype=wp.int32, device=self.device)
+            self._att_w = wp.array(flat_w, dtype=wp.float32, device=self.device)
         self._since_attach = 0
 
     def refresh(self, centers, radii, rot_flat, eps, bend, count: int, *, force: bool = False):
@@ -976,6 +1050,13 @@ class BoneMotionField:
                           self._v_weights, self._points, self._skin_j, self._skin_w],
                   device=self.device)
 
+    def set_penalty_coeff(self, weight: float, count: int, dx: float) -> None:
+        """Write the penalty coefficient for ``count`` primitives (see ``launch_penalty``)."""
+        if self._coeff is None:
+            self._coeff = wp.zeros(1, dtype=wp.float32, device=self.device)
+        n = int(count) * self.num_dirs * self.data.num_poses
+        self._coeff.fill_(float(weight) / (float(max(n, 1)) * max(float(dx), 1.0e-12)))
+
     def launch_penalty(self, centers, radii, rot_flat, eps, bend, loss, *,
                        offset: int, count: int, weight: float, tol: float, dx: float):
         """Add the drift penalty of primitives ``[offset, offset+count)``."""
@@ -989,12 +1070,16 @@ class BoneMotionField:
         if self.measure == MEASURE_SURFACE:
             if self._planes is None:
                 return
+            if self._coeff is None:
+                self._coeff = wp.zeros(1, dtype=wp.float32, device=self.device)
+            if not self.external_coeff:
+                self._coeff.fill_(coeff)
             wp.launch(_surface_penalty_kernel, dim=n,
                       inputs=[centers, radii, rot_flat, eps, bend, use_eps, use_bend, capsule,
                               self._dirs, self.num_dirs, poses, self.data.num_bones, int(offset),
                               self._att_j, self._att_w, self._mats, self._quats,
                               self._base_planes, self._planes, float(tol),
-                              float(self.visible_band), coeff, loss],
+                              float(self.visible_band), self._coeff, loss],
                       device=self.device)
             return
         wp.launch(_motion_penalty_kernel, dim=n,

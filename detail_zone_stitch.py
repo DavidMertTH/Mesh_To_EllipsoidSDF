@@ -444,10 +444,9 @@ def _solve_batched(torch, c, r, q, e, b, problems, dx, steps, device, stop, prog
         return
     for p, on in ((tc, optimize_centers), (tr, optimize_radii), (tq, optimize_rotations)):
         p.requires_grad_(bool(on))
-    optimizer = torch.optim.Adam(groups)
+    optimizer = torch.optim.Adam(groups, capturable=str(device).startswith("cuda"))
     log_trust = float(np.log(RADIUS_TRUST))
     total = max(1, g * int(steps))
-    done = 0
     rows = None
     if boundary is not None:
         # outside primitives of every seam, flattened; each seam keeps its own
@@ -461,9 +460,7 @@ def _solve_batched(torch, c, r, q, e, b, problems, dx, steps, device, stop, prog
             seam_of = torch.tensor(flat // n_max, device=device)
             per_seam = torch.tensor(np.maximum(sel.sum(axis=1), 1) * len(boundary["dirs"]),
                                     dtype=tT.dtype, device=device)
-    for _step in range(int(steps)):
-        if stop():
-            break
+    def step_fn():
         dist = _distances_batched(torch, tP, tc, tr, tq, te, tb)
         dist = torch.where(nmask, dist, torch.full_like(dist, 1e3))
         d = torch.minimum(dist.min(dim=2).values, d_ctx)
@@ -489,9 +486,12 @@ def _solve_batched(torch, c, r, q, e, b, problems, dx, steps, device, stop, prog
             tc.copy_(c0 + delta * torch.clamp(CENTER_TRUST_VOX * dx / length, max=1.0))
             tr.copy_(torch.minimum(torch.maximum(tr, r0 - log_trust), r0 + log_trust))
             _cap_elongation(torch, tr, log_cap)
-        done += g
-        if progress is not None and (_step + 1) % 25 == 0:
-            progress(done, total)
+
+    def on_step(k):
+        if progress is not None and (k + 1) % 25 == 0:
+            progress(g * (k + 1), total)
+
+    _run_steps(torch, step_fn, steps, device, stop, on_step)
     cc = tc.detach().cpu().numpy()
     rr = tr.detach().exp().cpu().numpy()
     qq = tq.detach()
@@ -518,7 +518,12 @@ def solve(params, problems: Sequence[SeamProblem], dx: float, *, steps: int = 30
     (see :func:`_intrusion_setup`) keeps outside primitives (forearm) out of
     the zone cores (hand) like the main and zone fits.
     """
+    import time as _time
+    _t0 = _time.perf_counter()
     import torch
+    if __import__("os").environ.get("DPC_ZONE_TIMING") == "1":
+        torch.zeros(1, device=device if torch.cuda.is_available() else "cpu").sum().item()
+        print(f"[DetailZones][t] seam solve: torch ready after {_time.perf_counter() - _t0:.1f} s", flush=True)
     c, r, q, shape = params
     c = np.array(c, np.float32, copy=True)
     r = np.array(np.abs(r), np.float32, copy=True)
@@ -556,6 +561,53 @@ def solve(params, problems: Sequence[SeamProblem], dx: float, *, steps: int = 30
     return c, r, q, out_shape
 
 
+GRAPH_WARMUP = 3
+
+
+def _run_steps(torch, step_fn, steps: int, device: str, stop, on_step) -> None:
+    """Run ``step_fn`` (forward, backward, Adam step, projection) ``steps`` times.
+
+    The seam problems are small, so an eager step is bound by the per-operation
+    overhead of autograd, not by the GPU.  On CUDA the step is therefore
+    recorded once as a CUDA graph, after a few eager warm-up steps on a side
+    stream (PyTorch's whole-network capture recipe), and replayed for the
+    remaining steps: the same operations on the same tensors, so the result
+    matches the eager loop up to floating-point reordering.  Set
+    ``DPC_SEAM_GRAPH=0`` for the eager loop.
+    """
+    import os
+    steps = int(steps)
+    use_graph = (str(device).startswith("cuda") and torch.cuda.is_available()
+                 and os.environ.get("DPC_SEAM_GRAPH", "1") != "0"
+                 and steps > GRAPH_WARMUP + 1)
+    k = 0
+    if not use_graph:
+        while k < steps and not stop():
+            step_fn()
+            on_step(k)
+            k += 1
+        return
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        while k < GRAPH_WARMUP and not stop():
+            step_fn()
+            on_step(k)
+            k += 1
+    torch.cuda.current_stream().wait_stream(side)
+    if k < GRAPH_WARMUP:
+        return
+    graph = torch.cuda.CUDAGraph()
+    # thread-local capture: CUDA calls of other threads (GUI, Warp) stay allowed
+    with torch.cuda.graph(graph, capture_error_mode="thread_local"):
+        step_fn()                     # records only; every step below is a replay
+    while k < steps and not stop():
+        graph.replay()
+        on_step(k)
+        k += 1
+    torch.cuda.synchronize()
+
+
 def _solve_one(torch, c, r, q, e, b, problem, dx, steps, device, stop, progress,
                outside_weight, miss_weight, flags, elongation_max_ratio=0.0, boundary=None):
     """One seam's Adam loop; writes its primitives (and mirror copies) in place."""
@@ -587,7 +639,7 @@ def _solve_one(torch, c, r, q, e, b, problem, dx, steps, device, stop, progress,
         return
     for p, on in ((tc, optimize_centers), (tr, optimize_radii), (tq, optimize_rotations)):
         p.requires_grad_(bool(on))
-    optimizer = torch.optim.Adam(groups)
+    optimizer = torch.optim.Adam(groups, capturable=str(device).startswith("cuda"))
     log_trust = float(np.log(RADIUS_TRUST))
     rows = None
     if boundary is not None:
@@ -595,9 +647,8 @@ def _solve_one(torch, c, r, q, e, b, problem, dx, steps, device, stop, progress,
         if outside.any():
             rows = torch.tensor(np.flatnonzero(outside), device=device)
             norm = float(outside.sum() * len(boundary["dirs"]))
-    for _step in range(int(steps)):
-        if stop():
-            break
+
+    def step_fn():
         d = torch.minimum(_distances(torch, P, tc, tr, tq, te, tb).min(dim=1).values, d_ctx)
         res = d - T
         fit = (weight * torch.nn.functional.huber_loss(
@@ -618,8 +669,12 @@ def _solve_one(torch, c, r, q, e, b, problem, dx, steps, device, stop, progress,
             tc.copy_(c0 + delta * torch.clamp(CENTER_TRUST_VOX * dx / length, max=1.0))
             tr.copy_(torch.minimum(torch.maximum(tr, r0 - log_trust), r0 + log_trust))
             _cap_elongation(torch, tr, log_cap)
-        if progress is not None and (_step + 1) % 25 == 0:
-            progress(_step + 1)
+
+    def on_step(k):
+        if progress is not None and (k + 1) % 25 == 0:
+            progress(k + 1)
+
+    _run_steps(torch, step_fn, steps, device, stop, on_step)
     c[t] = tc.detach().cpu().numpy()
     r[t] = tr.detach().exp().cpu().numpy()
     quat = tq.detach()

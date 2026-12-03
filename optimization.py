@@ -16,6 +16,7 @@ MINI-BATCH + CONSERVATIVE POPULATION MANAGEMENT:
 """
 
 import contextlib
+import os
 
 import warp as wp
 import warp.optim
@@ -354,6 +355,35 @@ def _normal_loss_kernel_batch(
             wp.atomic_add(
                 loss, 0,
                 weight * (1.0 - cosine) / float(batch_size),
+            )
+
+
+@wp.kernel
+def _normal_loss_kernel_batch_w(
+    pred_normals: wp.array(dtype=wp.vec3),
+    target_normals: wp.array(dtype=wp.vec3),
+    sdf_target: wp.array(dtype=wp.float32),
+    indices: wp.array(dtype=wp.int32),
+    loss: wp.array(dtype=wp.float32),
+    batch_size: int,
+    weight_arr: wp.array(dtype=wp.float32),
+    band: float,
+):
+    """``_normal_loss_kernel_batch`` with the weight read from ``weight_arr[0]``
+    (set outside a captured CUDA graph, so its ramp needs no new graph)."""
+    bid = wp.tid()
+    tid = indices[bid]
+    if wp.abs(sdf_target[tid]) <= band:
+        pn = pred_normals[bid]
+        tn = target_normals[tid]
+        plen = wp.length(pn)
+        tlen = wp.length(tn)
+        if plen > float(1.0e-8) and tlen > float(1.0e-8):
+            cosine = wp.clamp(
+                wp.dot(pn / plen, tn / tlen), -1.0, 1.0)
+            wp.atomic_add(
+                loss, 0,
+                weight_arr[0] * (1.0 - cosine) / float(batch_size),
             )
 
 
@@ -2307,6 +2337,69 @@ def _population_adam_step_f32(
 
 
 @wp.kernel
+def _population_adam_step_vec3_lr(
+    param: wp.array(dtype=wp.vec3),
+    grad: wp.array(dtype=wp.vec3),
+    first: wp.array(dtype=wp.vec3),
+    second: wp.array(dtype=wp.vec3),
+    age: wp.array(dtype=wp.int32),
+    lr_arr: wp.array(dtype=wp.float32),
+    lr_index: int,
+    beta1: float,
+    beta2: float,
+    epsilon: float,
+):
+    """``_population_adam_step_vec3`` with the learning rate read from the device."""
+    i = wp.tid()
+    lr = lr_arr[lr_index]
+    g = grad[i]
+    m = beta1 * first[i] + (1.0 - beta1) * g
+    v = beta2 * second[i] + (1.0 - beta2) * wp.cw_mul(g, g)
+    t = age[i] + 1
+    corr1 = 1.0 - wp.pow(beta1, float(t))
+    corr2 = 1.0 - wp.pow(beta2, float(t))
+    mhat = m / corr1
+    vhat = v / corr2
+    denom = wp.vec3(
+        wp.sqrt(vhat[0]) + epsilon,
+        wp.sqrt(vhat[1]) + epsilon,
+        wp.sqrt(vhat[2]) + epsilon,
+    )
+    param[i] = param[i] - lr * wp.cw_div(mhat, denom)
+    first[i] = m
+    second[i] = v
+    age[i] = t
+
+
+@wp.kernel
+def _population_adam_step_f32_lr(
+    param: wp.array(dtype=wp.float32),
+    grad: wp.array(dtype=wp.float32),
+    first: wp.array(dtype=wp.float32),
+    second: wp.array(dtype=wp.float32),
+    age: wp.array(dtype=wp.int32),
+    lr_arr: wp.array(dtype=wp.float32),
+    lr_index: int,
+    beta1: float,
+    beta2: float,
+    epsilon: float,
+):
+    """``_population_adam_step_f32`` with the learning rate read from the device."""
+    i = wp.tid()
+    lr = lr_arr[lr_index]
+    g = grad[i]
+    m = beta1 * first[i] + (1.0 - beta1) * g
+    v = beta2 * second[i] + (1.0 - beta2) * g * g
+    t = age[i] + 1
+    mhat = m / (1.0 - wp.pow(beta1, float(t)))
+    vhat = v / (1.0 - wp.pow(beta2, float(t)))
+    param[i] = param[i] - lr * mhat / (wp.sqrt(vhat) + epsilon)
+    first[i] = m
+    second[i] = v
+    age[i] = t
+
+
+@wp.kernel
 def _sgd_step_f32_range(
     param: wp.array(dtype=wp.float32),
     grad: wp.array(dtype=wp.float32),
@@ -2594,8 +2687,24 @@ class _PopulationAdam:
             self.second.assign(np.ascontiguousarray(state["second"]))
             self.age.assign(np.ascontiguousarray(state["age"], dtype=np.int32))
 
-    def step(self, gradient) -> None:
+    def step(self, gradient, lr_wp=None, lr_index: int = 0) -> None:
+        """One Adam step; with ``lr_wp`` the learning rate is read from
+        ``lr_wp[lr_index]`` on the device (CUDA-graph replay), else ``self.lr``."""
         grad = gradient[0] if isinstance(gradient, (list, tuple)) else gradient
+        if lr_wp is not None:
+            kernel = (_population_adam_step_vec3_lr
+                      if self.param.dtype == wp.vec3 else _population_adam_step_f32_lr)
+            wp.launch(
+                kernel,
+                dim=len(self.param),
+                inputs=[
+                    self.param, grad, self.first, self.second, self.age,
+                    lr_wp, int(lr_index), float(self.beta1), float(self.beta2),
+                    float(self.epsilon),
+                ],
+                device=self.param.device,
+            )
+            return
         kernel = (_population_adam_step_vec3
                   if self.param.dtype == wp.vec3 else _population_adam_step_f32)
         wp.launch(
@@ -2796,6 +2905,66 @@ class BandSampler:
         batch = np.concatenate(parts) if len(parts) > 1 else parts[0]
         return np.ascontiguousarray(batch.astype(np.int32))
 
+    def next_batches(self, k: int) -> np.ndarray:
+        """``k`` batches at once, (k, batch_size) int32: the same i.i.d. draws as
+        ``k`` calls of :meth:`next_batch` (same parts in the same order per row)."""
+        k = int(k)
+        parts = []
+        if self.n_surf > 0:
+            if self._band_cdf is None:
+                parts.append(self._rng.choice(
+                    self._band, size=(k, self.n_surf), replace=True))
+            else:
+                positions = np.searchsorted(
+                    self._band_cdf,
+                    self._rng.random(k * self.n_surf),
+                    side="right",
+                )
+                positions = np.minimum(positions, self._band.size - 1)
+                parts.append(self._band[positions].reshape(k, self.n_surf))
+        if self.n_rest > 0:
+            parts.append(self._rng.choice(
+                self._all, size=(k, self.n_rest), replace=True))
+        if self.n_far > 0:
+            parts.append(self._rng.choice(
+                self._far_field, size=(k, self.n_far), replace=True))
+        batch = np.concatenate(parts, axis=1) if len(parts) > 1 else parts[0]
+        return np.ascontiguousarray(batch.astype(np.int32))
+
+
+class _DeviceBatchPool:
+    """Mini-batch indices drawn ``chunk`` steps ahead and uploaded in one copy.
+
+    Per step only a device-to-device copy into the kernels' index buffer is
+    issued, so the loop does no host sampling and no host-to-device transfer
+    on most steps.  Falls back to ``next_batch`` for samplers without
+    ``next_batches``.
+    """
+
+    def __init__(self, sampler, device, chunk: int = 64):
+        self.sampler = sampler
+        self.device = device
+        self.chunk = max(1, int(chunk))
+        self.batch_size = int(sampler.batch_size)
+        self._buf = None
+        self._next = self.chunk
+        self._batched = hasattr(sampler, "next_batches")
+
+    def fill(self, dest) -> None:
+        if not self._batched or int(dest.shape[0]) != self.batch_size:
+            dest.assign(self.sampler.next_batch())
+            return
+        if self._next >= self.chunk:
+            host = self.sampler.next_batches(self.chunk).reshape(-1)
+            if self._buf is None:
+                self._buf = wp.array(host, dtype=wp.int32, device=self.device)
+            else:
+                self._buf.assign(host)
+            self._next = 0
+        wp.copy(dest, self._buf, dest_offset=0,
+                src_offset=self._next * self.batch_size, count=self.batch_size)
+        self._next += 1
+
 
 # ── Quaternion helper (numpy) ─────────────────────────────────────────────────
 
@@ -2908,6 +3077,125 @@ def _mirror_quats_mean(q: np.ndarray, axis: int) -> np.ndarray:
     return (s / np.maximum(nrm, 1e-12)).astype(np.float32)
 
 
+@wp.kernel
+def _project_symmetry_kernel(
+    centers: wp.array(dtype=wp.vec3),
+    radii: wp.array(dtype=wp.vec3),
+    quats: wp.array(dtype=wp.float32),
+    eps: wp.array(dtype=wp.float32),
+    bend: wp.array(dtype=wp.float32),
+    axis: int,
+    plane: float,
+    n_op: int,
+    n_so: int,
+    has_eps: int,
+    has_bend: int,
+):
+    """GPU version of ``_project_symmetry_inplace`` (same formulas, no host round trip).
+
+    Rows ``[0, n_op)`` are on the plane: centre pinned to the plane, rotation
+    replaced by the nlerp of q and mirror(q), bend component along the axis
+    zeroed (axis 0 or 1).  Row ``n_op + k`` (source) is copied mirrored into row
+    ``n_op + n_so + k``.  Every thread writes only its own on-plane row or its
+    own mirror row, and source rows are only read, so there are no races.
+    """
+    i = wp.tid()
+    s0 = 1.0
+    s1 = -1.0
+    s2 = -1.0
+    if axis == 1:
+        s0 = -1.0
+        s1 = 1.0
+    if axis == 2:
+        s0 = -1.0
+        s1 = -1.0
+        s2 = 1.0
+    if i < n_op:
+        c = centers[i]
+        cx = c[0]
+        cy = c[1]
+        cz = c[2]
+        if axis == 0:
+            cx = plane
+        if axis == 1:
+            cy = plane
+        if axis == 2:
+            cz = plane
+        centers[i] = wp.vec3(cx, cy, cz)
+        q0 = quats[4 * i + 0]
+        q1 = quats[4 * i + 1]
+        q2 = quats[4 * i + 2]
+        q3 = quats[4 * i + 3]
+        m0 = s0 * q0
+        m1 = s1 * q1
+        m2 = s2 * q2
+        m3 = q3
+        if q0 * m0 + q1 * m1 + q2 * m2 + q3 * m3 < 0.0:
+            m0 = -m0
+            m1 = -m1
+            m2 = -m2
+            m3 = -m3
+        a0 = q0 + m0
+        a1 = q1 + m1
+        a2 = q2 + m2
+        a3 = q3 + m3
+        nrm = wp.sqrt(a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3)
+        if nrm < 1.0e-9:
+            a0 = m0
+            a1 = m1
+            a2 = m2
+            a3 = m3
+            nrm = wp.sqrt(a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3)
+        inv = 1.0 / wp.max(nrm, 1.0e-12)
+        quats[4 * i + 0] = a0 * inv
+        quats[4 * i + 1] = a1 * inv
+        quats[4 * i + 2] = a2 * inv
+        quats[4 * i + 3] = a3 * inv
+        if has_bend != 0 and axis < 2:
+            bend[2 * i + axis] = 0.0
+    elif i < n_op + n_so:
+        m = i + n_so
+        c = centers[i]
+        cx = c[0]
+        cy = c[1]
+        cz = c[2]
+        if axis == 0:
+            cx = 2.0 * plane - cx
+        if axis == 1:
+            cy = 2.0 * plane - cy
+        if axis == 2:
+            cz = 2.0 * plane - cz
+        centers[m] = wp.vec3(cx, cy, cz)
+        radii[m] = radii[i]
+        quats[4 * m + 0] = s0 * quats[4 * i + 0]
+        quats[4 * m + 1] = s1 * quats[4 * i + 1]
+        quats[4 * m + 2] = s2 * quats[4 * i + 2]
+        quats[4 * m + 3] = quats[4 * i + 3]
+        if has_eps != 0:
+            eps[2 * m + 0] = eps[2 * i + 0]
+            eps[2 * m + 1] = eps[2 * i + 1]
+        if has_bend != 0:
+            b0 = bend[2 * i + 0]
+            b1 = bend[2 * i + 1]
+            if axis == 0:
+                b0 = -b0
+            if axis == 1:
+                b1 = -b1
+            bend[2 * m + 0] = b0
+            bend[2 * m + 1] = b1
+
+
+def _graph_signature(*arrays) -> tuple:
+    """Device pointers and sizes of the buffers a captured step reads and writes."""
+    return tuple((0, 0) if a is None else (int(a.ptr or 0), int(a.size)) for a in arrays)
+
+
+def _motion_field_arrays(field) -> tuple:
+    if field is None:
+        return ()
+    return tuple(getattr(field, name, None) for name in ("_att_j", "_att_w", "_planes", "_base_planes"))
+
+
 # ── Worker ────────────────────────────────────────────────────────────────────
 
 class OptimizationWorker(QtCore.QThread):
@@ -2954,6 +3242,9 @@ class OptimizationWorker(QtCore.QThread):
     failed           = QtCore.Signal(str)
 
     DEFAULT_BATCH_FRACTION = 0.125
+    # Symmetry projection on the GPU (no host round trip per step); False = previous numpy path.
+    GPU_SYMMETRY = os.environ.get("DPC_GPU_SYMMETRY", "1") != "0"
+    _sym_dummy: dict = {}
 
     def __init__(
         self,
@@ -4038,7 +4329,9 @@ class OptimizationWorker(QtCore.QThread):
         subject = self._zone_subject_wp
         use_subject = int(subject is not None and int(subject.shape[0]) >= int(offset) + int(count))
         if subject is None or not use_subject:
-            subject = wp.zeros(1, dtype=wp.int32, device=device)
+            subject = getattr(self, "_zone_subject_dummy", None)
+            if subject is None:
+                subject = self._zone_subject_dummy = wp.zeros(1, dtype=wp.int32, device=device)
         wp.launch(
             _zone_intrusion_kernel,
             dim=int(count) * num_dirs * boxes,
@@ -4047,6 +4340,20 @@ class OptimizationWorker(QtCore.QThread):
                     rot, trans, lo, hi, allow, subject, use_subject, float(coeff), loss],
             device=device,
         )
+
+    def _graph_steps_enabled(self, device) -> bool:
+        """Replay unchanged optimizer steps as CUDA graphs (``DPC_GRAPH_STEPS``).
+
+        Default: on in processes without a GUI (zone workers, offscreen and
+        batch runs), off in the interactive app, where the viewer may launch
+        Warp kernels on the same stream while a step is being recorded.
+        """
+        flag = os.environ.get("DPC_GRAPH_STEPS")
+        if flag is not None:
+            on = flag != "0"
+        else:
+            on = os.environ.get("QT_QPA_PLATFORM") == "offscreen"
+        return bool(on and wp.get_device(device).is_cuda and not self._parameterized)
 
     def _bone_motion_refresh(self, field, centers, radii, rot_flat, eps, bend,
                              count, *, force=False):
@@ -5281,6 +5588,20 @@ class OptimizationWorker(QtCore.QThread):
         a, p = self._sym_axis, self._sym_plane
         n_op, n_so = self._sym_n_op, self._sym_n_so
         if a is None or (n_op == 0 and n_so == 0):
+            return
+        if self.GPU_SYMMETRY:
+            device = pred_centers.device
+            dummy = self._sym_dummy.get(str(device))
+            if dummy is None:
+                dummy = wp.zeros(2, dtype=wp.float32, device=device)
+                self._sym_dummy[str(device)] = dummy
+            wp.launch(_project_symmetry_kernel, dim=int(n_op) + int(n_so),
+                      inputs=[pred_centers, pred_radii, pred_rot_flat,
+                              pred_eps if pred_eps is not None else dummy,
+                              pred_bend if pred_bend is not None else dummy,
+                              int(a), float(p), int(n_op), int(n_so),
+                              int(pred_eps is not None), int(pred_bend is not None)],
+                      device=device)
             return
         c = pred_centers.numpy()
         r = pred_radii.numpy()
@@ -11325,6 +11646,16 @@ class OptimizationWorker(QtCore.QThread):
             thickness_sampling_power=residual_sampling_power,
             coarse_mask=sample_targets.coarse_mask if use_sample_targets else None,
         )
+        batch_pool = _DeviceBatchPool(sampler, device)
+        graph_steps = self._graph_steps_enabled(device)
+        graph_cache: dict = {}
+        graph_prev_key = None
+        post_cache: dict = {}
+        post_prev_key = None
+        lr_host = np.zeros(5, dtype=np.float32)
+        lr_wp = wp.zeros(5, dtype=wp.float32, device=device) if graph_steps else None
+        normal_weight_wp = wp.zeros(1, dtype=wp.float32, device=device) if graph_steps else None
+        graph_stats = [0, 0, 0]          # replayed, captured, eager
         validation_sample = self._build_validation_sample()
         # Checkpoint selection and early-stop patience are separate concerns:
         # the former spans the whole run, while the latter begins only after
@@ -11573,6 +11904,8 @@ class OptimizationWorker(QtCore.QThread):
                     step, pred_centers, pred_radii, pred_rot_flat,
                     pred_eps, pred_bend)
             if result is not None:
+                graph_cache.clear()
+                post_cache.clear()
                 last_discontinuity_step = int(step)
                 validation_patience.reset()
                 old_num_e = int(num_e)
@@ -11771,7 +12104,7 @@ class OptimizationWorker(QtCore.QThread):
                 motion_field, fit_centers, pred_radii, fit_rot_flat,
                 pred_eps, pred_bend, num_e, force=motion_force)
             motion_force = False
-            wp_indices.assign(sampler.next_batch())
+            batch_pool.fill(wp_indices)
             normal_weight = self._normal_weight_at(step, dx=float(dx))
             report_due = (step % self._report_every == 0)
             validation_due = (
@@ -11781,423 +12114,525 @@ class OptimizationWorker(QtCore.QThread):
             # so the final frame reports the same objective as the curve.
             report_loss_due = report_due or validation_due
 
-            tape = wp.Tape()
-            with tape:
-                # Derive world radii from the trainable log-radii (gradient flows
-                # back to log-space).
-                wp.launch(_exp_radii_kernel, dim=num_e,
-                          inputs=[pred_log_radii, pred_radii], device=device)
-                self._decode_shape_parameters(
-                    pred_eps_raw, pred_eps, pred_bend_raw, pred_bend,
-                    pred_radii, num_e)
-                _refresh_parameter_world()
-                # Soft-min union only during the densification phase (dense
-                # gradients → faster, more complete coverage); switch to the
-                # exact HARD min for the refinement phase so the final fit has no
-                # soft-union bias (train-soft / eval-hard mismatch).
-                use_soft = (self._soft_union
-                            and (not use_sample_targets or self._superquadric)
-                            and step < self._densify_until_frac * self._num_steps)
-                fast_sq = (self._superquadric and self._sq_fast_union
-                           and not use_soft)
-                sq_union = None
-                if not fast_sq:
-                    min_d_cache.zero_()
-                if use_soft:
-                    soft_s_cache.zero_()
-                    if self._isotropic:
-                        wp.launch(
-                            _sphere_softmin_kernel_batch,
-                            dim=bs,
-                            inputs=[fit_centers, pred_radii,
-                                    min_d_cache, soft_s_cache, num_e, wp_origin,
-                                    float(dx), nx, ny, nz, wp_indices, sdf_pred,
-                                    float(self._soft_k(step))],
-                            device=device,
-                        )
-                    elif self._superquadric:
-                        if use_sample_targets:
-                            wp.launch(
-                                (_superquadric_softmin_kernel_points if self._bent
-                                 else _plain_superquadric_softmin_kernel_points),
-                                dim=bs,
-                                inputs=[fit_centers, pred_radii, fit_rot_flat,
-                                        pred_eps]
-                                       + ([pred_bend] if self._bent else [])
-                                       + [min_d_cache, soft_s_cache, num_e,
-                                          uploaded_samples.points, wp_indices,
-                                          sdf_pred, float(self._soft_k(step))],
-                                device=device,
-                            )
+            # CUDA graph of forward + backward (see _graph_steps_enabled): a step
+            # whose kernels, sizes, scalar weights and buffers equal those of the
+            # previous step is recorded once and then replayed.  Report steps and
+            # steps inside a weight ramp run eagerly as before.
+            graph_key = None
+            motion_weight_now = float(self._bone_motion_weight_at(step))
+            if graph_steps:
+                normal_weight_wp.fill_(float(normal_weight))
+                if motion_field is not None:
+                    motion_field.external_coeff = True
+                    motion_field.set_penalty_coeff(motion_weight_now, num_e, float(self._dx))
+            if graph_steps and not report_loss_due:
+                soft_now = bool(self._soft_union
+                                and (not use_sample_targets or self._superquadric)
+                                and step < self._densify_until_frac * self._num_steps)
+                graph_key = (
+                    int(num_e), int(bs), soft_now,
+                    float(self._soft_k(step)) if soft_now else 0.0,
+                    bool(normal_weight > 0.0),
+                    bool(motion_weight_now > 0.0),
+                    bool(self._eps_is_trainable(step)), bool(self._bend_is_trainable(step)),
+                    _graph_signature(
+                        pred_centers, pred_radii, pred_log_radii, pred_rot_flat,
+                        pred_eps, pred_eps_raw, pred_bend, pred_bend_raw,
+                        fit_centers, fit_rot_flat, sdf_pred, pred_normals, loss,
+                        wp_indices, min_d_cache, soft_s_cache,
+                        *(_motion_field_arrays(motion_field))))
+            cached_graph = graph_cache.get(graph_key) if graph_key is not None else None
+            graph_stats[0 if cached_graph is not None else (1 if graph_key is not None and graph_key == graph_prev_key else 2)] += 1
+            if cached_graph is not None:
+                wp.capture_launch(cached_graph[0])
+                tape = cached_graph[1]
+            else:
+                capture = graph_key is not None and graph_key == graph_prev_key
+                if capture:
+                    wp.capture_begin(device, force_module_load=False)
+                try:
+                    tape = wp.Tape()
+                    with tape:
+                        # Derive world radii from the trainable log-radii (gradient flows
+                        # back to log-space).
+                        wp.launch(_exp_radii_kernel, dim=num_e,
+                                  inputs=[pred_log_radii, pred_radii], device=device)
+                        self._decode_shape_parameters(
+                            pred_eps_raw, pred_eps, pred_bend_raw, pred_bend,
+                            pred_radii, num_e)
+                        _refresh_parameter_world()
+                        # Soft-min union only during the densification phase (dense
+                        # gradients → faster, more complete coverage); switch to the
+                        # exact HARD min for the refinement phase so the final fit has no
+                        # soft-union bias (train-soft / eval-hard mismatch).
+                        use_soft = (self._soft_union
+                                    and (not use_sample_targets or self._superquadric)
+                                    and step < self._densify_until_frac * self._num_steps)
+                        fast_sq = (self._superquadric and self._sq_fast_union
+                                   and not use_soft)
+                        sq_union = None
+                        if not fast_sq:
+                            min_d_cache.zero_()
+                        if use_soft:
+                            soft_s_cache.zero_()
+                            if self._isotropic:
+                                wp.launch(
+                                    _sphere_softmin_kernel_batch,
+                                    dim=bs,
+                                    inputs=[fit_centers, pred_radii,
+                                            min_d_cache, soft_s_cache, num_e, wp_origin,
+                                            float(dx), nx, ny, nz, wp_indices, sdf_pred,
+                                            float(self._soft_k(step))],
+                                    device=device,
+                                )
+                            elif self._superquadric:
+                                if use_sample_targets:
+                                    wp.launch(
+                                        (_superquadric_softmin_kernel_points if self._bent
+                                         else _plain_superquadric_softmin_kernel_points),
+                                        dim=bs,
+                                        inputs=[fit_centers, pred_radii, fit_rot_flat,
+                                                pred_eps]
+                                               + ([pred_bend] if self._bent else [])
+                                               + [min_d_cache, soft_s_cache, num_e,
+                                                  uploaded_samples.points, wp_indices,
+                                                  sdf_pred, float(self._soft_k(step))],
+                                        device=device,
+                                    )
+                                else:
+                                    wp.launch(
+                                        (_superquadric_softmin_kernel_batch if self._bent
+                                         else _plain_superquadric_softmin_kernel_batch),
+                                        dim=bs,
+                                        inputs=[fit_centers, pred_radii, fit_rot_flat,
+                                                pred_eps]
+                                               + ([pred_bend] if self._bent else [])
+                                               + [min_d_cache, soft_s_cache, num_e,
+                                                  wp_origin, float(dx), nx, ny, nz,
+                                                  wp_indices, sdf_pred,
+                                                  float(self._soft_k(step))],
+                                        device=device,
+                                    )
+                            elif self._capsule:
+                                wp.launch(
+                                    _capsule_softmin_kernel_batch,
+                                    dim=bs,
+                                    inputs=[fit_centers, pred_radii, fit_rot_flat,
+                                            min_d_cache, soft_s_cache, num_e, wp_origin,
+                                            float(dx), nx, ny, nz, wp_indices, sdf_pred,
+                                            float(self._soft_k(step))],
+                                    device=device,
+                                )
+                            else:
+                                wp.launch(
+                                    _ellipsoid_softmin_kernel_batch,
+                                    dim=bs,
+                                    inputs=[fit_centers, pred_radii, fit_rot_flat,
+                                            min_d_cache, soft_s_cache, num_e, wp_origin,
+                                            float(dx), nx, ny, nz, wp_indices, sdf_pred,
+                                            float(self._soft_k(step))],
+                                    device=device,
+                                )
+                        elif self._isotropic:
+                            if use_sample_targets:
+                                wp.launch(
+                                    _sphere_sdf_kernel_points,
+                                    dim=bs,
+                                    inputs=[fit_centers, pred_radii,
+                                            min_d_cache, num_e, uploaded_samples.points,
+                                            wp_indices, sdf_pred],
+                                    device=device,
+                                )
+                            else:
+                                wp.launch(
+                                    _sphere_sdf_kernel_batch,
+                                    dim=bs,
+                                    inputs=[fit_centers, pred_radii,
+                                            min_d_cache, num_e, wp_origin, float(dx),
+                                            nx, ny, nz, wp_indices, sdf_pred],
+                                    device=device,
+                                )
+                        elif fast_sq:
+                            sq_union = self._launch_sq_fast_union(
+                                centers=fit_centers, radii=pred_radii,
+                                rotations=fit_rot_flat, eps=pred_eps, bend=pred_bend,
+                                num_e=num_e, count=bs, indices=wp_indices,
+                                out_sdf=sdf_pred,
+                                points=(uploaded_samples.points
+                                        if use_sample_targets else None),
+                                origin=wp_origin, dx=float(dx), nx=nx, ny=ny)
+                        elif self._superquadric:
+                            if use_sample_targets:
+                                wp.launch(
+                                    (_superquadric_sdf_kernel_points if self._bent
+                                     else _plain_superquadric_sdf_kernel_points),
+                                    dim=bs,
+                                    inputs=[fit_centers, pred_radii, fit_rot_flat,
+                                            pred_eps]
+                                           + ([pred_bend] if self._bent else [])
+                                           + [min_d_cache, num_e, uploaded_samples.points,
+                                              wp_indices, sdf_pred],
+                                    device=device,
+                                )
+                            else:
+                                wp.launch(
+                                    (_superquadric_sdf_kernel_batch if self._bent
+                                     else _plain_superquadric_sdf_kernel_batch),
+                                    dim=bs,
+                                    inputs=[fit_centers, pred_radii, fit_rot_flat,
+                                            pred_eps]
+                                           + ([pred_bend] if self._bent else [])
+                                           + [min_d_cache, num_e, wp_origin, float(dx),
+                                              nx, ny, nz, wp_indices, sdf_pred],
+                                    device=device,
+                                )
+                        elif self._capsule:
+                            if use_sample_targets:
+                                wp.launch(
+                                    _capsule_sdf_kernel_points,
+                                    dim=bs,
+                                    inputs=[fit_centers, pred_radii, fit_rot_flat,
+                                            min_d_cache, num_e, uploaded_samples.points,
+                                            wp_indices, sdf_pred],
+                                    device=device,
+                                )
+                            else:
+                                wp.launch(
+                                    _capsule_sdf_kernel_batch,
+                                    dim=bs,
+                                    inputs=[fit_centers, pred_radii, fit_rot_flat,
+                                            min_d_cache, num_e, wp_origin, float(dx),
+                                            nx, ny, nz, wp_indices, sdf_pred],
+                                    device=device,
+                                )
                         else:
+                            if use_sample_targets:
+                                wp.launch(
+                                    _ellipsoid_sdf_kernel_points,
+                                    dim=bs,
+                                    inputs=[fit_centers, pred_radii, fit_rot_flat,
+                                            min_d_cache, num_e, uploaded_samples.points,
+                                            wp_indices, sdf_pred],
+                                    device=device,
+                                )
+                            else:
+                                wp.launch(
+                                    _ellipsoid_sdf_kernel_batch,
+                                    dim=bs,
+                                    inputs=[fit_centers, pred_radii, fit_rot_flat,
+                                            min_d_cache, num_e, wp_origin, float(dx),
+                                            nx, ny, nz, wp_indices, sdf_pred],
+                                    device=device,
+                                )
+                        # Reported steps also need the normals while their weight is
+                        # still warming up (see _fill_report_loss).
+                        if normal_weight > 0.0 or (
+                                report_loss_due and wp_target_normals is not None):
+                            self._launch_predicted_normals(
+                                centers=fit_centers,
+                                radii=pred_radii,
+                                rotations=fit_rot_flat,
+                                eps=pred_eps,
+                                bend=pred_bend,
+                                min_d_cache=min_d_cache,
+                                pred_normals=pred_normals,
+                                num_e=num_e,
+                                indices=wp_indices,
+                                points=(uploaded_samples.points
+                                        if use_sample_targets else None),
+                                origin=wp_origin,
+                                dx=float(dx), nx=nx, ny=ny, nz=nz,
+                                # Warm-up report steps: display only, keep off the tape.
+                                record_tape=normal_weight > 0.0,
+                                union=sq_union,
+                            )
+                        loss.zero_()
+                        wp.launch(
+                            _rmse_loss_kernel_batch,
+                            dim=bs,
+                            inputs=[sdf_pred, sdf_target, wp_indices, loss, bs,
+                                    float(self._miss_penalty_weight),
+                                    float(self._surface_weight), float(self._surface_sigma),
+                                    float(self._outside_penalty_weight),
+                                    uploaded_samples.thickness if use_sample_targets
+                                    else self._wp_thickness,
+                                    float(self._thick_ref),
+                                    float(self._thin_weight_eff), float(self._thin_max_factor),
+                                    float(self._loss_huber_delta)],
+                            device=device,
+                        )
+                        if normal_weight > 0.0:
+                            if graph_steps:
+                                wp.launch(
+                                    _normal_loss_kernel_batch_w,
+                                    dim=bs,
+                                    inputs=[
+                                        pred_normals, wp_target_normals, sdf_target,
+                                        wp_indices, loss, bs, normal_weight_wp,
+                                        float(self._normal_band_vox) * float(dx),
+                                    ],
+                                    device=device,
+                                )
+                            else:
+                                wp.launch(
+                                    _normal_loss_kernel_batch,
+                                    dim=bs,
+                                    inputs=[
+                                        pred_normals, wp_target_normals, sdf_target,
+                                        wp_indices, loss, bs, float(normal_weight),
+                                        float(self._normal_band_vox) * float(dx),
+                                    ],
+                                    device=device,
+                                )
+                        if use_sample_targets and sample_targets.coarse_mask is not None:
                             wp.launch(
-                                (_superquadric_softmin_kernel_batch if self._bent
-                                 else _plain_superquadric_softmin_kernel_batch),
+                                _coarse_far_field_loss_kernel,
                                 dim=bs,
-                                inputs=[fit_centers, pred_radii, fit_rot_flat,
-                                        pred_eps]
-                                       + ([pred_bend] if self._bent else [])
-                                       + [min_d_cache, soft_s_cache, num_e,
-                                          wp_origin, float(dx), nx, ny, nz,
-                                          wp_indices, sdf_pred,
-                                          float(self._soft_k(step))],
+                                inputs=[
+                                    sdf_pred, sdf_target, wp_indices,
+                                    uploaded_samples.coarse_mask, loss, bs,
+                                    float(SPARSE_FAR_FIELD_WEIGHT),
+                                    max(4.0 * float(dx), 0.02),
+                                ],
                                 device=device,
                             )
-                    elif self._capsule:
-                        wp.launch(
-                            _capsule_softmin_kernel_batch,
-                            dim=bs,
-                            inputs=[fit_centers, pred_radii, fit_rot_flat,
-                                    min_d_cache, soft_s_cache, num_e, wp_origin,
-                                    float(dx), nx, ny, nz, wp_indices, sdf_pred,
-                                    float(self._soft_k(step))],
-                            device=device,
-                        )
-                    else:
-                        wp.launch(
-                            _ellipsoid_softmin_kernel_batch,
-                            dim=bs,
-                            inputs=[fit_centers, pred_radii, fit_rot_flat,
-                                    min_d_cache, soft_s_cache, num_e, wp_origin,
-                                    float(dx), nx, ny, nz, wp_indices, sdf_pred,
-                                    float(self._soft_k(step))],
-                            device=device,
-                        )
-                elif self._isotropic:
-                    if use_sample_targets:
-                        wp.launch(
-                            _sphere_sdf_kernel_points,
-                            dim=bs,
-                            inputs=[fit_centers, pred_radii,
-                                    min_d_cache, num_e, uploaded_samples.points,
-                                    wp_indices, sdf_pred],
-                            device=device,
-                        )
-                    else:
-                        wp.launch(
-                            _sphere_sdf_kernel_batch,
-                            dim=bs,
-                            inputs=[fit_centers, pred_radii,
-                                    min_d_cache, num_e, wp_origin, float(dx),
-                                    nx, ny, nz, wp_indices, sdf_pred],
-                            device=device,
-                        )
-                elif fast_sq:
-                    sq_union = self._launch_sq_fast_union(
-                        centers=fit_centers, radii=pred_radii,
-                        rotations=fit_rot_flat, eps=pred_eps, bend=pred_bend,
-                        num_e=num_e, count=bs, indices=wp_indices,
-                        out_sdf=sdf_pred,
-                        points=(uploaded_samples.points
-                                if use_sample_targets else None),
-                        origin=wp_origin, dx=float(dx), nx=nx, ny=ny)
-                elif self._superquadric:
-                    if use_sample_targets:
-                        wp.launch(
-                            (_superquadric_sdf_kernel_points if self._bent
-                             else _plain_superquadric_sdf_kernel_points),
-                            dim=bs,
-                            inputs=[fit_centers, pred_radii, fit_rot_flat,
-                                    pred_eps]
-                                   + ([pred_bend] if self._bent else [])
-                                   + [min_d_cache, num_e, uploaded_samples.points,
-                                      wp_indices, sdf_pred],
-                            device=device,
-                        )
-                    else:
-                        wp.launch(
-                            (_superquadric_sdf_kernel_batch if self._bent
-                             else _plain_superquadric_sdf_kernel_batch),
-                            dim=bs,
-                            inputs=[fit_centers, pred_radii, fit_rot_flat,
-                                    pred_eps]
-                                   + ([pred_bend] if self._bent else [])
-                                   + [min_d_cache, num_e, wp_origin, float(dx),
-                                      nx, ny, nz, wp_indices, sdf_pred],
-                            device=device,
-                        )
-                elif self._capsule:
-                    if use_sample_targets:
-                        wp.launch(
-                            _capsule_sdf_kernel_points,
-                            dim=bs,
-                            inputs=[fit_centers, pred_radii, fit_rot_flat,
-                                    min_d_cache, num_e, uploaded_samples.points,
-                                    wp_indices, sdf_pred],
-                            device=device,
-                        )
-                    else:
-                        wp.launch(
-                            _capsule_sdf_kernel_batch,
-                            dim=bs,
-                            inputs=[fit_centers, pred_radii, fit_rot_flat,
-                                    min_d_cache, num_e, wp_origin, float(dx),
-                                    nx, ny, nz, wp_indices, sdf_pred],
-                            device=device,
-                        )
-                else:
-                    if use_sample_targets:
-                        wp.launch(
-                            _ellipsoid_sdf_kernel_points,
-                            dim=bs,
-                            inputs=[fit_centers, pred_radii, fit_rot_flat,
-                                    min_d_cache, num_e, uploaded_samples.points,
-                                    wp_indices, sdf_pred],
-                            device=device,
-                        )
-                    else:
-                        wp.launch(
-                            _ellipsoid_sdf_kernel_batch,
-                            dim=bs,
-                            inputs=[fit_centers, pred_radii, fit_rot_flat,
-                                    min_d_cache, num_e, wp_origin, float(dx),
-                                    nx, ny, nz, wp_indices, sdf_pred],
-                            device=device,
-                        )
-                # Reported steps also need the normals while their weight is
-                # still warming up (see _fill_report_loss).
-                if normal_weight > 0.0 or (
-                        report_loss_due and wp_target_normals is not None):
-                    self._launch_predicted_normals(
-                        centers=fit_centers,
-                        radii=pred_radii,
-                        rotations=fit_rot_flat,
-                        eps=pred_eps,
-                        bend=pred_bend,
-                        min_d_cache=min_d_cache,
-                        pred_normals=pred_normals,
-                        num_e=num_e,
-                        indices=wp_indices,
-                        points=(uploaded_samples.points
-                                if use_sample_targets else None),
-                        origin=wp_origin,
-                        dx=float(dx), nx=nx, ny=ny, nz=nz,
-                        # Warm-up report steps: display only, keep off the tape.
-                        record_tape=normal_weight > 0.0,
-                        union=sq_union,
-                    )
-                loss.zero_()
-                wp.launch(
-                    _rmse_loss_kernel_batch,
-                    dim=bs,
-                    inputs=[sdf_pred, sdf_target, wp_indices, loss, bs,
-                            float(self._miss_penalty_weight),
-                            float(self._surface_weight), float(self._surface_sigma),
-                            float(self._outside_penalty_weight),
-                            uploaded_samples.thickness if use_sample_targets
-                            else self._wp_thickness,
-                            float(self._thick_ref),
-                            float(self._thin_weight_eff), float(self._thin_max_factor),
-                            float(self._loss_huber_delta)],
-                    device=device,
-                )
-                if normal_weight > 0.0:
-                    wp.launch(
-                        _normal_loss_kernel_batch,
-                        dim=bs,
-                        inputs=[
-                            pred_normals, wp_target_normals, sdf_target,
-                            wp_indices, loss, bs, float(normal_weight),
-                            float(self._normal_band_vox) * float(dx),
-                        ],
-                        device=device,
-                    )
-                if use_sample_targets and sample_targets.coarse_mask is not None:
-                    wp.launch(
-                        _coarse_far_field_loss_kernel,
-                        dim=bs,
-                        inputs=[
-                            sdf_pred, sdf_target, wp_indices,
-                            uploaded_samples.coarse_mask, loss, bs,
-                            float(SPARSE_FAR_FIELD_WEIGHT),
-                            max(4.0 * float(dx), 0.02),
-                        ],
-                        device=device,
-                    )
-                if self._flat_weight > 0.0:
-                    wp.launch(
-                        _flatness_penalty_kernel,
-                        dim=num_e,
-                        inputs=[pred_radii, loss, num_e, 0,
-                                float(self._flat_weight), float(self._flat_min_ratio)],
-                        device=device,
-                    )
-                self._elongation_penalty(pred_radii, loss, offset=0, count=num_e)
-                if self._containment_weight > 0.0 and not use_sample_targets:
-                    wp.launch(
-                        _containment_penalty_kernel,
-                        dim=num_e,
-                        inputs=[fit_centers, sdf_target, wp_origin, float(dx),
-                                nx, ny, nz, loss, num_e,
-                                float(self._containment_weight)],
-                        device=device,
-                    )
-                self._bone_motion_penalty(
-                    motion_field, fit_centers, pred_radii, fit_rot_flat,
-                    pred_eps, pred_bend, loss, offset=0, count=num_e)
-                self._surface_protrusion_penalty(
-                    fit_centers, pred_radii, fit_rot_flat,
-                    pred_eps, pred_bend, loss, offset=0, count=num_e)
-                self._zone_intrusion_penalty(
-                    fit_centers, pred_radii, fit_rot_flat,
-                    pred_eps, pred_bend, loss, offset=0, count=num_e)
+                        if self._flat_weight > 0.0:
+                            wp.launch(
+                                _flatness_penalty_kernel,
+                                dim=num_e,
+                                inputs=[pred_radii, loss, num_e, 0,
+                                        float(self._flat_weight), float(self._flat_min_ratio)],
+                                device=device,
+                            )
+                        self._elongation_penalty(pred_radii, loss, offset=0, count=num_e)
+                        if self._containment_weight > 0.0 and not use_sample_targets:
+                            wp.launch(
+                                _containment_penalty_kernel,
+                                dim=num_e,
+                                inputs=[fit_centers, sdf_target, wp_origin, float(dx),
+                                        nx, ny, nz, loss, num_e,
+                                        float(self._containment_weight)],
+                                device=device,
+                            )
+                        self._bone_motion_penalty(
+                            motion_field, fit_centers, pred_radii, fit_rot_flat,
+                            pred_eps, pred_bend, loss, offset=0, count=num_e)
+                        self._surface_protrusion_penalty(
+                            fit_centers, pred_radii, fit_rot_flat,
+                            pred_eps, pred_bend, loss, offset=0, count=num_e)
+                        self._zone_intrusion_penalty(
+                            fit_centers, pred_radii, fit_rot_flat,
+                            pred_eps, pred_bend, loss, offset=0, count=num_e)
 
-                if (parameter_anchor_wp is not None
-                        and any(weight > 0.0 for weight in self._parameter_regularization)):
-                    wp.launch(
-                        _parameter_regularization_kernel,
-                        dim=num_e,
-                        inputs=[
-                            pred_centers, pred_log_radii, pred_rot_flat,
-                            *parameter_anchor_wp, loss, num_e,
-                            *self._parameter_regularization,
-                        ],
-                        device=device,
-                    )
-                if (parameter_neighbor_wp is not None
-                        and any(weight > 0.0 for weight in self._parameter_neighbor_regularization)):
-                    wp.launch(
-                        _parameter_regularization_kernel,
-                        dim=num_e,
-                        inputs=[
-                            pred_centers, pred_log_radii, pred_rot_flat,
-                            *parameter_neighbor_wp, loss, num_e,
-                            *self._parameter_neighbor_regularization,
-                        ],
-                        device=device,
-                    )
+                        if (parameter_anchor_wp is not None
+                                and any(weight > 0.0 for weight in self._parameter_regularization)):
+                            wp.launch(
+                                _parameter_regularization_kernel,
+                                dim=num_e,
+                                inputs=[
+                                    pred_centers, pred_log_radii, pred_rot_flat,
+                                    *parameter_anchor_wp, loss, num_e,
+                                    *self._parameter_regularization,
+                                ],
+                                device=device,
+                            )
+                        if (parameter_neighbor_wp is not None
+                                and any(weight > 0.0 for weight in self._parameter_neighbor_regularization)):
+                            wp.launch(
+                                _parameter_regularization_kernel,
+                                dim=num_e,
+                                inputs=[
+                                    pred_centers, pred_log_radii, pred_rot_flat,
+                                    *parameter_neighbor_wp, loss, num_e,
+                                    *self._parameter_neighbor_regularization,
+                                ],
+                                device=device,
+                            )
 
-            if report_loss_due:
-                self._fill_report_loss(
-                    report_loss, loss, normal_weight=normal_weight,
-                    dx=float(dx), pred_normals=pred_normals,
-                    target_normals=wp_target_normals, sdf_target=sdf_target,
-                    indices=wp_indices, batch_size=bs)
-            tape.backward(loss)
+                    if report_loss_due:
+                        self._fill_report_loss(
+                            report_loss, loss, normal_weight=normal_weight,
+                            dx=float(dx), pred_normals=pred_normals,
+                            target_normals=wp_target_normals, sdf_target=sdf_target,
+                            indices=wp_indices, batch_size=bs)
+                    tape.backward(loss)
+                except BaseException:
+                    if capture:
+                        wp.capture_end(device)
+                    raise
+                if capture:
+                    graph_cache[graph_key] = (wp.capture_end(device), tape)
+                    wp.capture_launch(graph_cache[graph_key][0])
+            graph_prev_key = graph_key
+            if graph_steps and motion_field is not None:
+                motion_field.external_coeff = False     # other callers fill it themselves
             if frozen_wp is not None:
                 wp.launch(_zero_frozen_gradients, dim=num_e,
                           inputs=[frozen_wp, pred_centers.grad, pred_log_radii.grad,
                                   pred_rot_flat.grad, pred_eps_raw.grad,
                                   pred_bend_raw.grad, shape_rows],
                           device=device)
-            # Per-group learning rates (centres / log-radii / rotation).
-            opt_c.lr = lr * self._lr_mult_centers
-            opt_r.lr = lr * self._lr_mult_radii
-            opt_q.lr = lr * self._lr_mult_rot
-            if self._optimize_centers and self._center_step_radius_frac > 0.0:
-                wp.launch(_copy_vec3_range, dim=num_e,
-                          inputs=[pred_centers, prev_centers, 0],
-                          device=device)
-            if self._optimize_centers:
-                opt_c.step(grad_c)
-            if self._optimize_radii:
-                opt_r.step(grad_r)
-            if self._optimize_rotations:
-                opt_q.step(grad_q)
-            if self._eps_is_trainable(step):
-                opt_eps.lr = lr * self._sq_eps_lr_mult
-                opt_eps.step(grad_eps)
-            if self._bend_is_trainable(step):
-                opt_bend.lr = lr * self._sq_bend_lr_mult
-                opt_bend.step(grad_bend)
-            tape.zero()
-
-            if self._optimize_centers and self._center_step_radius_frac > 0.0:
-                wp.launch(
-                    _limit_center_step_by_radius,
-                    dim=num_e,
-                    inputs=[
-                        pred_centers, prev_centers, pred_radii,
-                        float(self._center_step_radius_frac),
-                        float(self._center_step_min_vox) * float(dx),
-                        float(self._center_step_max_vox) * float(dx),
-                        0,
-                    ],
-                    device=device)
-
-            center_trust = (self._parameter_center_trust_radius_factor
-                            if self._optimize_centers else 0.0)
-            radius_trust = (self._parameter_log_radius_limit
-                            if self._optimize_radii else 0.0)
-            if parameter_anchor_wp is not None and (
-                    center_trust > 0.0 or radius_trust > 0.0):
-                wp.launch(
-                    _project_parameter_trust_region_kernel,
-                    dim=num_e,
-                    inputs=[
-                        pred_centers, pred_log_radii,
-                        parameter_anchor_wp[0], parameter_anchor_wp[1],
-                        parameter_anchor_wp[3],
-                        float(center_trust),
-                        float(radius_trust),
-                    ],
-                    device=device,
-                )
-            bound_center = (self._parameter_bound_center_radius_factor
-                            if self._optimize_centers else 0.0)
-            bound_radius = (self._parameter_bound_log_radius_limit
-                            if self._optimize_radii else 0.0)
-            if parameter_bound_wp is not None and (
-                    bound_center > 0.0 or bound_radius > 0.0):
-                wp.launch(
-                    _project_parameter_trust_region_kernel,
-                    dim=num_e,
-                    inputs=[
-                        pred_centers, pred_log_radii,
-                        parameter_bound_wp[0], parameter_bound_wp[1],
-                        parameter_bound_wp[3],
-                        float(bound_center),
-                        float(bound_radius),
-                    ],
-                    device=device,
-                )
-
-            # Re-normalise the trained quaternions back to unit length.  The
-            # batch SDF kernel normalises internally so the fit is unaffected,
-            # but the STORED quats drift off unit otherwise — and anything that
-            # reads them without normalising (the SDF-slice union grid, exports)
-            # would then see ellipsoids vanish (|q|>1) or balloon (|q|<1).
-            if self._optimize_rotations:
-                wp.launch(_normalize_flat_quats, dim=num_e,
-                          inputs=[pred_rot_flat], device=device)
-
-            # Hard mirror: the trained source half moved this step → re-derive the
-            # mirror half from it and re-pin the on-plane block, in place (Adam
-            # state preserved).  This keeps the mirror an exact slave of the
-            # source every step, so effectively only one side is ever trained.
-            # Radii are projected in log-space (mirror gets the source's log-radius
-            # — equivalent to copying the world radius).
-            if self._symmetry_enabled and self._sym_axis is not None:
-                self._project_symmetry_inplace(pred_centers, pred_log_radii,
-                                               pred_rot_flat,
-                                               pred_eps_raw
-                                               if self._sq_eps_mode == "per_primitive"
-                                               else None,
-                                               pred_bend_raw if self._bent else None)
-
-            # Sphere: project to isotropic radii + identity rotation each step.
-            if self._isotropic and num_e > 0:
-                if self._optimize_radii:
-                    wp.launch(_broadcast_log_radii, dim=num_e,
-                              inputs=[pred_log_radii], device=device)
-                if self._optimize_rotations:
-                    wp.launch(_reset_rot_identity, dim=num_e,
-                              inputs=[pred_rot_flat], device=device)
-            # Capsule: keep the cross-section circular (r1 = r0) each step.
-            if self._optimize_radii:
-                self._project_capsule(pred_log_radii, num_e)
-            # Superquadric: keep per-primitive roundness in a safe range, and
-            # bound centres + (log-)radii so the harsher SQ/bend gradients can't
-            # drive a primitive to inf (a generous safety net).
-            if self._superquadric:
-                if self._optimize_radii:
-                    wp.launch(_clamp_log_radii, dim=num_e,
-                              inputs=[pred_log_radii, _log_rmin, _log_rmax],
+            def _post_step(post_eps, post_bend, graph_lr):
+                # Per-group learning rates (centres / log-radii / rotation).
+                opt_c.lr = lr * self._lr_mult_centers
+                opt_r.lr = lr * self._lr_mult_radii
+                opt_q.lr = lr * self._lr_mult_rot
+                if self._optimize_centers and self._center_step_radius_frac > 0.0:
+                    wp.launch(_copy_vec3_range, dim=num_e,
+                              inputs=[pred_centers, prev_centers, 0],
                               device=device)
                 if self._optimize_centers:
-                    wp.launch(_clamp_centers_range, dim=num_e,
-                              inputs=[pred_centers, _c_lo, _c_hi, 0], device=device)
+                    opt_c.step(grad_c, lr_wp=lr_wp if graph_lr else None, lr_index=0)
+                if self._optimize_radii:
+                    opt_r.step(grad_r, lr_wp=lr_wp if graph_lr else None, lr_index=1)
+                if self._optimize_rotations:
+                    opt_q.step(grad_q, lr_wp=lr_wp if graph_lr else None, lr_index=2)
+                if post_eps:
+                    opt_eps.lr = lr * self._sq_eps_lr_mult
+                    opt_eps.step(grad_eps, lr_wp=lr_wp if graph_lr else None, lr_index=3)
+                if post_bend:
+                    opt_bend.lr = lr * self._sq_bend_lr_mult
+                    opt_bend.step(grad_bend, lr_wp=lr_wp if graph_lr else None, lr_index=4)
+                tape.zero()
 
+                if self._optimize_centers and self._center_step_radius_frac > 0.0:
+                    wp.launch(
+                        _limit_center_step_by_radius,
+                        dim=num_e,
+                        inputs=[
+                            pred_centers, prev_centers, pred_radii,
+                            float(self._center_step_radius_frac),
+                            float(self._center_step_min_vox) * float(dx),
+                            float(self._center_step_max_vox) * float(dx),
+                            0,
+                        ],
+                        device=device)
+
+                center_trust = (self._parameter_center_trust_radius_factor
+                                if self._optimize_centers else 0.0)
+                radius_trust = (self._parameter_log_radius_limit
+                                if self._optimize_radii else 0.0)
+                if parameter_anchor_wp is not None and (
+                        center_trust > 0.0 or radius_trust > 0.0):
+                    wp.launch(
+                        _project_parameter_trust_region_kernel,
+                        dim=num_e,
+                        inputs=[
+                            pred_centers, pred_log_radii,
+                            parameter_anchor_wp[0], parameter_anchor_wp[1],
+                            parameter_anchor_wp[3],
+                            float(center_trust),
+                            float(radius_trust),
+                        ],
+                        device=device,
+                    )
+                bound_center = (self._parameter_bound_center_radius_factor
+                                if self._optimize_centers else 0.0)
+                bound_radius = (self._parameter_bound_log_radius_limit
+                                if self._optimize_radii else 0.0)
+                if parameter_bound_wp is not None and (
+                        bound_center > 0.0 or bound_radius > 0.0):
+                    wp.launch(
+                        _project_parameter_trust_region_kernel,
+                        dim=num_e,
+                        inputs=[
+                            pred_centers, pred_log_radii,
+                            parameter_bound_wp[0], parameter_bound_wp[1],
+                            parameter_bound_wp[3],
+                            float(bound_center),
+                            float(bound_radius),
+                        ],
+                        device=device,
+                    )
+
+                # Re-normalise the trained quaternions back to unit length.  The
+                # batch SDF kernel normalises internally so the fit is unaffected,
+                # but the STORED quats drift off unit otherwise — and anything that
+                # reads them without normalising (the SDF-slice union grid, exports)
+                # would then see ellipsoids vanish (|q|>1) or balloon (|q|<1).
+                if self._optimize_rotations:
+                    wp.launch(_normalize_flat_quats, dim=num_e,
+                              inputs=[pred_rot_flat], device=device)
+
+                # Hard mirror: the trained source half moved this step → re-derive the
+                # mirror half from it and re-pin the on-plane block, in place (Adam
+                # state preserved).  This keeps the mirror an exact slave of the
+                # source every step, so effectively only one side is ever trained.
+                # Radii are projected in log-space (mirror gets the source's log-radius
+                # — equivalent to copying the world radius).
+                if self._symmetry_enabled and self._sym_axis is not None:
+                    self._project_symmetry_inplace(pred_centers, pred_log_radii,
+                                                   pred_rot_flat,
+                                                   pred_eps_raw
+                                                   if self._sq_eps_mode == "per_primitive"
+                                                   else None,
+                                                   pred_bend_raw if self._bent else None)
+
+                # Sphere: project to isotropic radii + identity rotation each step.
+                if self._isotropic and num_e > 0:
+                    if self._optimize_radii:
+                        wp.launch(_broadcast_log_radii, dim=num_e,
+                                  inputs=[pred_log_radii], device=device)
+                    if self._optimize_rotations:
+                        wp.launch(_reset_rot_identity, dim=num_e,
+                                  inputs=[pred_rot_flat], device=device)
+                # Capsule: keep the cross-section circular (r1 = r0) each step.
+                if self._optimize_radii:
+                    self._project_capsule(pred_log_radii, num_e)
+                # Superquadric: keep per-primitive roundness in a safe range, and
+                # bound centres + (log-)radii so the harsher SQ/bend gradients can't
+                # drive a primitive to inf (a generous safety net).
+                if self._superquadric:
+                    if self._optimize_radii:
+                        wp.launch(_clamp_log_radii, dim=num_e,
+                                  inputs=[pred_log_radii, _log_rmin, _log_rmax],
+                                  device=device)
+                    if self._optimize_centers:
+                        wp.launch(_clamp_centers_range, dim=num_e,
+                                  inputs=[pred_centers, _c_lo, _c_hi, 0], device=device)
+
+
+            post_eps = self._eps_is_trainable(step)
+            post_bend = self._bend_is_trainable(step)
+            if graph_steps:
+                lr_host[:] = (lr * self._lr_mult_centers, lr * self._lr_mult_radii,
+                              lr * self._lr_mult_rot, lr * self._sq_eps_lr_mult,
+                              lr * self._sq_bend_lr_mult)
+                lr_wp.assign(lr_host)
+                post_key = (
+                    int(num_e), bool(post_eps), bool(post_bend), frozen_wp is None,
+                    self._sym_axis, float(self._sym_plane or 0.0),
+                    int(self._sym_n_op), int(self._sym_n_so),
+                    parameter_anchor_wp is not None, parameter_bound_wp is not None,
+                    _graph_signature(
+                        pred_centers, pred_log_radii, pred_rot_flat, pred_eps_raw,
+                        pred_bend_raw, pred_radii, prev_centers,
+                        *[a for o in (opt_c, opt_r, opt_q, opt_eps, opt_bend) if o is not None
+                          for a in (o.first, o.second, o.age)],
+                        *[g for grads in (grad_c, grad_r, grad_q, grad_eps, grad_bend)
+                          if grads is not None
+                          for g in (grads if isinstance(grads, (list, tuple)) else [grads])]),
+                    tuple(sorted(int(g.ptr or 0) for g in tape.gradients.values()
+                                 if hasattr(g, "ptr"))))
+                post_graph = post_cache.get(post_key)
+                if post_graph is not None:
+                    wp.capture_launch(post_graph)
+                else:
+                    capture = post_key == post_prev_key
+                    if capture:
+                        wp.capture_begin(device, force_module_load=False)
+                    try:
+                        _post_step(post_eps, post_bend, True)
+                    except BaseException:
+                        if capture:
+                            wp.capture_end(device)
+                        raise
+                    if capture:
+                        post_cache[post_key] = wp.capture_end(device)
+                        wp.capture_launch(post_cache[post_key])
+                post_prev_key = post_key
+            else:
+                _post_step(post_eps, post_bend, False)
             if report_due or validation_due:
                 # Refresh all derived world parameters once for reporting and
                 # deterministic hold-out evaluation.
@@ -12235,6 +12670,9 @@ class OptimizationWorker(QtCore.QThread):
             if stop_for_patience:
                 break
 
+        if graph_steps and os.environ.get("DPC_GRAPH_DEBUG") == "1":
+            print(f"[graph] replayed {graph_stats[0]}, captured {graph_stats[1]}, eager {graph_stats[2]} "
+                  f"steps; {len(graph_cache)} graphs cached", flush=True)
         # By default publish the best deterministic hold-out checkpoint, not
         # merely the last stochastic mini-batch state.  This also provides a
         # clean rollback if a late SQ/bend update becomes non-finite or

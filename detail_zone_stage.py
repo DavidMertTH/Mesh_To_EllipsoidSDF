@@ -51,6 +51,8 @@ from PySide6 import QtCore
 import detail_zone_pose as dzp
 import bone_motion
 import detail_zone_stitch as dzs
+
+TIMING = __import__('os').environ.get('DPC_ZONE_TIMING') == '1'
 import detail_zones as dz
 from ellipsoid import EllipsoidSet
 from optimization import OptimizationWorker
@@ -399,7 +401,7 @@ class ZoneProcess(QtCore.QObject):
         for line in lines:
             line = line.strip()
             if not line.startswith(dz.MESSAGE_PREFIX):
-                if "Error" in line or "Traceback" in line:
+                if "Error" in line or "Traceback" in line or line.startswith("[t] "):
                     print(f"[DetailZone {self.job['zone'].index}] {line}")
                 continue
             try:
@@ -552,6 +554,13 @@ class SeamStitchThread(QtCore.QThread):
 
     def run(self) -> None:
         t0 = time.perf_counter()
+        dump = __import__("os").environ.get("DPC_SEAM_DUMP")
+        if dump:
+            import pickle
+            with open(dump, "wb") as fh:
+                pickle.dump(dict(params=self._params, problems=self._problems, dx=self._dx,
+                                 steps=self._steps, device=self._device,
+                                 elongation_max_ratio=self._elongation_max_ratio), fh)
         try:
             result = dzs.solve(self._params, self._problems, self._dx, steps=self._steps,
                                device=self._device, should_stop=lambda: self._stop,
@@ -683,6 +692,8 @@ class DetailZoneRun(QtCore.QObject):
                         np.asarray(ellipsoids.rotations, np.float32),
                         None if shape is None else np.asarray(shape, np.float32))
         self._global_done = True
+        if TIMING:
+            print(f"[DetailZones][t] main fit done at {time.perf_counter() - self._started:.1f} s", flush=True)
         w._btn_fit.setEnabled(False)
         w._btn_stop.setEnabled(True)
         if not self._try_finish():
@@ -694,6 +705,10 @@ class DetailZoneRun(QtCore.QObject):
     def _on_zone_done(self) -> None:
         if not self._active:
             return
+        if TIMING:
+            done = sum(bool(p.finished) for p in self._processes)
+            print(f"[DetailZones][t] zone process done ({done}/{len(self._processes)}) at "
+                  f"{time.perf_counter() - self._started:.1f} s", flush=True)
         for process in self._processes:
             index = process.job["zone"].index
             if (process.finished and process.result is None
@@ -761,6 +776,8 @@ class DetailZoneRun(QtCore.QObject):
         self._merged = merged
         self._merged_any = bool(entries)
         self._zones_fitted = len(self._plan.zones) - len(failed)
+        if TIMING:
+            print(f"[DetailZones][t] merge at {time.perf_counter() - self._started:.1f} s", flush=True)
         if not self._start_stitch(merged):
             self._complete(merged, seams=0)
 
