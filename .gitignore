@@ -33,3 +33,7 @@ __pycache__/
 # Claude Code: local permissions and worktrees.
 /.claude/settings.local.json
 /.claude/worktrees/
+
+# pose_eval: fit/evaluation outputs and run logs (generated locally).
+/pose_eval/out/
+/pose_eval/*.log

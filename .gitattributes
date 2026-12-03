@@ -1,0 +1,2 @@
+# Shell scripts run under bash: keep LF line endings in every checkout.
+*.sh text eol=lf
