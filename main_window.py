@@ -90,6 +90,7 @@ import primitive_set_io
 from morph_curve_panel import MorphCurvePanel
 from morph_error import SurfaceErrorMeter
 from morph_error_panel import MorphErrorPanel
+from smplx_panel import SmplxPanel
 from morph_function import JointFunctionModel
 from direct_morph_fit import DirectFitSettings, DirectFunctionWorker
 from rig_world_transform import RigWorldTransform
@@ -928,6 +929,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._options_panel = self._build_options_column()
         self._morph_curves = MorphCurvePanel()
         self._morph_error = MorphErrorPanel()
+        self._smplx_panel = SmplxPanel()
+        self._smplx_panel.rigReady.connect(self._load_smplx_rig)
+        self._smplx_panel.previewReady.connect(self._preview_smplx_body)
 
         self.setDockOptions(
             QtWidgets.QMainWindow.AnimatedDocks
@@ -966,12 +970,20 @@ class MainWindow(QtWidgets.QMainWindow):
                 "Pose Error", "DockPoseError", self._morph_error),
             "options": self._make_workspace_dock(
                 "Options", "DockOptions", self._options_panel),
+            "smplx": self._make_workspace_dock(
+                "SMPL-X", "DockSmplx", self._smplx_panel),
         }
         self._layout_settings = QtCore.QSettings(
             "EllipSDF", "MeshToEllipsoidSDF")
         self._arrange_default_workspace()
         self._default_workspace_resize_pending = (
             not self._restore_workspace_layout())
+        # A layout saved before the SMPL-X tab existed does not know its dock:
+        # place it as a tab beside Mesh instead of leaving it on its own.
+        if (not self._default_workspace_resize_pending
+                and not self._saved_layout_has_dock("DockSmplx")):
+            self.tabifyDockWidget(
+                self._dock_widgets["mesh"], self._dock_widgets["smplx"])
         self._schedule_workspace_dock_tab_style()
         # File: save/open a primitive set (primitives + joint curves) of the rig.
         self._file_menu = self.menuBar().addMenu("File")
@@ -1131,6 +1143,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.addDockWidget(QtCore.Qt.BottomDockWidgetArea, docks["runs"])
         self.addDockWidget(QtCore.Qt.BottomDockWidgetArea, docks["morph_curves"])
         self.addDockWidget(QtCore.Qt.BottomDockWidgetArea, docks["pose_error"])
+        self.addDockWidget(QtCore.Qt.RightDockWidgetArea, docks["smplx"])
         for dock in docks.values():
             dock.setFloating(False)
 
@@ -1141,6 +1154,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.splitDockWidget(
             docks["sdf"], docks["dashboard"], QtCore.Qt.Vertical)
         self.tabifyDockWidget(docks["sdf"], docks["mesh"])
+        self.tabifyDockWidget(docks["mesh"], docks["smplx"])
         self.tabifyDockWidget(docks["dashboard"], docks["runs"])
         self.tabifyDockWidget(docks["dashboard"], docks["morph_curves"])
         self.tabifyDockWidget(docks["dashboard"], docks["pose_error"])
@@ -1166,6 +1180,17 @@ class MainWindow(QtWidgets.QMainWindow):
         if isinstance(state, QtCore.QByteArray) and not state.isEmpty():
             return bool(self.restoreState(state, 1))
         return False
+
+    def _saved_layout_has_dock(self, object_name: str) -> bool:
+        """Whether the saved dock state mentions *object_name*.
+
+        QMainWindow.saveState stores object names as QDataStream QStrings
+        (UTF-16 big-endian).
+        """
+        state = self._layout_settings.value("workspace/dockState")
+        if not isinstance(state, QtCore.QByteArray):
+            return False
+        return object_name.encode("utf-16-be") in bytes(state)
 
     def _save_workspace_layout(self) -> None:
         if not hasattr(self, "_layout_settings"):
@@ -2143,7 +2168,52 @@ class MainWindow(QtWidgets.QMainWindow):
             self._status.showMessage(f"Failed to load: {path} ({e})")
 
     def _load_rigged_mesh(self, path: str, rigged):
-        """Load a rigged mesh and activate rig mode."""
+        """Load a rigged mesh file and activate rig mode."""
+        self._activate_rigged_mesh(
+            rigged, Path(path).name, lambda: self._select_loaded_mesh(path))
+
+    def _preview_smplx_body(self, body: dict) -> None:
+        """Draw the body the SMPL-X sliders describe right away (display only).
+
+        The loaded model, its SDF and fits stay as they are until the rig is
+        loaded (the tab's auto-load does that once the sliders rest).  The old
+        primitives are hidden because they no longer match what is shown.
+        """
+        self._viewer.clear_ellipsoids()
+        self._viewer.show_mesh(body["vertices"], body["faces"])
+        self._viewer.show_bones(body["joints"], body["parents"], joint_names=body["names"])
+        self._status.showMessage(
+            f"SMPL-X preview: height {body['height_m']:.3f} m (not loaded yet)")
+
+    def _load_smplx_rig(self, rigged, label: str = "") -> None:
+        """Open a body from the SMPL-X tab in rig mode.
+
+        It is not a file, so the mesh selector gets one in-memory entry that
+        re-opens the most recent body when it is picked again.  The file-safe
+        ``rigged.mesh_name`` names saved fits; *label* is only displayed.
+        """
+        key = "::smplx::"
+        label = label or rigged.mesh_name or "SMPL-X"
+        self._smplx_rig_cache = rigged
+
+        def select():
+            self._special_mesh_labels[key] = label
+            idx = self._mesh_combo.findData(key)
+            self._mesh_combo.blockSignals(True)
+            if idx < 0:
+                self._mesh_combo.addItem(label, key)
+                idx = self._mesh_combo.findData(key)
+            else:
+                self._mesh_combo.setItemText(idx, label)
+            self._mesh_combo.setCurrentIndex(idx)
+            self._mesh_combo.blockSignals(False)
+
+        self._special_mesh_loaders[key] = lambda: self._activate_rigged_mesh(
+            self._smplx_rig_cache, self._smplx_rig_cache.mesh_name, select)
+        self._activate_rigged_mesh(rigged, rigged.mesh_name, select)
+
+    def _activate_rigged_mesh(self, rigged, name: str, select_in_combo) -> None:
+        """Activate rig mode for *rigged*; *select_in_combo* updates the selector."""
         self._prepare_model_change()
         self._precomputed_meshes = {}
         self._pending_pose_mesh = None
@@ -2167,13 +2237,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self._viewer.show_mesh(verts, faces)
         self._ensure_sdf_idle()
         self._set_rig_sdf_mesh(verts, faces, Pose.t_pose())
-        self._current_mesh_name = Path(path).name
+        self._current_mesh_name = name
 
         # Show skeleton bones in bind pose
         self._show_skeleton_for_pose(rigged, None)
 
-        name = Path(path).name
-        self._select_loaded_mesh(path)
+        select_in_combo()
 
         self._status.showMessage(
             f"Rigged mesh: {name} | verts={len(verts)} faces={len(faces)} | "
