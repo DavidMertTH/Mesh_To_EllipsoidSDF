@@ -134,6 +134,12 @@ class ApproxResult:
     mesh: TriMesh | None = None
     fit_time: float = 0.0
     info: dict = field(default_factory=dict)
+    # A mesh extracted from primitives this package cannot evaluate itself
+    # (e.g. SuperFit's smooth union of SuperFrusta): the real primitive and
+    # parameter counts, and the primitive that owns each mesh vertex.
+    primitive_count: int | None = None
+    param_count: int | None = None
+    mesh_owner: np.ndarray | None = None
     _cache: dict = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
@@ -146,12 +152,16 @@ class ApproxResult:
 
     @property
     def num_primitives(self) -> int:
-        return len(self.primitives) if self.primitives is not None else 1
+        if self.primitives is not None:
+            return len(self.primitives)
+        return self.primitive_count if self.primitive_count is not None else 1
 
     @property
     def num_params(self) -> int:
         if self.primitives is not None:
             return self.primitives.num_params()
+        if self.param_count is not None:
+            return self.param_count
         return 3 * self.mesh.n_vertices + 3 * self.mesh.n_faces
 
     def display(self, subdiv: int = 3) -> tuple[TriMesh, np.ndarray]:
@@ -159,6 +169,8 @@ class ApproxResult:
         if self.primitives is not None:
             mesh, owner = tessellate(self.primitives, subdiv)
             return mesh, primitive_colors(len(self.primitives))[owner]
+        if self.mesh_owner is not None:
+            return self.mesh, primitive_colors(self.num_primitives)[self.mesh_owner]
         colors = np.tile(np.array([0.75, 0.78, 0.85, 1.0], np.float32), (self.mesh.n_vertices, 1))
         return self.mesh, colors
 
@@ -190,6 +202,12 @@ class ApproxResult:
             d["primitives"] = self.primitives.to_dict()
         else:
             d["mesh"] = {"vertices": self.mesh.vertices.tolist(), "faces": self.mesh.faces.tolist()}
+            if self.primitive_count is not None:
+                d["num_primitives"] = int(self.primitive_count)
+            if self.param_count is not None:
+                d["num_params"] = int(self.param_count)
+            if self.mesh_owner is not None:
+                d["mesh"]["owner"] = self.mesh_owner.tolist()
         return d
 
 

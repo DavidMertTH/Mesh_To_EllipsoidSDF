@@ -42,6 +42,7 @@ optional; you can also drop a file onto the window.
 | Light-SQ | superquadrics | Port of the released code (without the unreleased CoACD stage) |
 | EMS (hierarchical) | superquadrics | Original Python core in its own environment; hierarchy ported from the MATLAB original |
 | PrimitiveAnything | cuboids, cylinders, ellipsoids | Original code and weights in their own environment (learned) |
+| SuperFit | SuperFrusta (or superquadrics / cuboids) | Original code in its own environment (`bridge/superfit_run.py`) |
 
 All of them work on arbitrary objects. None of them needs training data.
 
@@ -306,6 +307,34 @@ The primitive count can only be capped. The model decides when to stop, at
 most 144 primitives. ApproxBench supports cuboids and cylinders as primitive
 types, with an exact inside test and tessellation, so these results are
 measured like all others.
+
+### SuperFit
+
+Source: Ganeshan et al., *Residual Primitive Fitting of 3D Shapes with
+SuperFrusta*, CVPR 2026 (github.com/BardOfCodes/superfit). The code is under
+the Adobe Research License: non-commercial research only.
+
+ResFit seeds primitives from a morphological shape decomposition, optimizes
+them by gradient descent on the SDF, prunes them, and repeats on the part of
+the shape that is still uncovered. The default primitive is the SuperFrustum
+(size, roundness, dilation, taper, bulge, onion); superquadrics, cuboids and
+SuperGeons are available as in the paper's ablations.
+
+It runs with the original code in its own environment
+(`third_party/superfit/.venv`: Python 3.12, torch 2.9.1 + CUDA 12.8, cubvh
+built from `third_party/superfit_deps/cubvh`) through `bridge/superfit_run.py`.
+kaolin is not installed: its only use, `FlexiCubes`, comes from the standalone
+release (`third_party/superfit_deps/FlexiCubes`, Apache-2.0) through
+`bridge/superfit_shims/kaolin`. `torch.compile` (the README's `--fastmode`) is
+off by default because it needs Triton.
+
+The primitive count cannot be set. Pruning keeps the assembly that maximizes
+surface IoU − *parsimony* · N, so the **Parsimony weight** setting moves the
+count (larger = fewer). The primitives are joined by a smooth union, which
+ApproxBench cannot evaluate, so the result is the assembly SDF meshed with
+FlexiCubes on a 256³ grid. The metrics measure that mesh. The primitive count
+is reported separately, and each mesh vertex is coloured by the primitive with
+the smallest SDF there.
 
 ## Metrics
 
