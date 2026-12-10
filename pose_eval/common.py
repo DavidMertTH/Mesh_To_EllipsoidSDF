@@ -59,11 +59,13 @@ def region_of_bone(name: str) -> int:
 
 def load_rig(spec: str):
     """A rigged mesh from a mesh.txt entry: a file in meshes/ or ``smplx:<gender>:<b0>,<b1>,...``
-    (an SMPL-X body built by smplx_body, the same as EllipSDF's SMPL-X tab)."""
+    (an SMPL-X body built by smplx_body, the same as EllipSDF's SMPL-X tab: mirror-symmetric
+    joints and skin weights; ``smplx:<gender>:<betas>:model`` keeps SMPL-X's own values)."""
     if spec.startswith("smplx:"):
         import smplx_body
-        _, gender, betas = spec.split(":")
-        return smplx_body.build_rig(gender, [float(b) for b in betas.split(",")])
+        _, gender, betas, *flags = spec.split(":")
+        return smplx_body.build_rig(gender, [float(b) for b in betas.split(",")],
+                                    symmetric="model" not in flags)
     return load_rigged_mesh(ROOT / "meshes" / spec)
 
 

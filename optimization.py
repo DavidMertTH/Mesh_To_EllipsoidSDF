@@ -44,6 +44,7 @@ from fit_validation import (
     stratified_validation_from_samples,
 )
 import bone_motion
+import gpu_capture
 from bone_motion import _primitive_probe as _bm_primitive_probe
 from superquadric_geometry import (
     interior_points as _sq_interior_points,
@@ -4244,10 +4245,13 @@ class OptimizationWorker(QtCore.QThread):
         Probes deeper than ``2`` voxels below the skin no longer count as
         visible for the retreat part of the surface measure.
         """
+        origin = np.asarray(self._origin, np.float64).reshape(3)
         return bone_motion.BoneMotionField(
             rig, shape_kind=self._bone_motion_shape_kind(),
             measure=self._bone_motion_measure,
-            visible_band=2.0 * float(self._dx))
+            visible_band=2.0 * float(self._dx),
+            # the cached posed-skin grid covers the skin around this fit's box
+            grid_roi=(origin, origin + float(self._n) * float(self._dx)))
 
     def _elongation_penalty(self, radii, loss, *, offset: int, count: int) -> None:
         """Inside the tape: needle penalty for primitives ``[offset, offset+count)``."""
@@ -4347,14 +4351,16 @@ class OptimizationWorker(QtCore.QThread):
         """Replay unchanged optimizer steps as CUDA graphs (``DPC_GRAPH_STEPS``).
 
         Default: on in processes without a GUI (zone workers, offscreen and
-        batch runs), off in the interactive app, where the viewer may launch
-        Warp kernels on the same stream while a step is being recorded.
+        batch runs) and in the app when its event dispatch is guarded
+        (``gpu_capture.GuardedApplication``: no viewer kernel can land in a
+        capture); off under any other GUI.
         """
         flag = os.environ.get("DPC_GRAPH_STEPS")
         if flag is not None:
             on = flag != "0"
         else:
-            on = os.environ.get("QT_QPA_PLATFORM") == "offscreen"
+            on = (os.environ.get("QT_QPA_PLATFORM") == "offscreen"
+                  or gpu_capture.gui_guarded())
         return bool(on and wp.get_device(device).is_cuda and not self._parameterized)
 
     def _bone_motion_refresh(self, field, centers, radii, rot_flat, eps, bend,
@@ -12204,9 +12210,9 @@ class OptimizationWorker(QtCore.QThread):
                 wp.capture_launch(cached_graph[0])
                 tape = cached_graph[1]
             else:
-                capture = graph_key is not None and graph_key == graph_prev_key
-                if capture:
-                    wp.capture_begin(device, force_module_load=False)
+                # Captured under gpu_capture's lock; busy (GUI event) = eager now, retried next step.
+                capture = (graph_key is not None and graph_key == graph_prev_key
+                           and gpu_capture.begin(device))
                 try:
                     tape = wp.Tape()
                     with tape:
@@ -12515,10 +12521,10 @@ class OptimizationWorker(QtCore.QThread):
                     tape.backward(loss)
                 except BaseException:
                     if capture:
-                        wp.capture_end(device)
+                        gpu_capture.end(device)
                     raise
                 if capture:
-                    graph_cache[graph_key] = (wp.capture_end(device), tape)
+                    graph_cache[graph_key] = (gpu_capture.end(device), tape)
                     wp.capture_launch(graph_cache[graph_key][0])
             graph_prev_key = graph_key
             if graph_steps and motion_field is not None:
@@ -12675,17 +12681,15 @@ class OptimizationWorker(QtCore.QThread):
                 if post_graph is not None:
                     wp.capture_launch(post_graph)
                 else:
-                    capture = post_key == post_prev_key
-                    if capture:
-                        wp.capture_begin(device, force_module_load=False)
+                    capture = post_key == post_prev_key and gpu_capture.begin(device)
                     try:
                         _post_step(post_eps, post_bend, True)
                     except BaseException:
                         if capture:
-                            wp.capture_end(device)
+                            gpu_capture.end(device)
                         raise
                     if capture:
-                        post_cache[post_key] = wp.capture_end(device)
+                        post_cache[post_key] = gpu_capture.end(device)
                         wp.capture_launch(post_cache[post_key])
                 post_prev_key = post_key
             else:

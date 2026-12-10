@@ -1,0 +1,16 @@
+  16 DPC (ours)             CD 0.944 RMS 1.914 H95 5.640 IoU 0.772 NC 0.860 F 0.768 prims 16.0 params 176 t 6.2
+  16 Marching-Primitives    CD 1.214 RMS 2.376 H95 7.306 IoU 0.781 NC 0.858 F 0.783 prims 14.6 params 160 t 6.5
+  16 Light-SQ               CD 1.244 RMS 2.352 H95 7.076 IoU 0.790 NC 0.817 F 0.733 prims 15.8 params 174 t 23.9
+  16 MorphIt                CD 1.527 RMS 2.081 H95 4.642 IoU 0.651 NC 0.709 F 0.474 prims 15.4 params 62 t 1.6
+  16 PrimitiveAnything      CD 4.492 RMS 7.339 H95 20.698 IoU 0.384 NC 0.730 F 0.281 prims 15.9 params 143 t 20.2
+  64 DPC (ours)             CD 0.271 RMS 0.602 H95 1.448 IoU 0.933 NC 0.922 F 0.940 prims 64.0 params 704 t 7.7
+  64 Marching-Primitives    CD 0.316 RMS 0.581 H95 1.424 IoU 0.925 NC 0.923 F 0.950 prims 51.4 params 566 t 28.4
+  64 Light-SQ               CD 0.598 RMS 1.027 H95 2.959 IoU 0.869 NC 0.838 F 0.840 prims 57.8 params 635 t 123.5
+  64 MorphIt                CD 0.764 RMS 1.076 H95 2.417 IoU 0.781 NC 0.756 F 0.750 prims 63.1 params 252 t 1.7
+  64 PrimitiveAnything      CD 1.847 RMS 2.485 H95 6.022 IoU 0.567 NC 0.797 F 0.348 prims 32.0 params 288 t 20.7
+ 128 DPC (ours)             CD 0.172 RMS 0.377 H95 0.876 IoU 0.956 NC 0.939 F 0.967 prims 128.0 params 1408 t 9.4
+ 128 Marching-Primitives    CD 0.255 RMS 0.476 H95 1.122 IoU 0.939 NC 0.933 F 0.966 prims 70.2 params 772 t 38.3
+wins N=8: DPC (ours) 4, Marching-Primitives 3, Light-SQ 3, MorphIt 1, PrimitiveAnything 1
+wins N=16: DPC (ours) 4, Marching-Primitives 5, Light-SQ 3, MorphIt 0, PrimitiveAnything 0
+wins N=32: DPC (ours) 5, Marching-Primitives 6, Light-SQ 1, MorphIt 0, PrimitiveAnything 0
+wins N=64: DPC (ours) 7, Marching-Primitives 4, Light-SQ 1, MorphIt 0, PrimitiveAnything 0

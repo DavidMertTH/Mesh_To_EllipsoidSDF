@@ -1,0 +1,4 @@
+[
+ ["In a fight animation, this reduces the mean deviation of rigidly moved primitives from 0.53\\,\\% to 0.17\\,\\% of the body height at the same bind-pose accuracy (\\cref{fig:boneaware}).",
+  "In random poses, it reduces the Chamfer distance of rigidly moved primitives from 6.4 to 2.7\\,mm at almost the same bind-pose accuracy (\\cref{fig:boneaware,sec:eval-ablation})."]
+]

@@ -1,0 +1,8 @@
+[
+ ["six of our own (bunny, the character of \\cref{sec:eval-pose}, giraffe, horse, fish, bird) and six from the MorphIt repository (lion, teapot, mug, boot, school bus, toaster), the latter three being thin-walled.",
+  "six we selected (bunny, the character of \\cref{sec:eval-pose}, giraffe, horse, fish, bird) and six from the MorphIt repository (lion, teapot, mug, boot, school bus, toaster), of which mug, boot and school bus are thin-walled."],
+ ["The difference is that \\dpc reaches a given accuracy with a predictable budget and in roughly constant time (6--9\\,s), whereas the time of Marching-Primitives grows with the number of primitives.",
+  "The difference is that \\dpc reaches a given accuracy with a predictable budget and in roughly constant time (6--10\\,s), whereas the time of Marching-Primitives grows with the number of primitives."],
+ ["On thin-walled objects, all methods struggle; \\dpc is best on the mug but worse than Marching-Primitives on the boot.",
+  "On thin-walled objects, all methods struggle; at $N = 64$, \\dpc is best on the mug (0.18 vs.\\ 0.29 for Marching-Primitives) but worse on the boot (0.45 vs.\\ 0.32)."]
+]

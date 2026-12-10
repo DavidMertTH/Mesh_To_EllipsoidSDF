@@ -1,0 +1,9 @@
+We refitted the Mixamo character three times with each component of the base fit disabled and three times with the full configuration, and measured each base in the bind pose and, moved rigidly by its bones, in 50 random poses (\cref{tab:ablation}). Bone-aware fitting matters most: without it, the bind-pose fit is slightly better (0.72 against 0.77\,mm), but in random poses the mean distance error grows 1.5-fold, the RMS error 1.7-fold, the 95th percentile from 10.7 to 18.8\,mm and the normal error from 14.5 to 17.9 degrees. Detail zones make the hands three times more accurate (0.35 against 1.14\,mm). Without maintenance, the fit keeps its initial 166 primitives, and the bind-pose error grows by 10\,\%. Equal gap and protrusion weights raise the bind-pose error by 6\,\%; the normal term shows no measurable effect at this budget.
+
+\begin{table}[t]
+    \caption{Ablation of the base fit: mean $\pm$ standard deviation over three runs. MAE and RMS in mm (height 1.80\,m); NE: normal error in degrees; hands: MAE at the hands. Random: 50 random poses with rigidly moved primitives. The variants use 193 primitives (no maintenance: 166) of a budget of 200.}
+    \label{tab:ablation}
+    \footnotesize
+    \setlength{\tabcolsep}{1.6pt}
+    \input{tables/ablation_field}
+\end{table}

@@ -1,0 +1,42 @@
+\section{Posable Superquadric Compositions}
+\label{sec:representation}
+
+A \dpc approximates a body $\Omega$ with exact signed distance field (SDF) $\phi$, negative inside, by the union of $n$ superquadrics,
+\begin{equation}
+    \bphi(\vect{p}) = \min_{i=1,\dots,n} d_i\bigl(R_i^\top(\vect{p} - \vect{c}_i)\bigr),
+    \label{eq:dpc}
+\end{equation}
+where primitive $i$ has center $\vect{c}_i$, rotation $R_i$ and a distance function $d_i$ in its local frame. In a posable composition, all of these depend on the pose of the character.
+
+\paragraph{Superquadrics.} With semi-axes $a_1, a_2, a_3$ and shape exponents $\varepsilon_1, \varepsilon_2$, the inside--outside function of a superquadric is \cite{barr1981superquadrics}
+\begin{equation}
+    F(\vect{q}) = \Bigl( \bigl|\tfrac{x}{a_1}\bigr|^{2/\varepsilon_2} + \bigl|\tfrac{y}{a_2}\bigr|^{2/\varepsilon_2} \Bigr)^{\varepsilon_2/\varepsilon_1} + \bigl|\tfrac{z}{a_3}\bigr|^{2/\varepsilon_1},
+    \label{eq:superquadric}
+\end{equation}
+with $F < 1$ inside and $F = 1$ on the surface. Together with center and rotation, eleven numbers describe spheres, ellipsoids, rounded boxes, cylinders and the shapes in between. We keep the exponents in $(0.1, 2)$, where the superquadric is \emph{convex}: $\beta = F^{\varepsilon_1/2}$ is a nested $p$-norm of the scaled point with $p = 2/\varepsilon \geq 1$, i.e.\ the gauge function of the body. It equals one on the surface and grows linearly along every ray from the center, so the ray through $\vect{q}$ meets the surface at the radial point $\vect{q}_{\text{rad}} = \vect{q}/\beta(\vect{q})$.
+
+\paragraph{Distance estimate.} The exact distance to a superquadric has no closed form. The radial distance $d_{\text{rad}} = (1 - \beta^{-1})\lVert\vect{q}\rVert$, used by \citet{liu2023} and in early superquadric recovery \cite{gross1988error,whaite1991uncertainty}, overestimates it wherever the surface is oblique to the ray. \dpc instead applies the first-order estimate $f / \lVert \nabla f \rVert$ \cite{taubin1994distance} to $f = \beta - 1$:
+\begin{equation}
+    d(\vect{q}) = \frac{\beta(\vect{q}) - 1}{\lVert \nabla\beta(\vect{q}) \rVert}.
+    \label{eq:sq-distance}
+\end{equation}
+For ellipsoids this is the approximation of \citet{quilezellipsoids}, for a sphere it is exact, and it never overestimates the distance (\cref{sec:collision}). We evaluate $\log\beta$ with the log-sum-exp trick, so that the powers of \cref{eq:superquadric} cannot overflow, and regularize the denominator near the center.
+
+\paragraph{Following the skeleton.} A pose $P$ is given by the local rotation of every bone relative to the bind pose $P_0$, a unit quaternion $\vect{r}_\ell(P)$, within a range of angles per joint axis (for humanoids, a fixed profile informed by clinical range-of-motion data). Primitive $i$ is stored in the bind frame of its primary bone $b_i$, and its center is moved like a skinned vertex by its attachment bones $j$ with weights $\hat{w}_{ij}$, both chosen by the base fit (\cref{sec:boneaware}),
+\begin{equation}
+    \vect{c}_i^{\text{w}}(P) = \sum_j \hat{w}_{ij}\, M_j(P)\, M_j(P_0)^{-1} M_{b_i}(P_0)\, \vect{c}_i ,
+    \label{eq:motion}
+\end{equation}
+where $M_j$ is the world transform of bone $j$; its rotation follows the normalized, sign-aligned weighted average of the bone rotations.
+
+\paragraph{Pose-dependent changes.} On top of this rigid motion, a pose model predicts for every primitive a vector $\vect{y}_i(P) \in \mathbb{R}^{11}$ in the bone frame: a center offset $\Delta\vect{c}_i$, logarithmic semi-axis changes $\Delta\vect{s}_i$, a rotation vector $\boldsymbol{\omega}_i$ and logarithmic exponent changes $\Delta\ln\boldsymbol{\varepsilon}_i$,
+\begin{equation}
+    \begin{aligned}
+    \vect{c}_i &= \vect{c}_i^0 + \Delta\vect{c}_i, &
+    a_{i,k} &= a_{i,k}^0\, e^{\Delta s_{i,k}}, \\
+    R_i &= R_i^0 \operatorname{Exp}(\boldsymbol{\omega}_i), &
+    \varepsilon_{i,l} &= \varepsilon_{i,l}^0\, e^{\Delta \ln \varepsilon_{i,l}} ,
+    \end{aligned}
+    \label{eq:changes}
+\end{equation}
+with the exponents clamped to $[0.1, 2]$, which keeps every changed primitive convex. The logarithms make size changes relative, so the same value means the same on a finger and on the torso. $\vect{y}_i = \vect{0}$ is the base fit, and the number and order of the primitives never change.

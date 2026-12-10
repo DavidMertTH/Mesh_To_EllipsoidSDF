@@ -50,6 +50,49 @@ _MIN_SAMPLES = 5
 # An output is kept only if its leave-one-out error is below this fraction of
 # the error of predicting zero (= no morph).
 _GATE = 1.0
+# An attachment bone more than CONTEXT_NEAR_BONES joints away from the
+# primitive's bone joins its function inputs only from this share of the
+# attachment on (the own bone, its parent and its children always do, nearer
+# attachment bones from any weight).  Skin weights can carry tiny leaked
+# influences of distant bones (SMPL-X: 0.01 % of the left shoulder at the
+# knee); as an input, such a bone lets the function learn chance correlations
+# of the random training poses, and the primitive then moves with an
+# unrelated joint.  A threshold for every attachment bone (also the near
+# ones) cost 2-3 % test error on two SMPL-X bodies (2026-12-07).
+CONTEXT_MIN_ATTACHMENT = 0.02
+CONTEXT_NEAR_BONES = 2
+
+
+def _tree_distance(parents, a: int, b: int) -> int:
+    """Number of joints between bones *a* and *b* in the skeleton tree."""
+    up, x, steps = {}, int(a), 0
+    while x >= 0:
+        up[x] = steps
+        x, steps = int(parents[x]), steps + 1
+    x, steps = int(b), 0
+    while x >= 0:
+        if x in up:
+            return up[x] + steps
+        x, steps = int(parents[x]), steps + 1
+    return len(parents)                      # separate trees
+
+
+def context_joints(base: BoneLocalEllipsoids, i: int, assignments, parents, varying) -> list[int]:
+    """Joints whose rotations drive primitive *i*: its bone, the bone's parent
+    and children and its attachment bones (distant ones only with at least
+    ``CONTEXT_MIN_ATTACHMENT`` of the attachment); varying joints only."""
+    bones = len(parents)
+    bone = int(assignments[i])
+    joints = {bone}
+    if parents[bone] >= 0:
+        joints.add(int(parents[bone]))
+    joints.update(int(child) for child in np.flatnonzero(parents == bone))
+    if base.attachment_joints is not None and base.attachment_weights is not None:
+        joints.update(int(j) for j, w in zip(base.attachment_joints[i], base.attachment_weights[i])
+                      if w > 1e-6 and 0 <= j < bones
+                      and (w >= CONTEXT_MIN_ATTACHMENT
+                           or _tree_distance(parents, bone, int(j)) <= CONTEXT_NEAR_BONES))
+    return sorted(j for j in joints if varying[j])
 
 
 def joint_features(logs: np.ndarray) -> np.ndarray:
@@ -179,16 +222,7 @@ class JointFunctionModel:
         return np.asarray(rows)
 
     def _context(self, i, assignments, parents, varying, bones):
-        bone = int(assignments[i])
-        joints = {bone}
-        if parents[bone] >= 0:
-            joints.add(int(parents[bone]))
-        joints.update(int(child) for child in np.flatnonzero(parents == bone))
-        base = self._base
-        if base.attachment_joints is not None and base.attachment_weights is not None:
-            joints.update(int(j) for j, w in zip(base.attachment_joints[i], base.attachment_weights[i])
-                          if w > 1e-6 and 0 <= j < bones)
-        return sorted(j for j in joints if varying[j])
+        return context_joints(self._base, i, assignments, parents[:bones], varying)
 
     # ── runtime ──
     @property
@@ -220,7 +254,7 @@ class JointFunctionModel:
         logs = np.asarray(logs, dtype=np.float64)
         out = np.zeros((len(logs), OUTPUTS))
         joints, active = self.contexts[index], self._outputs[index]
-        if joints and len(active):
+        if joints and len(active) and len(logs):       # no training poses: nothing to predict
             out[:, active] = self._function(index, joint_features(logs[:, joints]).reshape(len(logs), -1))
         return np.clip(out, self._low[index], self._high[index])
 
@@ -235,7 +269,7 @@ class JointFunctionModel:
         fitted = self.primitive_deltas(index, self._train_logs)
         held_out = np.zeros_like(targets)
         joints, active = self.contexts[index], self._outputs[index]
-        if joints and len(active):
+        if joints and len(active) and len(targets):
             features = _design(joint_features(self._train_logs[:, joints]).reshape(len(targets), -1))
             held_out[:, active] = _ridge_loo(features, targets[:, active])[2]
         return targets, fitted, held_out

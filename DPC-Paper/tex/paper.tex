@@ -1,0 +1,59 @@
+\documentclass[acmtog,nonacm,anonymous]{acmart}
+% Layout: ACM TOG / SIGGRAPH two-column style. "nonacm" removes the ACM reference
+% format and copyright block for this preprint; replace by the venue options at submission.
+% "anonymous" hides author and affiliation for double-blind review.
+
+\usepackage{booktabs}
+\usepackage{siunitx}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{multirow}
+\usepackage{tabularx}
+\usepackage{subcaption}
+\usepackage{xspace}
+\usepackage[capitalise,noabbrev]{cleveref}
+\raggedbottom
+\hyphenation{super-quad-ric super-quad-rics Pro-po-si-tion}
+\setlength{\emergencystretch}{1em}
+
+\sisetup{detect-all,group-separator={\,},group-minimum-digits=4}
+\crefname{proposition}{Proposition}{Propositions}
+\citestyle{acmauthoryear}
+
+\newcommand{\dpc}{DPC\xspace}
+\newcommand{\pending}[1]{\textcolor{red}{[#1]}}   % SuperFit numbers still running; must be empty before submission
+\newcommand{\bphi}{\hat{\phi}}
+\newcommand{\vect}[1]{\mathbf{#1}}
+\newtheorem{proposition}{Proposition}
+
+\begin{document}
+
+\title{Dynamic Primitive Compositions: Posable Superquadric Distance Fields for Animated Characters}
+
+\author{David Mertens}
+\affiliation{\institution{TH K\"oln -- University of Applied Sciences}\country{Germany}}
+
+\input{sec_abstract}
+
+\begin{teaserfigure}
+  \centering
+  \includegraphics[width=\textwidth]{fig/teaser}
+  \caption{A Dynamic Primitive Composition (DPC) approximates a rigged character by convex superquadrics that follow its skeleton and change their shape with its pose; each color is one primitive. (a) The base fit in the bind pose, here with 296 primitives. (b) Forearm and hand, fitted in a detail zone on a finer grid. (c) The hip, where torso and thigh primitives meet. (d) A frame of a motion-captured animation that was not used for fitting: neural joint functions, fitted directly to the skinned mesh in random poses, change each primitive with the pose. The evaluation uses a 195-primitive fit of the same character.}
+  \label{fig:teaser}
+\end{teaserfigure}
+
+\maketitle
+
+\input{sec_intro}
+\input{sec_related}
+\input{sec_background}
+\input{sec_basefit}
+\input{sec_pose}
+\input{sec_eval}
+\input{sec_collision}
+\input{sec_limits}
+
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{references}
+
+\end{document}

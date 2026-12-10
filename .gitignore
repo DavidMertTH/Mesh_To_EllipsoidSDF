@@ -37,3 +37,15 @@ __pycache__/
 # pose_eval: fit/evaluation outputs and run logs (generated locally).
 /pose_eval/out/
 /pose_eval/*.log
+
+# Cached posed-skin distance grids of the bone-aware fit (bone_motion.PosedSkinGrid).
+/cache/
+
+# DPC-Paper: generated renders, build outputs, page previews and backups (local only).
+/DPC-Paper/renders/
+/DPC-Paper/preview/
+/DPC-Paper/review/
+/DPC-Paper/backup/
+/DPC-Paper/tex/build/
+/DPC-Paper/tex/build_preview/
+/DPC-Paper/**/.latex-out/

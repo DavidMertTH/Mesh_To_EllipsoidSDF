@@ -1,0 +1,44 @@
+\section{Joint Functions}
+\label{sec:pose}
+
+Rigidly moved primitives cannot follow skin that bends, stretches and folds: they leave gaps on one side of a joint and protrude on the other (\cref{fig:pose-errors}, left). Bone-aware fitting reduces this error but cannot remove it. \dpc therefore makes the change $\vect{y}_i$ of every primitive (\cref{eq:changes}) a function of the pose. Which function turns out to matter less than what it is fitted to (\cref{sec:eval-pose}).
+
+\paragraph{Joint context.} A primitive only depends on the joints near it: its primary bone, that bone's parent and children, and its attachments. Bending one elbow thus cannot change the other arm, and a model trained on a limited set of poses cannot pick up spurious correlations between distant joints, as \citet{osman2020star} observed for the pose correctives of SMPL \cite{loper2015smpl}.
+
+\paragraph{Polynomial joint functions.} For each context joint, the quaternion $\vect{r} = (r_x, r_y, r_z, r_w)$ gives 13 features
+\begin{equation}
+    \vect{f}(\vect{r}) = (r_x,\, r_y,\, r_z,\, r_w - 1,\, r_x^2,\, r_y^2,\, r_z^2,\, r_x r_y,\, r_x r_z,\, r_y r_z,\, r_x^3,\, r_y^3,\, r_z^3),
+    \label{eq:features}
+\end{equation}
+all of which vanish in the bind pose, like the pose-corrective blend shapes of SMPL and STAR. Squares and products allow responses that are not linear in the rotation, such as a bulge that grows when a joint bends in either direction. With the concatenated features $\vect{f}_i(P)$ of the context joints, the change is the clamped affine map
+\begin{equation}
+    \vect{y}_i(P) = \operatorname{clamp}\bigl(W_i^\top \vect{f}_i(P) + \vect{k}_i,\; \vect{y}_i^{\text{low}},\; \vect{y}_i^{\text{high}}\bigr),
+    \label{eq:jf}
+\end{equation}
+whose bounds extend the range seen in training by 10\,\% and limit extrapolation. The constant $\vect{k}_i$ is only needed for the baseline below; the direct fit keeps it at zero, so the bind pose is exact.
+
+\paragraph{Neural joint functions.} A small per-primitive MLP with one hidden layer of $n_h = 32$ units learns its own features:
+\begin{equation}
+    \vect{y}_i(P) = \operatorname{clamp}\Bigl(W_i^\top \bigl(\tanh(U_i^\top \vect{f}_i(P) + \vect{u}_i) - \tanh(\vect{u}_i)\bigr),\; \vect{y}_i^{\text{low}},\; \vect{y}_i^{\text{high}}\Bigr).
+    \label{eq:njf}
+\end{equation}
+Subtracting $\tanh(\vect{u}_i)$ keeps the bind pose exact, and the bounded activation keeps the output bounded far outside the training poses. As in the rig approximation of \citet{bailey2018fast}, a skinning-like motion carries the coarse deformation, and the network only learns the non-linear remainder.
+
+\subsection{Fitting joint functions directly}
+\label{sec:directfit}
+
+The target in pose $P$ is the mesh deformed by linear blend skinning, the deformation that game engines apply. We fit the joint functions \emph{directly} to this mesh, jointly for all primitives and over many random poses. The training set consists of 1000 random poses inside the joint limits; in two thirds of them every joint rotates about all its free axes, in the rest each joint moves with probability one half. For each pose, 18\,000 samples are drawn on and near the skinned surface (a third on it, the others offset along the normal by $\mathcal{N}(0, (0.5h)^2)$ and $\mathcal{N}(0, (3h)^2)$), with exact signed distances. Since skinning makes the surface intersect itself in strongly bent joints, signs come from the winding number, and samples on \emph{buried} skin, folded inside another body part, are excluded. For a sample $\vect{p}$ with target $\phi$, the prediction is the minimum over its 16 nearest primitives, and with the scaled residual $r = (\bphi - \phi)/h$ the loss is
+\begin{equation}
+    \begin{split}
+    L_{\text{geo}} = \frac{1}{|\mathcal{B}|}\sum_{\vect{p}\in\mathcal{B}} \Bigl[ & w_{\vect{p}} H_{0.25}(r)
+      + [\phi > 0]\max\bigl(-\tfrac{\bphi}{h}, 0\bigr)^2 \\
+      & + [\phi < 0]\max\bigl(\tfrac{\bphi}{h}, 0\bigr)^2 \Bigr],
+    \end{split}
+    \label{eq:directloss}
+\end{equation}
+a Huber data term with weight $w_{\vect{p}} = 1$ for $|\phi| < 3h$ and $0.25$ otherwise, plus quadratic protrusion and gap penalties and a weak $L_2$ regularization. Coefficients start at zero, so the fit starts from the rigid motion. Adam runs over minibatches of eight poses until the error on 30 validation poses improves by less than 1\,\% within 500 steps. On the GPU, a fused kernel evaluates only the winning primitive of each sample on the autodiff tape and is replayed as a CUDA graph; a fit of 195 primitives, including the sampling of all poses, takes about 14\,s.
+
+\subsection{Baseline: morph targets}
+\label{sec:morph}
+
+Following pose space deformation \cite{lewis2000pose}, the morph targets refit the primitives in example poses and interpolate the changes. Every unlocked joint axis is swept in steps of $30^\circ$ over the central 90\,\% of its range in four phase-shifted passes, which yields 63 poses for a 65-bone humanoid. Each pose is fitted for 1000 steps with the base-fit objective, starting from the most similar pose fitted so far and regularized towards it and towards the base; the keys keep the centers fixed, since free centers made the independent fits unstable. At run time, each bone blends its six nearest keys with inverse-distance weights over the rotation distance, smoothed over time. \emph{JF keys} are polynomial joint functions regressed on these keys instead of the skinned mesh; they need the constant $\vect{k}_i$, because all keys share an offset.

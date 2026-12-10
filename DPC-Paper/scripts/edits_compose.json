@@ -1,0 +1,14 @@
+[
+ [
+  "tpose, arm, fight = load(\"tpose\"), load(\"arm\"), load(\"fight\")",
+  "SUFFIX = sys.argv[1] if len(sys.argv) > 1 else \"\"     # e.g. 300: renders/tpose300.png ...\nCOUNT = sys.argv[2] if len(sys.argv) > 2 else \"195\"\ntpose, arm, fight = load(\"tpose\" + SUFFIX), load(\"arm\" + SUFFIX), load(\"fight\" + SUFFIX)"
+ ],
+ [
+  "\"(a) Bind pose, 195 superquadrics\"",
+  "f\"(a) Bind pose, {COUNT} superquadrics\""
+ ],
+ [
+  "from pathlib import Path\n",
+  "import sys\nfrom pathlib import Path\n"
+ ]
+]

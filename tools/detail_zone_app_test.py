@@ -63,7 +63,7 @@ class DetailZoneAppTest(unittest.TestCase):
         cls._patches = [
             mock.patch.object(app_settings, "save"),
             mock.patch.object(app_settings, "save_panel"),
-            mock.patch.object(MainWindow, "_restore_workspace_layout", new=lambda self: False),
+            mock.patch.object(MainWindow, "_restore_workspace_state", new=lambda self: False),
             mock.patch.object(MainWindow, "_save_workspace_layout", new=lambda self: None),
         ]
         for patch in cls._patches:

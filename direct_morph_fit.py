@@ -72,7 +72,7 @@ import direct_fit_kernels as kernels
 from animation_preview import random_multi_axis_poses
 from bone_ellipsoid_mapper import BoneLocalEllipsoids
 from detail_zones import surface_samples
-from morph_function import FEATURES_PER_JOINT, OUTPUTS, joint_features
+from morph_function import FEATURES_PER_JOINT, OUTPUTS, context_joints, joint_features
 from native_morph import _multiply_quats, _pose_rotations, _rotation_logs, _unit_quaternions
 from pose_correctives import PoseCorrectiveLibrary
 from rig_world_transform import RigWorldTransform
@@ -91,6 +91,9 @@ BURIED_OFFSET = 0.3
 SAMPLE_GROUP = 16
 REFRESH_ELEMENTS = 1 << 25
 GRAPH_WARMUP = 3
+# Motion penalty: surface motion of an exponent change per unit of log exponent,
+# relative to the primitive size (e 1 -> 0.5 moves the 45° point by ~0.19 r).
+MOTION_EXPONENT_FACTOR = 0.3
 
 
 class DirectFitCanceled(RuntimeError):
@@ -277,7 +280,7 @@ def visible_skin(computer, points, normals, offset) -> np.ndarray:
 def build_pose_data(torch, rigged, base: BoneLocalEllipsoids, base_pose, poses, *, device="cuda",
                     surface=8000, near=8000, wide=8000, scale=0.0086, seed=0, with_samples=True,
                     skip_buried=True, winding_sign=None, log=print, should_stop=None,
-                    progress=None, fast=True) -> PoseData:
+                    progress=None, fast=True, thin: "ThinSampling | None" = None) -> PoseData:
     """Joint features, pose maps and (optionally) SDF samples of *poses*.
 
     ``scale`` is the length unit of the offsets (about one voxel at grid 256):
@@ -286,6 +289,8 @@ def build_pose_data(torch, rigged, base: BoneLocalEllipsoids, base_pose, poses, 
     part (``PoseData.keep``), see the module notes.  ``winding_sign`` (default:
     like ``skip_buried``) signs the targets by winding number, so points where
     two body parts overlap count as inside (ray parity calls them outside).
+    ``thin`` (``ThinSampling``) draws more samples on thin parts and narrows
+    the offsets there; None = area-uniform with the global offsets.
 
     ``fast`` (on CUDA) samples on the GPU and queries the mesh SDF of
     ``SAMPLE_GROUP`` poses per launch, with the outward side of every face
@@ -297,7 +302,8 @@ def build_pose_data(torch, rigged, base: BoneLocalEllipsoids, base_pose, poses, 
     if with_samples and fast and kernels.available(device) and torch.cuda.is_available():
         return _build_pose_data_fast(torch, rigged, base, base_pose, poses, device=device, surface=surface,
                                      near=near, wide=wide, scale=scale, seed=seed, skip_buried=skip_buried,
-                                     winding=winding, log=log, should_stop=should_stop, progress=progress)
+                                     winding=winding, log=log, should_stop=should_stop, progress=progress,
+                                     thin=thin)
     started = time.perf_counter()
     skeleton = rigged.skeleton
     transform = RigWorldTransform(skeleton, base)
@@ -305,6 +311,8 @@ def build_pose_data(torch, rigged, base: BoneLocalEllipsoids, base_pose, poses, 
     computer = SdfComputer(device=device, winding_sign=winding) if with_samples else None
     faces = np.asarray(rigged.faces, np.int32)
     rng = np.random.default_rng(seed)
+    kinds = _sample_kinds(surface, near, wide)
+    caps = thin.caps() if thin is not None else None
     for k, pose in enumerate(poses):
         if should_stop is not None and should_stop():
             raise DirectFitCanceled("stopped while sampling poses")
@@ -321,7 +329,12 @@ def build_pose_data(torch, rigged, base: BoneLocalEllipsoids, base_pose, poses, 
                             skeleton.compute_skin_matrices(pose))
         computer.set_mesh(np.asarray(verts, np.float32), faces)
         total = surface + near + wide
-        pts, nrm = surface_samples(verts, faces, total, seed=int(rng.integers(1 << 30)))
+        if thin is None:
+            pts, nrm = surface_samples(verts, faces, total, seed=int(rng.integers(1 << 30)))
+        else:
+            pts, nrm, face = _surface_samples_weighted(verts, faces, total,
+                                                       np.random.default_rng(int(rng.integers(1 << 30))),
+                                                       thin.factor)
         tiny = np.float32(1e-4 * float(np.max(np.ptp(pts, axis=0))))
         outward = computer.query_points(pts + tiny * nrm) - computer.query_points(pts - tiny * nrm)
         nrm = nrm * np.where(outward >= 0, 1.0, -1.0)[:, None].astype(np.float32)
@@ -330,6 +343,9 @@ def build_pose_data(torch, rigged, base: BoneLocalEllipsoids, base_pose, poses, 
         shift = np.zeros((total, 1), np.float32)
         shift[surface:surface + near] = rng.normal(0, .5 * scale, (near, 1))
         shift[surface + near:] = rng.normal(0, 3.0 * scale, (wide, 1))
+        if caps is not None:              # N(0, min(σ, cap)) = N(0, σ) · min(1, cap / σ)
+            sigma = np.array([1.0, .5 * scale, 3.0 * scale], np.float32)[kinds]
+            shift[:, 0] *= np.minimum(1.0, caps[kinds, face] / np.maximum(sigma, 1e-30))
         p = np.ascontiguousarray(pts + shift * nrm, np.float32)
         points.append(p)
         targets.append(computer.query_points(p))
@@ -371,12 +387,124 @@ def outward_face_signs(computer, vertices, faces):
     return np.where(votes >= 0, 1.0, -1.0).astype(np.float32), np.abs(votes) < len(centres)
 
 
-def _surface_samples_torch(torch, vertices, faces, count, generator):
-    """``surface_samples`` on the device: area-uniform points, unit winding normals and their faces."""
+# Inward rays of the face thickness: the face normal plus a ring at this
+# half-angle (rad), from these barycentric points of every face.
+THICKNESS_CONE = 0.5
+THICKNESS_RING = 8
+THICKNESS_POINTS = ((1 / 3, 1 / 3, 1 / 3), (.6, .2, .2), (.2, .6, .2), (.2, .2, .6))
+
+
+def face_thickness(vertices, faces, *, device="cuda", winding_sign=True) -> np.ndarray:
+    """Feature diameter ``(F,)`` below every face of the (rest) mesh, NaN where unresolved.
+
+    The median distance along inward rays (the face normal and a cone of
+    ``THICKNESS_CONE`` around it, a shape-diameter estimate) from a few
+    points of the face to the opposite skin.  A finger gets about its
+    diameter, also at its tip (the cone rays leave through the side), a
+    torso face its depth.  Skinning keeps it about right in every pose.
+    """
+    v = np.asarray(vertices, np.float64)
+    f = np.asarray(faces, np.int64)
+    computer = SdfComputer(device=device, winding_sign=winding_sign)
+    computer.set_mesh(v.astype(np.float32), f.astype(np.int32))
+    sign, _ = outward_face_signs(computer, v, f)
+    tri = v[f]
+    cross = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    inward = -sign[:, None] * cross / np.maximum(np.linalg.norm(cross, axis=1, keepdims=True), 1e-30)
+    # An orthonormal frame around every inward normal for the cone.
+    helper = np.where(np.abs(inward[:, :1]) < .9, [[1.0, 0, 0]], [[0, 1.0, 0]])
+    a = np.cross(inward, helper)
+    a /= np.maximum(np.linalg.norm(a, axis=1, keepdims=True), 1e-30)
+    b = np.cross(inward, a)
+    phi = 2 * np.pi * np.arange(THICKNESS_RING) / THICKNESS_RING
+    ring = (np.cos(THICKNESS_CONE) * inward[:, None]
+            + np.sin(THICKNESS_CONE) * (np.cos(phi)[None, :, None] * a[:, None]
+                                        + np.sin(phi)[None, :, None] * b[:, None]))
+    dirs = np.concatenate([inward[:, None], ring], 1)                                   # (F, R, 3)
+    extent = float(np.max(np.ptp(v, axis=0)))
+    nudge = 1e-5 * extent                                       # start just inside the own face
+    starts = np.stack([(tri * np.asarray(w)[None, :, None]).sum(1) for w in THICKNESS_POINTS], 1)   # (F, S, 3)
+    origins = starts[:, :, None] + nudge * inward[:, None, None]                        # (F, S, 1, 3)
+    origins = np.broadcast_to(origins, (len(f), len(THICKNESS_POINTS), dirs.shape[1], 3))
+    directions = np.broadcast_to(dirs[:, None], origins.shape)
+    hits = kernels.ray_distances(v, f, origins.reshape(-1, 3), directions.reshape(-1, 3), 2.0 * extent,
+                                 device=device).reshape(len(f), -1)
+    with np.errstate(all="ignore"):
+        out = np.nanmedian(np.where(hits > 2 * nudge, hits, np.nan), axis=1)
+    return out.astype(np.float32)
+
+
+@dataclass(frozen=True, eq=False)
+class ThinSampling:
+    """Thickness-adaptive samples: more of them on thin parts, offsets at their scale.
+
+    Area-uniform samples put few points on fingers and toes, and the offset
+    samples (N(0, 0.5·scale) and N(0, 3·scale), scale ≈ one voxel at 256)
+    are as wide as a finger is thick, so its tip is barely seen.  The bind
+    refit of the motion split then made finger SQs long and pointy (ε 0.6
+    → 1.5, tips 10-20 mm out of the skin, SMPL-X 2026-12-08).
+
+    ``factor`` (F,): faces are drawn by area × (reference / thickness) **
+    ``power`` (``thin_sampling``, reference = the area-weighted median).
+    The offset spreads are at most ``near`` / ``wide`` × the face's
+    thickness (0 = the global spreads only).  Unresolved faces count as
+    the reference thickness.
+    """
+    thickness: np.ndarray
+    factor: np.ndarray
+    near: float = 0.0
+    wide: float = 0.0
+
+    @classmethod
+    def from_mesh(cls, vertices, faces, *, power=1.0, near=0.0, wide=0.0, device="cuda",
+                  winding_sign=True) -> "ThinSampling":
+        from thin_sampling import inverse_thickness_factors, positive_weighted_median
+        thickness = face_thickness(vertices, faces, device=device, winding_sign=winding_sign)
+        v = np.asarray(vertices, np.float64)
+        tri = v[np.asarray(faces, np.int64)]
+        area = .5 * np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
+        reference = positive_weighted_median(thickness, area)
+        factor = inverse_thickness_factors(thickness, float(power), reference=reference)
+        filled = np.where(np.isfinite(thickness) & (thickness > 0), thickness,
+                          reference if reference is not None else np.inf)
+        return cls(filled.astype(np.float32), factor.astype(np.float32), float(near), float(wide))
+
+    def caps(self) -> np.ndarray:
+        """``(3, F)`` largest offset spread per sample kind (surface, near, wide) and face."""
+        inf = np.full_like(self.thickness, np.inf)
+        return np.stack([inf, self.near * self.thickness if self.near > 0 else inf,
+                         self.wide * self.thickness if self.wide > 0 else inf]).astype(np.float32)
+
+
+def _sample_kinds(surface: int, near: int, wide: int) -> np.ndarray:
+    """0 = surface, 1 = near, 2 = wide for every sample of one pose."""
+    return np.repeat(np.arange(3), [int(surface), int(near), int(wide)])
+
+
+def _surface_samples_weighted(vertices, faces, count, rng, factor):
+    """``surface_samples`` with faces drawn by area × *factor*; also returns the faces."""
+    v = np.asarray(vertices, np.float64)
+    tri = v[np.asarray(faces, np.int64)]
+    cross = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    area = .5 * np.linalg.norm(cross, axis=1)
+    mass = area * np.asarray(factor, np.float64)
+    idx = rng.choice(len(mass), size=int(count), p=mass / mass.sum())
+    r1, r2 = rng.random(int(count)), rng.random(int(count))
+    s1 = np.sqrt(r1)
+    bary = np.stack([1 - s1, s1 * (1 - r2), s1 * r2], axis=1)
+    pts = np.einsum("pk,pkj->pj", bary, tri[idx])
+    normals = cross[idx] / np.maximum(2.0 * area[idx, None], 1e-30)
+    return pts.astype(np.float32), normals.astype(np.float32), idx
+
+
+def _surface_samples_torch(torch, vertices, faces, count, generator, factor=None):
+    """``surface_samples`` on the device: area-uniform points (area × *factor* with a
+    ``(F,)`` *factor*), unit winding normals and their faces."""
     tri = vertices[faces]                                                     # (F, 3, 3)
     cross = torch.linalg.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0], dim=1)
     area = .5 * cross.norm(dim=1)
-    face = torch.multinomial(area, int(count), replacement=True, generator=generator)
+    mass = area if factor is None else area * factor
+    face = torch.multinomial(mass, int(count), replacement=True, generator=generator)
     r1 = torch.rand(int(count), device=vertices.device, generator=generator)
     r2 = torch.rand(int(count), device=vertices.device, generator=generator)
     s1 = r1.sqrt()
@@ -386,7 +514,7 @@ def _surface_samples_torch(torch, vertices, faces, count, generator):
 
 
 def _build_pose_data_fast(torch, rigged, base, base_pose, poses, *, device, surface, near, wide, scale, seed,
-                          skip_buried, winding, log, should_stop, progress) -> PoseData:
+                          skip_buried, winding, log, should_stop, progress, thin=None) -> PoseData:
     """``build_pose_data`` with samples on the GPU (see its ``fast`` notes)."""
     import warp as wp
     started = time.perf_counter()
@@ -407,6 +535,11 @@ def _build_pose_data_fast(torch, rigged, base, base_pose, poses, *, device, surf
     keep = torch.empty((count, total), dtype=torch.float32, device=device) if skip_buried else None
     sigma = torch.cat([torch.zeros(surface), torch.full((near,), .5 * scale),
                        torch.full((wide,), 3.0 * scale)]).to(device)
+    factor = caps = None
+    if thin is not None:
+        factor = torch.as_tensor(thin.factor, dtype=torch.float32, device=device)
+        caps = torch.as_tensor(thin.caps(), device=device)
+        kinds = torch.as_tensor(_sample_kinds(surface, near, wide), device=device)
     generator = torch.Generator(device=device)
     generator.manual_seed(int(seed))
     features, linear, offset, prefix = [], [], [], []
@@ -431,11 +564,12 @@ def _build_pose_data_fast(torch, rigged, base, base_pose, poses, *, device, surf
                 mesh = wp.Mesh(points=wp.from_torch(v, dtype=wp.vec3), indices=wp.from_torch(indices),
                                support_winding_number=use_winding)
                 meshes.append((mesh, v))
-                pts, nrm, face = _surface_samples_torch(torch, v, face_index, total, generator)
+                pts, nrm, face = _surface_samples_torch(torch, v, face_index, total, generator, factor)
                 nrm = nrm * sign_t[face, None]
                 if unsure_t is not None:
                     nrm = _orient_unsure(torch, mesh, v, pts, nrm, unsure_t[face], use_winding)
-                shift = torch.randn(total, device=device, generator=generator) * sigma
+                spread = sigma if caps is None else torch.minimum(sigma, caps[kinds, face])
+                shift = torch.randn(total, device=device, generator=generator) * spread
                 p = pts + shift[:, None] * nrm
                 points[s] = p
                 queries.append(p)
@@ -652,17 +786,7 @@ class DirectFunctionFit:
             varying = np.array([any(b.joint_dof.enabled) for b in skeleton.bones])
         assignments = np.asarray(base.bone_assignments, dtype=int)
         parents = np.array([bone.parent_index for bone in skeleton.bones])
-        self.contexts = []
-        for i in range(count):
-            bone = int(assignments[i])
-            joints = {bone}
-            if parents[bone] >= 0:
-                joints.add(int(parents[bone]))
-            joints.update(int(c) for c in np.flatnonzero(parents == bone))
-            if base.attachment_joints is not None and base.attachment_weights is not None:
-                joints.update(int(j) for j, w in zip(base.attachment_joints[i], base.attachment_weights[i])
-                              if w > 1e-6 and 0 <= j < bones)
-            self.contexts.append(sorted(j for j in joints if varying[j]))
+        self.contexts = [context_joints(base, i, assignments, parents, varying) for i in range(count)]
         width = max(1, max(len(c) for c in self.contexts))
         index = np.zeros((count, width), np.int64)
         mask = np.zeros((count, width), np.float32)
@@ -692,6 +816,14 @@ class DirectFunctionFit:
         exponents = np.ones((count, 2)) if exps is None else exps
         self._base_loge = f(np.log(np.clip(exponents, EPS_MIN, EPS_MAX)))
         self.log_trust = float(np.log(radii_trust))
+        self._motion_weights = f([1.0] * 9 + [MOTION_EXPONENT_FACTOR ** 2] * 2)
+        self.motion_scale = f(np.ones(count))
+        # Share of the skin a fully visible primitive would cover (Thomsen's ellipsoid area, p = 1.6).
+        r = np.asarray(base.local_radii, np.float64) ** 1.6
+        area = 4 * np.pi * ((r[:, 0] * r[:, 1] + r[:, 0] * r[:, 2] + r[:, 1] * r[:, 2]) / 3) ** (1 / 1.6)
+        tri = np.asarray(rigged.vertices, np.float64)[np.asarray(rigged.faces, np.int64)]
+        skin = .5 * np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1).sum()
+        self._area_share = f(area / max(skin, 1e-12))
         base_aspect = self._base_logr.max(-1).values - self._base_logr.min(-1).values
         self._aspect_limit = torch.clamp(base_aspect, min=float(np.log(8.0)))
 
@@ -801,10 +933,13 @@ class DirectFunctionFit:
                 out[s:s + group] = dist.topk(k, dim=-1, largest=False).indices.to(torch.int16)
         data.candidates = out
 
-    def geometry(self, data: PoseData, idx, scale, *, outside_weight=1.0, miss_weight=1.0):
-        """Geometry loss of poses *idx*, the union SDF at their samples and the posed log radii."""
+    def geometry(self, data: PoseData, idx, scale, *, outside_weight=1.0, miss_weight=1.0, with_deltas=False):
+        """Geometry loss of poses *idx*, the union SDF at their samples and the posed log radii.
+
+        ``with_deltas`` appends the predicted deltas ``(S, N, 11)`` (for ``motion_penalty``).
+        """
         torch = self.torch
-        c, q, log_r, log_e, _ = self.posed(data, idx)
+        c, q, log_r, log_e, d = self.posed(data, idx)
         if self.fast:
             union, _ = winner_union_distance(torch, data.points[idx], c, q, log_r.exp(), log_e.exp(),
                                              data.candidates[idx])
@@ -823,7 +958,44 @@ class DirectFunctionFit:
         else:                                   # buried skin samples do not count
             keep = data.keep[idx]
             geometry = (keep * terms).sum() / keep.sum().clamp_min(1.0)
+        if with_deltas:
+            return geometry, union, log_r, d
         return geometry, union, log_r
+
+    def motion_penalty(self, d, scale):
+        """Mean squared surface motion of the primitives against their bind shape, in ``scale`` units².
+
+        Each delta is turned into a length with the primitive's size: centre
+        shift, radius change and rotation move the surface by about
+        ``size · |delta|``, an exponent change by about a third of that.  The
+        geometry loss only reaches a primitive where it defines the union
+        surface, so a mostly hidden one (a pelvis core with ~8 % of its
+        surface visible) otherwise turns and reshapes as a whole to fit a few
+        samples.  Big primitives pay the most for the same delta.  Each
+        primitive's term is scaled by ``motion_scale`` (all ones, or the
+        hidden share from ``hidden_weights``).
+        """
+        # The weights live on the device already: a captured step cannot copy from the host.
+        size = (self._size / float(scale)) ** 2 * self.motion_scale
+        return ((d ** 2 * self._motion_weights).sum(-1) * size[None]).mean()
+
+    def hidden_weights(self, data: PoseData):
+        """``(N,)`` motion-penalty scale per primitive: 1 when it never defines the surface, 0 when fully visible.
+
+        Counts the visible surface samples each primitive wins in the training
+        poses (``data.candidates`` puts the union winner first) and compares
+        that with the share of the skin its own surface area would cover.
+        """
+        torch = self.torch
+        count = self.base.num_ellipsoids
+        with torch.no_grad():
+            winners = data.candidates[:, :data.surface, 0].long().reshape(-1)
+            keep = (data.keep[:, :data.surface].reshape(-1) if data.keep is not None
+                    else torch.ones(winners.shape, device=winners.device))
+            wins = torch.zeros(count, device=winners.device).index_add_(0, winners, keep)
+            share = wins / keep.sum().clamp_min(1.0)
+            visible = (share / self._area_share).clamp(0.0, 1.0)
+            return (1.0 - visible) ** 2
 
     def surface_errors(self, data: PoseData, idx, union):
         """``|union SDF|`` on the surface samples of poses *idx* and their visibility weights."""
@@ -878,7 +1050,7 @@ class DirectFunctionFit:
               steps=3000, batch=8, lr=3e-3, ridge=1e-4, refresh_every=1000, eval_every=250,
               fit_bias=False, outside_weight=1.0, miss_weight=1.0, seed=0, log=print,
               should_stop=None, progress=None, evaluated=None, stop_window=0, stop_gain=0.01,
-              stop_tail=0):
+              stop_tail=0, motion=0.0, motion_hidden=False):
         """Adam over minibatches of poses; keeps the coefficients with the best validation loss.
 
         ``fit_bias=False`` (default) keeps the base exactly at the bind pose
@@ -887,6 +1059,10 @@ class DirectFunctionFit:
         which is coarser than the base fit's, and made the bind pose and the
         low-motion regions (torso, hands) worse.  Strong ``outside_weight``
         values shrink primitives (fewer bulges, more misses); 1/1 measured best.
+        ``motion`` weighs ``motion_penalty`` (training loss only; the kept
+        coefficients are still chosen by the validation geometry loss);
+        ``motion_hidden`` scales it per primitive by ``hidden_weights``, so
+        visible primitives move freely and hidden ones stay calm.
 
         Without auto-stop the learning rate follows a cosine from ``lr`` to
         5 % over ``steps``.  Auto-stop (``stop_window`` > 0, needs
@@ -923,6 +1099,9 @@ class DirectFunctionFit:
         for target in (data, validation):
             if target is not None and target.candidates is None:
                 self.refresh_candidates(target)
+        # In place: a captured step reads this tensor.
+        self.motion_scale.copy_(self.hidden_weights(data) if motion > 0 and motion_hidden and data.surface
+                                else torch.ones_like(self.motion_scale))
         self.planned_steps, self.plateau_step = steps, None
         self.learning_rates = []        # the rate of every step (schedule check)
         self.graph_replays = 0          # steps run as a CUDA graph replay
@@ -938,9 +1117,11 @@ class DirectFunctionFit:
 
         def body():
             """One optimiser step on the poses in ``idx`` (what the CUDA graph replays)."""
-            geometry, union, log_r = self.geometry(data, idx, scale, outside_weight=outside_weight,
-                                                   miss_weight=miss_weight)
+            geometry, union, log_r, d = self.geometry(data, idx, scale, outside_weight=outside_weight,
+                                                      miss_weight=miss_weight, with_deltas=True)
             loss = geometry + self.regularizer(log_r, ridge=ridge)
+            if motion > 0:
+                loss = loss + float(motion) * self.motion_penalty(d, scale)
             loss.backward()
             optimizer.step()
             with torch.no_grad():
@@ -1260,11 +1441,13 @@ def remap_pose_data(data: PoseData, rigged, base: BoneLocalEllipsoids) -> PoseDa
 class _BindPoseRefit(DirectFunctionFit):
     """One set of free deltas shared by every pose of the data: a static refit at the bind pose."""
 
-    def __init__(self, torch, rigged, base, base_pose, *, radii_trust=6.0, device="cuda", fast=True):
+    def __init__(self, torch, rigged, base, base_pose, *, radii_trust=6.0, device="cuda", fast=True, free=None):
         super().__init__(torch, rigged, base, base_pose, radii_trust=radii_trust, device=device, fast=fast)
-        # Every primitive may change, whichever joints drive it.
-        self._out_mask = torch.tensor(np.repeat(self.active[None], base.num_ellipsoids, 0),
-                                      dtype=torch.float32, device=device)
+        # Every primitive may change, whichever joints drive it (or only the *free* ones).
+        mask = np.repeat(self.active[None], base.num_ellipsoids, 0)
+        if free is not None:
+            mask[~np.isin(np.arange(base.num_ellipsoids), np.asarray(free, np.int64))] = False
+        self._out_mask = torch.tensor(mask, dtype=torch.float32, device=device)
         self.free = torch.zeros((base.num_ellipsoids, OUTPUTS), device=device, requires_grad=True)
 
     def parameters(self, fit_bias=False) -> list:
@@ -1297,18 +1480,20 @@ class _BindPoseRefit(DirectFunctionFit):
 
 def refit_bind_pose(torch, rigged, base: BoneLocalEllipsoids, base_pose, *, scale, device="cuda", fast=True,
                     steps=REFIT_STEPS, samples=REFIT_SAMPLES, sets=REFIT_SETS, radii_trust=6.0,
-                    skip_buried=True, seed=21, should_stop=None) -> BoneLocalEllipsoids:
+                    skip_buried=True, seed=21, should_stop=None, thin=None, free=None) -> BoneLocalEllipsoids:
     """*base* refitted to the skinned mesh at the bind pose (all parameters, dense samples).
 
     Used after ``split_primitives``.  The same geometry loss as the direct
     fit on ``sets`` independent sample sets of the bind pose; on the T-Pose
     rig it also lowered the bind error of an unsplit base (0.0459 -> 0.0414 %
-    of height on fresh samples).
+    of height on fresh samples).  ``free`` (indices): only these primitives
+    change; the others keep the base fit.  ``thin``: see ``ThinSampling``.
     """
     data = build_pose_data(torch, rigged, base, base_pose, [base_pose] * int(sets), device=device,
                            surface=samples, near=samples, wide=samples, scale=scale, seed=seed,
-                           skip_buried=skip_buried, log=None, should_stop=should_stop, fast=fast)
-    fit = _BindPoseRefit(torch, rigged, base, base_pose, radii_trust=radii_trust, device=device, fast=fast)
+                           skip_buried=skip_buried, log=None, should_stop=should_stop, fast=fast, thin=thin)
+    fit = _BindPoseRefit(torch, rigged, base, base_pose, radii_trust=radii_trust, device=device, fast=fast,
+                         free=free)
     fit.refresh_candidates(data, k=24)
     optimizer = torch.optim.Adam([fit.free], lr=3e-3)
     idx = torch.arange(len(data), device=device)
@@ -1365,6 +1550,29 @@ class DirectFitSettings:
     stop_window: int = 500
     stop_gain: float = 0.01
     stop_tail: int = 500
+    # Weight of the motion penalty (size-scaled surface motion of every primitive,
+    # ``DirectFunctionFit.motion_penalty``); 0 = off.  ``motion_hidden`` applies it
+    # only as far as a primitive is hidden in the training samples.
+    motion: float = 0.0
+    motion_hidden: bool = True
+    # Thickness-adaptive training samples (``ThinSampling``; the validation
+    # stays area-uniform): faces drawn by area × thickness^-thin_power, offset
+    # spreads at most thin_near / thin_wide × the local thickness.  0 = off.
+    # Off by default (SMPL-X 2026-12-08, with refit_split_only): no gain on
+    # fresh poses; power 0.5-1 helps the fingers but costs the head 25-65 %.
+    thin_power: float = 0.0
+    thin_near: float = 0.0
+    thin_wide: float = 0.0
+    # Bind refit of the motion split: only the halved primitives change, the
+    # others keep the base fit.  An all-free refit made finger SQs long and
+    # pointy where its samples barely reach (SMPL-X 2026-12-08: finger tips
+    # 0.8 % of height out of the skin -> 0.07 %, pointy SQs 32 -> 20, fresh
+    # poses -1.5 %).
+    refit_split_only: bool = True
+
+    @property
+    def thin(self) -> bool:
+        return self.thin_power > 0 or self.thin_near > 0 or self.thin_wide > 0
 
     def __post_init__(self):
         if not 1 <= int(self.poses) <= 100000 or not 1 <= int(self.steps) <= 1000000:
@@ -1381,6 +1589,10 @@ class DirectFitSettings:
             raise ValueError("The radius trust factor must be above 1")
         if not 0 <= int(self.split) <= 5000:
             raise ValueError("The motion split must add between 0 and 5000 primitives")
+        if not 0 <= float(self.motion) < 1e3:
+            raise ValueError("The motion penalty must be between 0 and 1000")
+        if not 0 <= float(self.thin_power) <= 2 or float(self.thin_near) < 0 or float(self.thin_wide) < 0:
+            raise ValueError("Thin sampling needs a power between 0 and 2 and non-negative offset shares")
 
 
 class DirectFunctionWorker(QtCore.QThread):
@@ -1433,6 +1645,7 @@ class DirectFunctionWorker(QtCore.QThread):
         self.source_base = base
         self.base = base                      # the fitted base (a new one after a motion split)
         self.split_indices = np.zeros(0, np.int64)
+        self._thin: ThinSampling | None = None
 
     def request_stop(self, reason: str | None = None) -> None:
         self._stop = True
@@ -1491,7 +1704,7 @@ class DirectFunctionWorker(QtCore.QThread):
         return fit.train(data, validation=validation, scale=scale, steps=s.steps, batch=s.batch, lr=s.lr,
                          ridge=s.ridge, eval_every=s.eval_every, log=None, should_stop=self._stopped,
                          stop_window=s.stop_window if s.auto_stop else 0, stop_gain=s.stop_gain,
-                         stop_tail=s.stop_tail, **callbacks)
+                         stop_tail=s.stop_tail, motion=s.motion, motion_hidden=s.motion_hidden, **callbacks)
 
     def _motion_split(self, torch, base, data, validation, scale, device, count, first, last):
         """Fit *base*, halve its ``count`` primitives with the most error in motion, refit the bind pose.
@@ -1518,9 +1731,11 @@ class DirectFunctionWorker(QtCore.QThread):
                            f"Motion split: halving {len(chosen)} primitives, refitting the bind pose…")
         split = split_primitives(base, chosen)
         if len(chosen):
+            halves = np.r_[chosen, np.arange(base.num_ellipsoids, split.num_ellipsoids)]
             split = refit_bind_pose(torch, rigged, split, base_pose, scale=scale, device=device, fast=s.fast,
                                     radii_trust=s.radii_trust, skip_buried=s.ignore_buried,
-                                    should_stop=self._stopped)
+                                    should_stop=self._stopped, thin=self._thin,
+                                    free=halves if s.refit_split_only else None)
         self.split_indices = chosen
         return split
 
@@ -1549,10 +1764,13 @@ class DirectFunctionWorker(QtCore.QThread):
                                        f"Sampling the skinned mesh: pose {done}/{sampled}")
             return report
 
+        self._thin = (ThinSampling.from_mesh(rigged.vertices, rigged.faces, power=s.thin_power, near=s.thin_near,
+                                             wide=s.thin_wide, device=device, winding_sign=s.ignore_buried)
+                      if s.thin else None)
         # The samples do not depend on the primitives: a motion split reuses them.
         data = build_pose_data(torch, rigged, base, base_pose, poses, device=device, surface=n, near=n,
                                wide=n, scale=scale, seed=1, skip_buried=s.ignore_buried, log=None,
-                               should_stop=self._stopped, progress=sampling(0), fast=s.fast)
+                               should_stop=self._stopped, progress=sampling(0), fast=s.fast, thin=self._thin)
         validation = build_pose_data(torch, rigged, base, base_pose, validation_poses, device=device,
                                      surface=n, near=n, wide=n, scale=scale, seed=2,
                                      skip_buried=s.ignore_buried, log=None, should_stop=self._stopped,

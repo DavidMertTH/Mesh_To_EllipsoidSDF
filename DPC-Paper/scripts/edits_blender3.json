@@ -1,0 +1,6 @@
+[
+ ["    p.add_argument(\"--colors\", default=\"\")             # JSON {primitive id: \"#rrggbb\"}\n",
+  "    p.add_argument(\"--colors\", default=\"\")             # JSON {primitive id: \"#rrggbb\"}\n    p.add_argument(\"--segments\", type=int, default=72)  # tessellation of every superquadric\n"],
+ ["    ellipsdf_primitive_set.register()\n    scene = bpy.context.scene\n",
+  "    ellipsdf_primitive_set.register()\n    scene = bpy.context.scene\n    scene.ellipsdf_resolution = a.segments\n"]
+]

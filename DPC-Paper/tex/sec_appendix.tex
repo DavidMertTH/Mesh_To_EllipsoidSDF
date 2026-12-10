@@ -1,0 +1,97 @@
+\appendix
+\section{Base Fit in Detail}
+\label{app:terms}
+
+This appendix defines every term of \cref{eq:objective} and the rules of initialization and maintenance; \cref{tab:params} lists all parameters. $\mathcal{B}$ is a minibatch of $B$ samples $\vect{p}_j$ with exact distance $\phi_j$, prediction $\bphi_j$, triangle normal $\vect{n}_j$ and local thickness $\tau_j$; $t \in [0,1]$ is the share of completed steps.
+
+\paragraph{Sample weights.} $w_j = \bigl(1 + \lambda_s e^{-\phi_j^2/\sigma_s^2}\bigr) \cdot \min\bigl(1 + \lambda_\tau \max(\tau_{\text{ref}}/\tau_j - 1, 0),\, w_{\max}\bigr)$, where $\tau_{\text{ref}}$ is the median thickness of all samples. The first factor emphasizes the surface, the second thin parts.
+
+\paragraph{Value terms.} With the soft clamp $c_\delta(x) = \delta\tanh(x/\delta)$ and the Huber loss $H_\gamma$,
+\begin{equation*}
+    \begin{aligned}
+    L_{\text{data}} &= \tfrac{1}{B}\textstyle\sum_{j} w_j\, H_\gamma\bigl(c_\delta(\bphi_j) - c_\delta(\phi_j)\bigr), \\
+    L_{\text{far}} &= \tfrac{1}{B}\textstyle\sum_{j \in \text{lattice}} H_{\gamma_f}(\bphi_j - \phi_j).
+    \end{aligned}
+\end{equation*}
+
+\paragraph{Sign terms.}
+\begin{equation*}
+    \begin{aligned}
+    L_{\text{gap}} &= \tfrac{1}{B}\textstyle\sum_{\phi_j < 0 < \bphi_j} w_j (\bphi_j - \phi_j), \\
+    L_{\text{prot}} &= \tfrac{1}{B}\textstyle\sum_{\bphi_j < 0 < \phi_j} w_j (\phi_j - \bphi_j)^2/\sigma_s .
+    \end{aligned}
+\end{equation*}
+Both use the raw values and thus also act far from the surface. With $\lambda_{\text{gap}} = 3$ and $\lambda_{\text{prot}} = 14$, a protrusion costs more than a gap of the same size once it exceeds about $0.2\,\sigma_s$.
+
+\paragraph{Normal term.} $L_{\text{n}} = \tfrac{1}{B}\sum_{|\phi_j| \leq b_n} (1 - \hat{\vect{n}}_j \cdot \vect{n}_j)$, with $\hat{\vect{n}}_j$ the analytic normal of the closest primitive. Its weight $\lambda_{\text{n}}\, h\, \alpha(t)$ contains $h$ so that the angle term keeps its relative weight across grid resolutions, and $\alpha(t)$ is $0$ for $t \leq 0.2$ and rises linearly to $1$ at $t = 0.4$.
+
+\paragraph{Shape terms.} With sorted semi-axes $a_{\min} \leq a_{\text{mid}} \leq a_{\max}$,
+\begin{equation*}
+    \begin{aligned}
+    L_{\text{shape}} = {} & \lambda_{\text{flat}} \tfrac{1}{n}\textstyle\sum_i \max(0, \rho_{\text{flat}} - a_{\min}/a_{\text{mid}})^2 \\
+    & + \lambda_{\text{elong}} \tfrac{1}{n}\textstyle\sum_i \max\bigl(0, \log\tfrac{a_{\max}}{a_{\text{mid}}} - \log\rho_{\text{elong}}\bigr)^2 .
+    \end{aligned}
+\end{equation*}
+Flat discs are penalized; slender needles, needed for thin parts, are not.
+
+\paragraph{Context terms.} $L_{\text{context}} = \lambda_{\text{intr}} L_{\text{intr}} + \lambda_{\text{mot}} L_{\text{mot}}$. The intrusion term penalizes primitives of the main fit that reach into the core box of a detail zone. The motion term samples 26 points on the surface of each primitive and moves them rigidly with the primitive's bones in 24 random poses within 80\,\% of the joint ranges. For each point, $e$ is how far it pokes out of the skinned mesh beyond its depth below the skin in the bind pose, or, for a point within $2h$ below the skin in the bind pose, how far it sinks deeper. $L_{\text{mot}}$ is the mean of $\max(0, e - h)^2$ over primitives, points and poses; it is faded out between 75\,\% and 85\,\% of the steps.
+
+\paragraph{Learning rate.} $\eta(t) = \eta_{\text{end}} + (\eta_0 - \eta_{\text{end}})\,\tfrac{1}{2}(1 + \cos\pi t)\, e^{-\kappa t}$, multiplied by $0.1$ for centers, $2$ for logarithmic semi-axes and $1$ for quaternions and exponents.
+
+\paragraph{Initialization.} Centers are chosen among interior voxels by farthest point sampling weighted by depth: the next center maximizes $\min_k \lVert\vect{v} - \vect{c}_k\rVert^2 \cdot |\phi(\vect{v})|$, starting from the deepest voxel. The axes come from a PCA of the connected interior voxels in a cube of half-width $3.5|\phi(\vect{c}_i)|$ (6--24 voxels), with axis ratios capped at 2.5 and 5. The size is 85\,\% of the largest ellipsoid that fits within the ray distances to the surface along its axes, shrunk by bisection until no surface point lies more than $0.25h$ outside.
+
+\paragraph{Maintenance.} A primitive is \emph{removed} if its bounding radius $\lVert(a_1,a_2,a_3)\rVert$ exceeds $0.6$ times the grid extent, its center lies more than $3h$ outside, none of its interior test points lies inside, or it is flat ($a_{\min}/a_{\text{mid}} < 0.25$) without being spiky. Up to three primitives are \emph{split} per round, in this order: (1) joint-straddling: a movable joint lies inside and the drift of its worst surface point, averaged over the motion-term poses, exceeds $2h$ (cut at the joint, perpendicular to the longest axis, with an overlap of half the geometric mean of the two short semi-axes); (2) spiky: $a_{\max}/a_{\text{mid}} > 8$; (3) bridging: at least 5\,\% of its interior test points lie more than $\max(0.5h, 0.08\tau)$ outside and its bounding radius exceeds $0.75\tau$; (4) protruding: a surface test point lies more than $0.5h$ outside and more than one third of its distance to the center. Cases (3) and (4) require a bounding radius of at least $3h$. Other splits halve the longest semi-axis. New primitives are spheres of radius $0.3\tau(\vect{p})$ at points with a gap $\Delta = \bphi - \phi \geq 0.5h$ and severity
+\begin{equation*}
+    \operatorname{sev}(\vect{p}) = \frac{\Delta}{\tfrac{1}{2}\max(\tau(\vect{p}), 8h)}\Bigl(1 + 4e^{-\phi(\vect{p})^2/\sigma_s^2}\Bigr) > 3,
+\end{equation*}
+picked greedily from 65\,536 candidate voxels with an exclusion radius of $24h$.
+
+\paragraph{Detail zones and budgets.} Each region receives a share of $n_{\max}$ proportional to $A/\tilde{D}^{1.25}$ (surface area over median diameter), with at least 8 primitives per zone, at most 60\,\% for all zones together and at least 10 for the main fit. With a skeleton, each bone may hold at most $\max(1, \lceil\pi_\ell n_{\max}\rceil)$ primitives, with $\pi_\ell$ proportional to the larger of its dominated skin area and its length.
+
+\begin{table}[t]
+    \caption{Parameters of the character fits (\cref{sec:eval-pose}). The static comparison (\cref{sec:eval-static}) uses $n_0 = n_{\max} = N$, 3000 steps, no detail zones and no symmetry. Lengths in normalized units (longest side $= 2$) or multiples of the voxel size $h$ of a $256^3$ grid.}
+    \label{tab:params}
+    \footnotesize
+    \setlength{\tabcolsep}{3pt}
+    \begin{tabular}{@{}p{0.64\linewidth}l@{}}
+        \toprule
+        \multicolumn{2}{@{}l}{\emph{Base fit}} \\
+        Initial / maximum primitives $n_0$ / $n_{\max}$, steps & 150 / 200, 5000 \\
+        Minibatch $B$, surface band $b$ & 8000, $2h$ \\
+        Surface weight $\lambda_s$, width $\sigma_s$; thin-part weight $\lambda_\tau$, cap $w_{\max}$ & 4, $1.5h$; 1, 5 \\
+        Soft clamp $\delta$, Huber thresholds $\gamma$, $\gamma_f$ & 0.1, $0.5h$, $\max(4h, 0.02)$ \\
+        Gap / protrusion weights & 3 / 14 \\
+        Normal weight $\lambda_{\text{n}}$, band $b_n$ & 10, $2h$ \\
+        Far-field weight; flatness, elongation weights (ratios) & 0.15; 0.5 (0.35), 1 (8) \\
+        Learning rate $\eta_0 \to \eta_{\text{end}}$, decay $\kappa$ & $10^{-2} \to 10^{-4}$, 3 \\
+        Maintenance interval, splits and additions per round & 300, 3 + 3 \\
+        Motion and intrusion weights & 1, 2 \\
+        Detail zones: voxels per median diameter, max.\ resolution, seam steps & 8, 320, 300 \\
+        \midrule
+        \multicolumn{2}{@{}l}{\emph{Morph targets}} \\
+        Angle step, range coverage, passes, poses & $30^\circ$, 90\,\%, 4, 63 \\
+        Steps per pose; semi-axis trust region & 1000; factor 6 \\
+        Keys per bone, falloff $\nu$, neighbor weight, smoothing & 6, 8, 0.35, 0.12\,s \\
+        \midrule
+        \multicolumn{2}{@{}l}{\emph{Joint functions (direct fit)}} \\
+        Training / validation poses, samples per pose & 1000 / 30, 18\,000 \\
+        Candidate primitives per sample, poses per step & 16, 8 \\
+        Learning rate, max.\ steps, $L_2$ weight & $3\cdot10^{-3}$, 6000, $10^{-4}$ \\
+        Hidden units (neural), clamp extension & 32, 10\,\% \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\section{Additional Static Results}
+\label{app:static}
+
+\Cref{fig:static-gallery} shows four of the twelve meshes of the static benchmark (\cref{sec:eval-static}), approximated by all methods.
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=\textwidth]{fig/static_gallery_blender}
+    \caption{Four of the twelve benchmark meshes, approximated with a budget of $N = 64$ primitives (seed 0) and rendered like \cref{fig:teaser}; each color is one primitive. Marching-Primitives, Light-SQ and PrimitiveAnything may stop below the budget\pending{SuperFit column: own count}. Numbers: mean absolute distance error in \% of the bounding-box diagonal, averaged over seeds as in \cref{tab:static}; the lowest value of each row is bold. Only the character is a target of \dpc; the others, the mug in particular, are benchmark shapes.}
+    \label{fig:static-gallery}
+\end{figure*}
+
+\clearpage

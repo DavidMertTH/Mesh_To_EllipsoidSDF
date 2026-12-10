@@ -141,9 +141,14 @@ class SmplxPanel(QtWidgets.QWidget):
 
     def _refresh_model_state(self) -> None:
         ok = self._available()
+        # Zero-width spaces after the separators let the path wrap; an
+        # unbreakable path would set the minimum width of the whole tab group.
+        ZWSP = chr(0x200B)
+        shown = "".join(c + ZWSP if c in "/\\" else c for c in str(self._model_dir))
         self._model_label.setText(
-            f"Model: {self._model_dir}" if ok else
-            f"<b>SMPL-X model missing</b> in {self._model_dir}/smplx/")
+            f"Model: {shown}" if ok else
+            f"<b>SMPL-X model missing</b> in {shown}/{ZWSP}smplx/")
+        self._model_label.setToolTip(str(self._model_dir))
         self._build_btn.setEnabled(ok)
         self._preview_timer.start()
 

@@ -16,6 +16,8 @@ registers:
   launch.  The winding-number query is occupancy-bound (18k points cost
   nearly as much as 36k), so batching poses is much cheaper than one query
   per pose.
+* ``ray_distances``: first hit along many rays (the inward rays of the
+  rest-mesh feature thickness, ``direct_morph_fit.face_thickness``).
 
 Primitives are packed per row as ``centre (3), unit xyzw quaternion (4),
 radii (3), exponents (2)``.  All launches go to torch's current stream, so the
@@ -129,6 +131,17 @@ def _multi_mesh_sdf_kernel(meshes: wp.array(dtype=wp.uint64), points: wp.array(d
     out[tid] = d * s
 
 
+@wp.kernel
+def _ray_kernel(mesh: wp.uint64, origins: wp.array(dtype=wp.vec3), directions: wp.array(dtype=wp.vec3),
+                max_t: float, out: wp.array(dtype=float)):
+    tid = wp.tid()
+    q = wp.mesh_query_ray(mesh, origins[tid], directions[tid], max_t)
+    if q.result:
+        out[tid] = q.t
+    else:
+        out[tid] = -1.0
+
+
 _STREAMS: dict = {}
 
 
@@ -187,3 +200,27 @@ def multi_mesh_sdf(torch, mesh_ids, points, per_mesh: int, use_winding: bool):
                           int(per_mesh), len(mesh_ids), int(bool(use_winding))],
                   outputs=[wp.from_torch(out)], stream=_stream(torch))
     return out
+
+
+def ray_distances(vertices, faces, origins, directions, max_t: float, device="cuda"):
+    """Distance to the first hit of *vertices*/*faces* along each ray (NumPy in and out).
+
+    *directions* are unit vectors; rays without a hit within *max_t* give NaN.
+    Runs on the CPU when CUDA is not available.
+    """
+    import numpy as np
+    dev = str(device) if available(device) else "cpu"
+    v = np.ascontiguousarray(vertices, np.float32)
+    f = np.ascontiguousarray(faces, np.int32).reshape(-1)
+    o = np.ascontiguousarray(origins, np.float32).reshape(-1, 3)
+    d = np.ascontiguousarray(directions, np.float32).reshape(-1, 3)
+    if not len(o):
+        return np.zeros(0, np.float32)
+    mesh = wp.Mesh(points=wp.array(v, dtype=wp.vec3, device=dev), indices=wp.array(f, dtype=wp.int32, device=dev))
+    out = wp.empty(len(o), dtype=float, device=dev)
+    wp.launch(_ray_kernel, dim=len(o), device=dev,
+              inputs=[mesh.id, wp.array(o, dtype=wp.vec3, device=dev), wp.array(d, dtype=wp.vec3, device=dev),
+                      float(max_t)],
+              outputs=[out])
+    hits = out.numpy()
+    return np.where(hits >= 0, hits, np.nan).astype(np.float32)

@@ -1,0 +1,12 @@
+[
+ ["Triangle meshes deform cheaply but do not provide distances, and convex decompositions approximate curved skin with planar facets.",
+  "Triangle meshes deform cheaply but provide distances only through costly closest-triangle queries, and convex decompositions approximate curved skin with planar facets."],
+ ["with an objective that weighs the two kinds of collision error, gaps and protrusions, differently, aligns the contact normals, and anticipates the motion of the skeleton.",
+  "with an objective on the value, sign and normal of the field and a motion term that anticipates the skeleton."],
+ ["joint functions fitted directly to the skinned mesh in many random poses reach a 2.5 times lower error than morph targets and train in 14 seconds, and ablations show that this holds even when they are trained on the morph targets' own poses.",
+  "joint functions fitted directly to the skinned mesh in many random poses reach a 2.2--2.8 times lower error than morph targets and train in 14 seconds; trained on the morph targets' own 63 poses, they still have a 37\\,\\% lower error on unseen poses."],
+ ["\\item a fitting pipeline for primitive compositions built for collision detection, with sign-asymmetric errors, normal alignment, maintenance of the primitive set, detail zones for thin parts and bone-aware fitting (\\cref{sec:basefit});",
+  "\\item a fitting pipeline for primitive compositions built for collision detection, whose maintenance of the primitive set, detail zones for thin parts and motion term for skeletons we show by ablation to be essential (\\cref{sec:basefit});"],
+ ["and lets a 5\\,kB body replace a 53\\,MB distance grid in a cloth simulation at the same cost.",
+  "and lets a rigidly animated 5\\,kB body replace a 53\\,MB distance grid in a cloth simulation at the same cost."]
+]

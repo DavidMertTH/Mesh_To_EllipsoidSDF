@@ -1,0 +1,4 @@
+[
+ ["# Touching primitives: bounding spheres overlap.\nbound = np.linalg.norm(r, axis=1)\ngap = np.linalg.norm(c[:, None] - c[None], axis=2) - 0.75 * (bound[:, None] + bound[None])\ntouch = (gap < 0) & ~np.eye(n, dtype=bool)",
+  "# Touching primitives: surface points of one lie inside (or just outside) the other.\nfrom approx_bench.core.primitives import tessellate  # noqa: E402\nprims = setup.world_primitives(setup.base, setup.base_pose)\nmesh, owner = tessellate(prims, 2)\npts = np.asarray(mesh.vertices, float)\nR = prims.rotation_matrices().astype(float)\neps = prims.eps.astype(float)\ntouch = np.zeros((n, n), bool)\nfor k in range(n):\n    q = np.abs((pts - c[k]) @ R[k]) / r[k] + 1e-12\n    e1, e2 = eps[k]\n    beta = ((q[:, 0] ** (2 / e2) + q[:, 1] ** (2 / e2)) ** (e2 / e1) + q[:, 2] ** (2 / e1)) ** (e1 / 2)\n    hit = np.unique(owner[beta < 1.03])\n    touch[k, hit] = True\n    touch[hit, k] = True\nnp.fill_diagonal(touch, False)"]
+]

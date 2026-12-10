@@ -51,7 +51,7 @@ def emit(message: dict) -> None:
 
 def _start_speculative_retry(job_path: str, job: dict):
     """Start the full-budget refit at once in a child process (see ``run``)."""
-    if not job.get("retry", True) or not float(job.get("median_diameter", 0.0) or 0.0) > 0.0:
+    if not _retry_differs(job) or not float(job.get("median_diameter", 0.0) or 0.0) > 0.0:
         return None
     if os.environ.get("DPC_ZONE_SPECULATIVE_RETRY", "1") == "0":
         return None
@@ -64,6 +64,17 @@ def _start_speculative_retry(job_path: str, job: dict):
                              stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL)
     return child, out
+
+
+def _retry_differs(job: dict) -> bool:
+    """The full-budget refit is a different fit only when the first fit grows
+    into its budget; a zone that starts with its whole share would repeat it."""
+    if not job.get("retry", True):
+        return False
+    kwargs = job.get("kwargs") or {}
+    num = int(kwargs.get("num_ellipsoids", job.get("num", 0)) or 0)
+    max_count = int(kwargs.get("max_ellipsoids", job.get("max", 0)) or 0)
+    return num < max_count
 
 
 def _speculative_result(spec):
@@ -208,7 +219,7 @@ def run(job_path: str, retry_only: str | None = None) -> int:
     if inset > 0.0:
         missing = dz.uncovered_fraction(vertices, faces, query, params, inset, capsule=capsule)
         emit({"type": "check", "uncovered": missing, "primitives": int(len(params[0]))})
-        if missing > limit and job.get("retry", True):
+        if missing > limit and num < max_count and job.get("retry", True):
             retry = _speculative_result(spec) if spec is not None else None
             spec = None
             error = None

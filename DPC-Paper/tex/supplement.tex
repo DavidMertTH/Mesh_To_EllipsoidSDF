@@ -1,0 +1,350 @@
+\documentclass[acmtog,nonacm,anonymous]{acmart}
+% Layout: ACM TOG / SIGGRAPH two-column style. "nonacm" removes the ACM reference
+% format and copyright block for this preprint; replace by the venue options at submission.
+% "anonymous" hides author and affiliation for double-blind review.
+
+\usepackage{xr-hyper}
+\usepackage{booktabs}
+\usepackage{siunitx}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{multirow}
+\usepackage{tabularx}
+\usepackage{subcaption}
+\usepackage{xspace}
+\usepackage[capitalise,noabbrev]{cleveref}
+\raggedbottom
+\hyphenation{super-quad-ric super-quad-rics Pro-po-si-tion}
+\setlength{\emergencystretch}{1em}
+
+\sisetup{detect-all,group-separator={\,},group-minimum-digits=4}
+\crefname{proposition}{Proposition}{Propositions}
+\citestyle{acmauthoryear}
+
+\newcommand{\dpc}{DPC\xspace}
+\newcommand{\pending}[1]{\textcolor{red}{[#1]}}   % SuperFit numbers still running; must be empty before submission
+\newcommand{\bphi}{\hat{\phi}}
+\newcommand{\vect}[1]{\mathbf{#1}}
+\newtheorem{proposition}{Proposition}
+
+\externaldocument[P-]{build/paper}
+\renewcommand{\thefigure}{S\arabic{figure}}
+\renewcommand{\thetable}{S\arabic{table}}
+\renewcommand{\theequation}{S\arabic{equation}}
+
+\begin{document}
+
+\title{Dynamic Primitive Compositions: Supplementary Material}
+
+\author{David Mertens}
+\affiliation{\institution{TH K\"oln -- University of Applied Sciences}\country{Germany}}
+
+\maketitle
+\appendix
+
+This document contains the details and additional results that did not fit into the paper. Sections with letters and figures, tables and equations with the prefix S belong to this document; all other numbers refer to the paper.
+
+\section{Base Fit}
+\label{sup:basefit}
+
+This section gives the full description of the base fit of \cref{P-sec:basefit}, the definition of every term of \cref{P-eq:objective} and all parameters (\cref{tab:params}).
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=0.92\textwidth]{fig/base-fit-pipeline}
+    \caption{The base fit. Exact signed distances are computed once at a fixed sample pool. Thin parts such as hands become detail zones and are fitted on finer grids in parallel to the main fit. The main fit optimizes all primitive parameters by gradient descent and periodically splits, adds and removes primitives. Finally, the zones are merged, the seams are refitted, and each primitive is attached to the bones that move it.}
+    \label{fig:pipeline}
+\end{figure*}
+
+\paragraph{Samples.} The mesh is centered and scaled so that the longest side of its bounding box spans $[-1, 1]$; all lengths below are in these units, and most tolerances are multiples of the voxel size $h$ of a $256^3$ grid over the bounding box. Instead of the whole grid, the fit compares $\bphi$ with $\phi$ at a fixed pool of samples: points drawn uniformly by area on the surface, copied along the normal to offsets of $0, \pm1, \pm2, \pm4$ voxels, plus a coarse lattice that covers the far field. Each sample stores its exact signed distance (closest triangle via a BVH; sign by ray parity for closed meshes and by the generalized winding number \cite{jacobson2013robust,barill2018fast} otherwise), the normal of its triangle and the local thickness $\tau$ of the body \cite{hildebrand1997new}. A minibatch draws 80\,\% of its samples from a band of $2h$ around the surface and 20\,\% from the lattice.
+
+\paragraph{Objective.} The data term is a Huber loss between the soft-clamped values $\delta\tanh(\bphi/\delta)$ and $\delta\tanh(\phi/\delta)$, weighted towards the surface and towards thin parts (a finger would otherwise count much less than a leg, simply because it has less surface). The sign terms only act where $\bphi$ and $\phi$ disagree in sign: gaps are penalized linearly, protrusions quadratically and with a larger weight ($\lambda_{\text{gap}} = 3$, $\lambda_{\text{prot}} = 14$), so that a few distant protrusions cannot hide among many small errors. The two penalties cross at about $0.2\,\sigma_s$ (3\,mm for our character); larger protrusions cost more than gaps of the same size, smaller ones less. The normal term $1 - \hat{\vect{n}} \cdot \vect{n}$ compares the analytic normal of the closest primitive with the stored triangle normal near the surface; it is faded in after 20\,\% of the steps, once the primitives have reached the surface. Two shape terms keep primitives from degenerating into flat discs or long spikes, and two context terms are active only with detail zones and skeletons (below). The prediction $\bphi$ uses the hard minimum of \cref{P-eq:dpc}; a smooth minimum would pass gradients to several primitives, but it inflates the shape where primitives meet and did not improve the fits in our tests.
+
+\paragraph{Initialization and optimization.} The fit starts with $n_0$ primitives whose centers are chosen inside the body by farthest point sampling weighted by depth, so they spread over the body but prefer its medial region. Each primitive starts as an ellipsoid oriented by a local PCA of the interior voxels and shrunk until it lies almost entirely inside. Shape exponents are released after 5\,\% of the steps, so the primitives first find their rough position and size.
+
+The parameters are optimized with Adam \cite{kingma2015adam} through an unconstrained parametrization: logarithmic semi-axes (so small and large primitives change at the same relative speed), a normalized quaternion, and logistic exponents in $(0.1, 2)$. Because the number of primitives changes during the fit (\cref{sup:basefit}), each primitive keeps its own Adam state and step counter, and new or changed primitives restart from zero while the others continue undisturbed. A per-step limit on the motion of each center, proportional to its size, keeps a small finger primitive from jumping as far as a torso primitive. If the body is mirror-symmetric, only one half is optimized and mirrored after every step.
+
+\paragraph{Maintenance.} Gradient descent with a fixed set of primitives cannot fix two typical failures. A primitive that spans two separate parts, for example both legs, cannot be divided by moving it, and a region that no primitive reaches produces no gradient at all, because the gradient of the minimum only reaches the closest primitive. Every $K = 300$ steps, a maintenance round therefore edits the set (\cref{alg:maintenance}): it removes primitives that lie outside the body or have degenerated, splits up to three primitives that straddle a joint, are spiky, bridge a gap between two parts, or protrude, and adds up to three spheres at the largest uncovered regions. The latter are found by a severity score that relates the gap at a point to the local thickness and favors the surface; new spheres keep a minimum distance from each other so that they do not crowd at one spot.
+
+\begin{algorithm}[t]
+\caption{One maintenance round}\label{alg:maintenance}
+\begin{algorithmic}[1]
+\Require primitives $\mathcal{P}$, budget $n_{\max}$
+\State remove primitives that lie outside or are flat; mark spiky ones
+\State split up to 3 primitives: joint-straddling, spiky, bridging, protruding
+\State add up to $\min(3, n_{\max} - |\mathcal{P}|)$ spheres at the most severe gaps
+\State reset the Adam state of all new and changed primitives
+\end{algorithmic}
+\end{algorithm}
+
+\paragraph{Detail zones.} Because all tolerances scale with the global voxel size $h$, fingers and toes, only a few voxels wide, fit poorly, although the same hand fitted alone on a finer grid is accurate. \dpc detects thin regions from the local thickness, clusters them into zones (e.g. the fingers of one hand) and fits each zone on its own finer grid, in parallel to the main fit. The primitive budget is split between the zones and the rest of the body in proportion to surface area divided by a power of the median diameter, so thin regions receive more primitives than their area suggests. The main fit is kept out of the zone cores by an intrusion term, and after merging, the seams between zones and body are refitted.
+
+\paragraph{Bone-aware fitting.} If the mesh has a skeleton, the primitives will later move with its bones (\cref{P-eq:motion}). A primitive centered on an elbow then pokes out of the skin as soon as the elbow bends, although it fits perfectly in the bind pose. The base fit therefore anticipates motion. A \emph{motion term} moves points on the surface of every primitive rigidly with its bones in 24 random poses and penalizes points that poke out of the skinned mesh or sink below it; it fades out towards the end so that the last steps only refine the bind-pose shape. Maintenance additionally cuts primitives that straddle a joint at that joint, and a per-bone budget prevents a few bones from collecting all primitives. Together, these bone-aware parts reduce the mean distance error of rigidly moved primitives in random poses from 4.2 to 2.7\,mm and its RMS from 8.3 to 4.8\,mm, at a cost of 0.05\,mm in the bind pose (\cref{P-sec:eval-ablation}).
+
+The bones of a primitive are scored by the skin weights of the 20 mesh vertices closest to its center, weighted by inverse distance. During the fit, the motion term re-scores them every 25 steps; after the fit, each primitive is attached to its four best bones with normalized weights, and its center and rotation are stored in the bind frame of its primary (best) bone.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=0.78\linewidth]{fig/superquadrics_3d}
+    \caption{Superquadrics with equal semi-axes over the exponent range of \dpc, $\varepsilon_1, \varepsilon_2 \in (0.1, 2)$. The sphere lies in the center; the corners approach a cube, a prism, a double pyramid and an octahedron. All shapes are convex.}
+    \label{fig:superquadrics}
+\end{figure}
+
+\paragraph{Numerics.} With exponents down to $0.1$, the powers in \cref{P-eq:superquadric} reach 20 and overflow in single precision. We evaluate $\log\beta$ with the log-sum-exp trick and, outside, the equivalent form $d = (1 - \beta^{-1}) / \lVert \nabla \log\beta \rVert$, which cannot overflow. Near the center, where $\beta \to 0$ and $\nabla\beta$ is undefined, a regularizer in the denominator that is active only for $\beta < 10^{-4}$ makes $d$ equal to minus the smallest semi-axis at the center.
+
+\subsection{Terms and rules}
+
+This subsection defines every term of \cref{P-eq:objective} and the rules of initialization and maintenance; \cref{tab:params} lists all parameters. $\mathcal{B}$ is a minibatch of $B$ samples $\vect{p}_j$ with exact distance $\phi_j$, prediction $\bphi_j$, triangle normal $\vect{n}_j$ and local thickness $\tau_j$; $t \in [0,1]$ is the share of completed steps.
+
+\paragraph{Sample weights.} $w_j = \bigl(1 + \lambda_s e^{-\phi_j^2/\sigma_s^2}\bigr) \cdot \min\bigl(1 + \lambda_\tau \max(\tau_{\text{ref}}/\tau_j - 1, 0),\, w_{\max}\bigr)$, where $\tau_{\text{ref}}$ is the median thickness of all samples. The first factor emphasizes the surface, the second thin parts.
+
+\paragraph{Value terms.} With the soft clamp $c_\delta(x) = \delta\tanh(x/\delta)$ and the Huber loss $H_\gamma$,
+\begin{equation*}
+    \begin{aligned}
+    L_{\text{data}} &= \tfrac{1}{B}\textstyle\sum_{j} w_j\, H_\gamma\bigl(c_\delta(\bphi_j) - c_\delta(\phi_j)\bigr), \\
+    L_{\text{far}} &= \tfrac{1}{B}\textstyle\sum_{j \in \text{lattice}} H_{\gamma_f}(\bphi_j - \phi_j).
+    \end{aligned}
+\end{equation*}
+
+\paragraph{Sign terms.}
+\begin{equation*}
+    \begin{aligned}
+    L_{\text{gap}} &= \tfrac{1}{B}\textstyle\sum_{\phi_j < 0 < \bphi_j} w_j (\bphi_j - \phi_j), \\
+    L_{\text{prot}} &= \tfrac{1}{B}\textstyle\sum_{\bphi_j < 0 < \phi_j} w_j (\phi_j - \bphi_j)^2/\sigma_s .
+    \end{aligned}
+\end{equation*}
+Both use the raw values and thus also act far from the surface. With $\lambda_{\text{gap}} = 3$ and $\lambda_{\text{prot}} = 14$, a protrusion costs more than a gap of the same size once it exceeds about $0.2\,\sigma_s$.
+
+\paragraph{Normal term.} $L_{\text{n}} = \tfrac{1}{B}\sum_{|\phi_j| \leq b_n} (1 - \hat{\vect{n}}_j \cdot \vect{n}_j)$, with $\hat{\vect{n}}_j$ the analytic normal of the closest primitive. Its weight $\lambda_{\text{n}}\, h\, \alpha(t)$ contains $h$ so that the angle term keeps its relative weight across grid resolutions, and $\alpha(t)$ is $0$ for $t \leq 0.2$ and rises linearly to $1$ at $t = 0.4$.
+
+\paragraph{Shape terms.} With sorted semi-axes $a_{\min} \leq a_{\text{mid}} \leq a_{\max}$,
+\begin{equation*}
+    \begin{aligned}
+    L_{\text{shape}} = {} & \lambda_{\text{flat}} \tfrac{1}{n}\textstyle\sum_i \max(0, \rho_{\text{flat}} - a_{\min}/a_{\text{mid}})^2 \\
+    & + \lambda_{\text{elong}} \tfrac{1}{n}\textstyle\sum_i \max\bigl(0, \log\tfrac{a_{\max}}{a_{\text{mid}}} - \log\rho_{\text{elong}}\bigr)^2 .
+    \end{aligned}
+\end{equation*}
+Flat discs are penalized; slender needles, needed for thin parts, are not.
+
+\paragraph{Context terms.} $L_{\text{context}} = \lambda_{\text{intr}} L_{\text{intr}} + \lambda_{\text{mot}} L_{\text{mot}}$. The intrusion term penalizes primitives of the main fit that reach into the core box of a detail zone. The motion term samples 26 points on the surface of each primitive and moves them rigidly with the primitive's bones in 24 random poses within 80\,\% of the joint ranges. For each point, $e$ is how far it pokes out of the skinned mesh beyond its depth below the skin in the bind pose, or, for a point within $2h$ below the skin in the bind pose, how far it sinks deeper. $L_{\text{mot}}$ is the mean of $\max(0, e - h)^2$ over primitives, points and poses; it is faded out between 75\,\% and 85\,\% of the steps.
+
+\paragraph{Learning rate.} $\eta(t) = \eta_{\text{end}} + (\eta_0 - \eta_{\text{end}})\,\tfrac{1}{2}(1 + \cos\pi t)\, e^{-\kappa t}$, multiplied by $0.1$ for centers, $2$ for logarithmic semi-axes and $1$ for quaternions and exponents.
+
+\paragraph{Initialization.} Centers are chosen among interior voxels by farthest point sampling weighted by depth: the next center maximizes $\min_k \lVert\vect{v} - \vect{c}_k\rVert^2 \cdot |\phi(\vect{v})|$, starting from the deepest voxel. The axes come from a PCA of the connected interior voxels in a cube of half-width $3.5|\phi(\vect{c}_i)|$ (6--24 voxels), with axis ratios capped at 2.5 and 5. The size is 85\,\% of the largest ellipsoid that fits within the ray distances to the surface along its axes, shrunk by bisection until no surface point lies more than $0.25h$ outside.
+
+\paragraph{Maintenance.} A primitive is \emph{removed} if its bounding radius $\lVert(a_1,a_2,a_3)\rVert$ exceeds $0.6$ times the grid extent, its center lies more than $3h$ outside, none of its interior test points lies inside, or it is flat ($a_{\min}/a_{\text{mid}} < 0.25$) without being spiky. Up to three primitives are \emph{split} per round, in this order: (1) joint-straddling: a movable joint lies inside and the drift of its worst surface point, averaged over the motion-term poses, exceeds $2h$ (cut at the joint, perpendicular to the longest axis, with an overlap of half the geometric mean of the two short semi-axes); (2) spiky: $a_{\max}/a_{\text{mid}} > 8$; (3) bridging: at least 5\,\% of its interior test points lie more than $\max(0.5h, 0.08\tau)$ outside and its bounding radius exceeds $0.75\tau$; (4) protruding: a surface test point lies more than $0.5h$ outside and more than one third of its distance to the center. Cases (3) and (4) require a bounding radius of at least $3h$. Other splits halve the longest semi-axis. New primitives are spheres of radius $0.3\tau(\vect{p})$ at points with a gap $\Delta = \bphi - \phi \geq 0.5h$ and severity
+\begin{equation*}
+    \operatorname{sev}(\vect{p}) = \frac{\Delta}{\tfrac{1}{2}\max(\tau(\vect{p}), 8h)}\Bigl(1 + 4e^{-\phi(\vect{p})^2/\sigma_s^2}\Bigr) > 3,
+\end{equation*}
+picked greedily from 65\,536 candidate voxels with an exclusion radius of $24h$.
+
+\paragraph{Detail zones and budgets.} Each region receives a share of $n_{\max}$ proportional to $A/\tilde{D}^{1.25}$ (surface area over median diameter), with at least 8 primitives per zone, at most 60\,\% for all zones together and at least 10 for the main fit. With a skeleton, each bone may hold at most $\max(1, \lceil\pi_\ell n_{\max}\rceil)$ primitives, with $\pi_\ell$ proportional to the larger of its dominated skin area and its length.
+
+\begin{table}[t]
+    \caption{Parameters of the character fits (\cref{P-sec:eval-pose}). The static comparison (\cref{P-sec:eval-static}) uses $n_0 = n_{\max} = N$, 3000 steps, no detail zones and no symmetry. Lengths in normalized units (longest side $= 2$) or multiples of the voxel size $h$ of a $256^3$ grid.}
+    \label{tab:params}
+    \footnotesize
+    \setlength{\tabcolsep}{3pt}
+    \begin{tabular}{@{}p{0.64\linewidth}l@{}}
+        \toprule
+        \multicolumn{2}{@{}l}{\emph{Base fit}} \\
+        Initial / maximum primitives $n_0$ / $n_{\max}$, steps & 150 / 200, 5000 \\
+        Minibatch $B$, surface band $b$ & 8000, $2h$ \\
+        Surface weight $\lambda_s$, width $\sigma_s$; thin-part weight $\lambda_\tau$, cap $w_{\max}$ & 4, $1.5h$; 1, 5 \\
+        Soft clamp $\delta$, Huber thresholds $\gamma$, $\gamma_f$ & 0.1, $0.5h$, $\max(4h, 0.02)$ \\
+        Gap / protrusion weights & 3 / 14 \\
+        Normal weight $\lambda_{\text{n}}$, band $b_n$ & 10, $2h$ \\
+        Far-field weight; flatness, elongation weights (ratios) & 0.15; 0.5 (0.35), 1 (8) \\
+        Learning rate $\eta_0 \to \eta_{\text{end}}$, decay $\kappa$ & $10^{-2} \to 10^{-4}$, 3 \\
+        Maintenance interval, splits and additions per round & 300, 3 + 3 \\
+        Motion and intrusion weights & 1, 2 \\
+        Detail zones: voxels per median diameter, max.\ resolution, seam steps & 8, 320, 300 \\
+        \midrule
+        \multicolumn{2}{@{}l}{\emph{Morph targets}} \\
+        Angle step, range coverage, passes, poses & $30^\circ$, 90\,\%, 4, 63 \\
+        Steps per pose; semi-axis trust region & 1000; factor 6 \\
+        Keys per bone, falloff $\nu$, neighbor weight, smoothing & 6, 8, 0.35, 0.12\,s \\
+        \midrule
+        \multicolumn{2}{@{}l}{\emph{Joint functions (direct fit)}} \\
+        Training / validation poses, samples per pose & 1000 / 30, 18\,000 \\
+        Candidate primitives per sample, poses per step & 16, 8 \\
+        Learning rate, max.\ steps, $L_2$ weight & $3\cdot10^{-3}$, 6000, $10^{-4}$ \\
+        Hidden units (neural), clamp extension & 32, 10\,\% \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\section{Pose Models}
+\label{sup:pose}
+
+\paragraph{Morph targets.} As a baseline, we follow pose space deformation \cite{lewis2000pose}: the primitives are refitted in a set of training poses, and the changes are interpolated in pose space (\emph{morph targets}). The training poses are generated from the joint limits: every unlocked joint axis is swept in steps of $30^\circ$ over the central 90\,\% of its range, and four phase-shifted passes combine the joints differently, which yields 63 poses for a 65-bone humanoid. Each pose is fitted for 1000 steps with the objective of the base fit, starting from the most similar pose fitted so far and regularized towards that start and towards the base, so that neighboring keys stay consistent. In our implementation the keys change semi-axes, rotations and exponents but keep the centers fixed, since free centers made the independent fits unstable. A key stores 12 numbers per primitive (center offset, relative rotation quaternion, logarithmic semi-axis and exponent changes) plus the rotations of all bones in its pose. At run time, each bone blends its six nearest keys with inverse-distance weights $e^{-\nu D}/D^2$ over the rotation distance $D$ of the bone and its neighbors; the bind pose takes part as a key without change, and the weights are smoothed over time.
+
+Joint functions can also be regressed on these keys instead of the skinned mesh (\emph{JF keys}). They then inherit the noise of the independent key fits and the one-axis-at-a-time training poses, and they need the constant term $\vect{k}_i$ of \cref{P-eq:jf}, because all keys share an offset (\cref{P-sec:eval-pose}).
+
+\begin{table}[t]
+    \caption{The three pose models. $J_i$: context joints of primitive $i$; $N_k$: number of keys; $n_h$: hidden units. Parameter counts include the constant term; all models additionally store 22 clamp or exponent bounds per primitive.}
+    \label{tab:models}
+    \footnotesize
+    \setlength{\tabcolsep}{3pt}
+    \begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{0.2\linewidth}*{3}{>{\raggedright\arraybackslash}X}@{}}
+        \toprule
+        & Morph targets & Joint functions & Neural JF \\
+        \midrule
+        Fitted to & 63 pose fits & keys or skinned mesh & skinned mesh \\
+        Parameters per primitive & $12N_k$ (+ key poses) & $(13J_i{+}1)\,11$ & $n_h(13J_i{+}12){+}11$ \\
+        Evaluation & distances to all keys, blend of six & one linear map & two linear maps, $n_h$ tanh \\
+        Bind pose exact & yes & direct fit only & yes \\
+        Far outside training poses & falls back to base & clamped & saturates and clamped \\
+        \bottomrule
+    \end{tabularx}
+\end{table}
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=\textwidth]{fig/accuracy_by_set}
+    \caption{Mean absolute distance error per pose for the five pose models on five test sets (boxes: quartiles; whiskers: 1.5 IQR). The direct fits are seed-averaged. Single low outliers are near-bind-pose frames.}
+    \label{fig:pose-boxes}
+\end{figure*}
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=\textwidth]{fig/poses}
+    \caption{The 296-primitive composition of \cref{P-fig:teaser} with neural joint functions in six frames of the two motion-captured animations, which were not used for fitting; all figures at the same scale. Below each frame: time in the clip and mean absolute distance error (mm, character of height 1.80\,m). With rigidly moved primitives, the same frames have 2.1--2.8\,mm.}
+    \label{fig:poses}
+\end{figure*}
+
+\paragraph{Cost and temporal stability.} \Cref{tab:pose-cost} compares the costs. The direct fit takes about 14\,s including the sampling of all poses, 24 times less than the 63 pose fits of the morph targets. The pose models dominate the memory of a posable \dpc: the base fit itself stores 195 primitives with 11 parameters each (8.6\,kB), the polynomial joint functions 0.5\,MB and the neural ones 1.8\,MB in single precision. Morph targets need the fewest operations per evaluation and comparable memory (their keys also store center offsets, which are zero here because the centers are fixed), but their memory grows with the number of keys. Joint functions regressed on keys store fewer coefficients because outputs that no key changes, such as the fixed centers, are dropped. In the animations, they are also the least stable: when a key enters or leaves the six nearest ones, primitives jump. We measure jitter as the mean second difference, between consecutive frames at 30\,fps, of seven probe points per primitive (center and semi-axis tips) relative to the rigid motion. Morph targets jitter 3.4--6.4 times more than the direct fits and still 1.6--2.7 times more with temporal smoothing of their weights. (Joint functions regressed on keys jitter least, partly because half of their primitives are switched off.)
+
+\begin{table}[t]
+    \caption{Cost of the pose models for the 195-primitive character. Floats: stored parameters; MACs: multiply-adds per evaluation of all primitives; jitter: mean second difference of probe points in $\mu$m per frame$^2$, Fight Idle / Dancing.}
+    \label{tab:pose-cost}
+    \footnotesize
+    \setlength{\tabcolsep}{2.5pt}
+    \begin{tabular}{@{}lrrrr@{}}
+        \toprule
+        Model & Training & Floats & MACs & Jitter \\
+        \midrule
+        Morph targets & 330\,s & 163\,800 & 30\,420 & 946 / 1557 \\
+        \quad with smoothing ($T = 0.12$\,s) & & & & 398 / 747 \\
+        JF keys & 331\,s & 88\,584 & 82\,758 & 99 / 291 \\
+        JF direct & 14\,s & 130\,273 & 123\,838 & 147 / 437 \\
+        Neural JF direct & 13\,s & 441\,571 & 428\,896 & 151 / 458 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\paragraph{Regions.} Per body region (\cref{tab:regions}), the direct fits improve every region, most strongly the shoulders and upper arms, the forearms and elbows, and the thighs and hips. The morph targets, in contrast, make the forearms and elbows \emph{worse} than the rigid base, where neighboring keys disagree most. The feet stay at 2.6--2.9\,mm for all models; this error is already present in the bind pose (2.3\,mm) and is a limitation of the base fit, not of the pose models. A larger budget reduces it: a fit with 296 primitives whose detail zones also cover the toes (\cref{P-fig:teaser}) lowers the bind-pose error at the feet from 2.3 to 1.2\,mm and over the whole body from 0.79 to 0.66\,mm (same query points). With neural joint functions, this composition stays at 0.79--0.86\,mm in the animation frames of \cref{fig:poses}.
+
+\begin{table}[t]
+    \caption{Mean absolute distance error (mm) per body region on the 150 random poses. Regions by the dominant skin bone of the surface point a query point belongs to.}
+    \label{tab:regions}
+    \footnotesize
+    \input{tables/regions_field}
+\end{table}
+
+\section{Animated Comparison: Setup, Budget and Fit Time}
+\label{sup:smplx}
+
+\paragraph{Setup.} \dpc runs its full pipeline: a bone-aware base fit with $n_0 = n_{\max} = N$, then neural joint functions fitted directly (\cref{P-sec:directfit}); we also report the rigid variant without pose model. The other methods know no skeleton. We attach each of their primitives to the skeleton in two ways, rigidly to the bone that carries most skin weight inside it, and with the blended four-bone attachment of \dpc (\cref{P-eq:motion}), and report every method with the better of the two at each budget. Blending helps Light-SQ at every budget, MorphIt from 128 primitives on and the skeleton-free \dpc fit at 200; it hurts Marching-Primitives and PrimitiveAnything at every budget, because their primitives often span a joint and are smeared by the averaged motion. To separate bone-aware fitting from the pose model, we also animate the static configuration of \dpc (no skeleton, no symmetry, no detail zones). SuperFit has no budget; we run it with its default parsimony weight ($10^{-3}$) and place it at the count it chooses\pending{counts, all bodies}; since its own output blends the primitives smoothly, we mesh each of them closed and animate these meshes. We test on 30 random body poses per body, drawn like the training poses of the direct fit (\cref{P-sec:directfit}): every body joint within 90\,\% of its range, fingers, jaw and eyes in the bind pose, since at these budgets no method represents single fingers. Errors are in mm for a body of height 1.80\,m, measured as described in Section 6 of the paper.
+
+\paragraph{Budget.} The benefit of the joint functions grows with the budget. They remove 33\,\% of the error of rigid primitives at $N = 16$, 40--43\,\% at $N = 32$ and $64$, 51\,\% at $N = 128$ and 74\,\% at $N = 200$ (5.42 to 1.43\,mm). With few primitives, each covers a whole body part, and no pose model can make it follow the bending skin closely. Up to 128 primitives, the error in motion stays 1.4--1.7 times the bind-pose error; with 200 primitives, the budget of the Mixamo character in \cref{P-sec:eval-pose}, it is only 1.06 times the bind-pose error, close to the factor of 1.2 on the Mixamo character. Part of the reason is how the detail zones split the budget: at $N = 64$ and $128$ they give the two hands 38 and 76 primitives, leaving only 26 and 52 for torso, arms and legs, so single primitives there span several bones. At $N = 200$, hands and feet take 120 primitives and the rest of the body gets 80. A budget split that favors the body at small $N$ would likely help\pending{control runs: $N = 128$ without zones, $N = 160$}. Training the joint functions only on the joints the test poses move, or for longer, did not change the results at smaller budgets.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\linewidth]{fig/quality_time}
+    \caption{Accuracy in random body poses against fit time on the SMPL-X bodies, one point per budget (mean over four bodies; SuperFit: one point per parsimony weight). For \dpc, the time includes the bind-pose SDF, the base fit and the neural joint functions.}
+    \label{fig:quality-time}
+\end{figure}
+
+\paragraph{Fit time.} All fits ran one after another on one RTX~5080 with nothing else on the GPU, after one discarded warm-up run per method. Times are wall-clock times and include each method's own SDF or grid (\cref{P-fig:anim-bench}d). MorphIt is fastest (2.6--2.9\,s), followed by the static configuration of \dpc (6--15\,s). PrimitiveAnything needs 27--30\,s, Marching-Primitives 13--48\,s and Light-SQ 54--255\,s; both grow with the grid. \pending{SuperFit time.} Bone-aware \dpc takes 26--58\,s for the base fit, including 3\,s for the bind-pose SDF, and the neural joint functions add 18--28\,s, for 44--63\,s in total up to $N = 128$ and 81\,s at $N = 200$. \Cref{fig:quality-time} puts time and accuracy in motion together: \dpc is not the fastest method, but it is the only one that gets below 5\,mm in motion, and with 200 primitives it reaches 1.4\,mm in under 90\,s.
+
+\section{Static Benchmark}
+\label{sup:static}
+
+\paragraph{Why static shapes.} \dpc is made for rigged, animated creatures. Static objects such as a mug or a school bus are not what it is for; we use them because they are the common benchmark of primitive fitting, and because a fit that is poor in the bind pose cannot become good in motion. Thin-walled objects in particular are a poor match for any union of convex primitives.
+
+\paragraph{Setup.} We compare the base fit with five primitive fitting methods on 12 meshes: six we selected (bunny, the character of \cref{P-sec:eval-pose}, giraffe, horse, fish, bird) and six from the MorphIt repository (lion, teapot, mug, boot, school bus, toaster), of which mug, boot and school bus are thin-walled. Each method receives a budget of $N \in \{8, 16, 32, 64\}$ primitives, \dpc and Marching-Primitives also $N = 128$. \dpc uses $n_0 = n_{\max} = N$, 3000 steps, no detail zones and no symmetry, with three seeds. The baselines are those of \cref{P-sec:eval}; MorphIt and PrimitiveAnything also run with three seeds, SuperFit with one. All errors in this subsection are field errors (\cref{P-sec:eval}) in \% of the bounding-box diagonal, averaged over the 12 meshes. In addition, IoU is a Monte Carlo estimate of the volume overlap (inside test of the mesh by winding number).
+
+\begin{table}[t]
+    \caption{Static approximation, mean over 12 meshes. MAE and RMS of the signed-distance error in \% of the bounding-box diagonal; NE: normal error; IoU: volume intersection over union; $n$: primitives actually used (Marching-Primitives often stops below the budget); $t$: fit time.}
+    \label{tab:static}
+    \footnotesize
+    \setlength{\tabcolsep}{2.4pt}
+    \input{tables/static_field}
+\end{table}
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=0.94\textwidth]{fig/static_curves}
+    \caption{Static comparison on 12 meshes: mean absolute distance error (a) against the primitive budget $N$, where \dpc has the lowest error at every budget, and (b) against the number of parameters actually used: Marching-Primitives often stops before it reaches the budget, and normalized this way, both superquadric methods lie close together, below Light-SQ and PrimitiveAnything. MorphIt needs only four parameters per sphere but converges to a higher error.}
+    \label{fig:static-curves}
+\end{figure*}
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=\textwidth]{fig/static_gallery_blender}
+    \caption{Four of the twelve benchmark meshes, approximated with a budget of $N = 64$ primitives (seed 0) and rendered like \cref{P-fig:teaser}; each color is one primitive. Marching-Primitives, Light-SQ and PrimitiveAnything may stop below the budget\pending{SuperFit column: own count}. Numbers: mean absolute distance error in \% of the bounding-box diagonal, averaged over seeds as in \cref{tab:static}; the lowest value of each row is bold. Only the character is a target of \dpc; the others, the mug in particular, are benchmark shapes.}
+    \label{fig:static-gallery}
+\end{figure*}
+
+\paragraph{Results.} \Cref{tab:static,fig:static-curves} summarize the comparison, and \cref{fig:static-gallery} shows four meshes at $N = 64$. \dpc has the lowest mean distance error at every budget, from $2.5$ at $N = 8$ to $0.17$ at $N = 128$, and from $N = 16$ on also the lowest normal error, which matters because a collision solver uses the gradient as contact normal (at $N = 8$, Light-SQ and Marching-Primitives have slightly better normals). The lead over Marching-Primitives is small, and not on every mesh: \dpc is best on 5, 4, 8 and 7 of the 12 meshes at $N = 8, 16, 32, 64$, Marching-Primitives on 2, 3, 4 and 5, and the mean rank of \dpc is lower at every budget (2.08, 2.25, 1.42 and 1.58 against 2.75, 2.42, 2.00 and 1.67). \pending{SuperFit: count, MAE, NE, time vs.\ DPC at a similar count.}
+
+Three caveats apply. First, \dpc always uses its full budget, whereas Marching-Primitives often stops earlier. Per parameter actually used, the two superquadric methods are close (\cref{fig:static-curves}b). \dpc does reach a given accuracy with a known budget and in nearly constant time (6--11\,s), whereas the time of Marching-Primitives grows with the number of primitives. Second, at $N = 64$ Marching-Primitives has the lower RMS error (0.56 against 0.66). The RMS error weights rare large deviations, and \dpc has more of them, mostly on the teapot, bird and boot, where a few parts stay poorly covered (teapot: MAE 0.49 and RMS 1.87 against 0.21 and 0.28). Third, \dpc errs on the inside: only 1--4\,\% of its volume lies outside the input, against 4--5\,\% for Marching-Primitives, about 6\,\% for Light-SQ and 17--32\,\% for MorphIt's spheres. This costs IoU at small budgets, where Light-SQ and Marching-Primitives cover more of the body. All methods struggle with thin walls; at $N = 64$, \dpc is best on the mug (0.15 against 0.28 for Marching-Primitives) and worse on the boot (0.53 against 0.33).
+
+\paragraph{Fairness.} Marching-Primitives and Light-SQ are deterministic single runs, and we chose their better grid resolution by the mean distance error. Light-SQ runs without its structure-aware decomposition stage, and two of its runs at grid 256 failed. SuperFit ran once per mesh with its default parsimony; other weights trade accuracy for primitives. The \dpc settings were developed on some of these meshes. We therefore read the static comparison as ``\dpc is at least on par with the best static fitting methods''. That is what a posable composition needs as a starting point; what decides is the test in motion (\cref{P-sec:eval-smplx}).
+
+\section{Collision Detection: Bound, Memory and Query Cost}
+\label{sup:collision}
+
+\paragraph{Validity of the bound.} At points $\vect{s} + \delta\vect{n}$ placed at a known exact distance $\delta$ (0.5--64\,mm) along the outward normal of surface points $\vect{s}$, the largest violation of $d \leq \phi_i$ was $8 \cdot 10^{-17}$\,m in double and $3 \cdot 10^{-8}$\,m in single precision, i.e.\ rounding error. At 4\,mm from the surface, the estimate is within 0.6\,\% of the exact distance in the median (11\,\% at the 95th percentile).
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=0.94\textwidth]{fig/collision_memory}
+    \caption{Memory against signed-distance error of collision representations of the four SMPL-X bodies (mean over bodies; errors in mm for a height of 1.80\,m, at points up to 20\,mm inside and 50\,mm outside the skin). Voxel SDF: 16$^3$ to 256$^3$ along the longest side, trilinear. Reduced mesh: 500 to 5\,000 triangles, exact point--triangle distance. \dpc: $N = 16$ to $128$; its distance is the conservative estimate of \cref{P-eq:sq-distance}, which underestimates the distance away from the surface by design. (b) A voxel grid cannot follow the skeleton and is baked again in every frame from the full skinned mesh, which is counted in its memory; the reduced mesh is skinned with linear blend skinning; \dpc's neural joint functions dominate its memory.}
+    \label{fig:collision-memory}
+\end{figure*}
+
+\paragraph{Memory and accuracy.} \Cref{fig:collision-memory} sets the memory of a collision representation against the error of the signed distance it returns, on the four SMPL-X bodies of \cref{P-sec:eval-smplx} and at points up to 20\,mm inside and 50\,mm outside the skin. In the bind pose, \dpc is the most compact representation by a wide margin: 128 primitives take 5.7\,KiB at a mean error of 2.1\,mm, about as accurate as a mesh reduced to 1\,000 triangles (1.9\,mm, 18\,KiB) or a $64^3$ grid (1.7\,mm, 342\,KiB). Below 2\,mm, however, meshes and grids keep improving and \dpc does not.
+
+In motion, \dpc loses this advantage. A voxel grid has to be baked again from the full skinned mesh in every frame (50\,ms at $128^3$, 390\,ms at $256^3$). A reduced mesh can be skinned like the body and stays accurate: 2\,000 triangles with their skin weights take 59\,KiB at 1.6\,mm. Rigid \dpc keeps its 5.7\,KiB but reaches only 6.9\,mm, and the neural joint functions lower the error to 3.6\,mm at a cost of 1.1\,MiB, nearly all of it network weights. By memory alone, a skinned reduced mesh is the better animated collision body. The case for \dpc rests on other properties: a closed-form distance per primitive without a search hierarchy that has to be refitted, faster queries (below), and, among primitive representations, the highest accuracy in motion (\cref{P-sec:eval-smplx}). The share of points on the wrong side of the surface follows the error: 3.0\,\% for \dpc with 128 primitives in the bind pose, the same as for the 1\,000-triangle mesh, and 5.1\,\% in motion with joint functions, against 2.7\,\% for the skinned 2\,000-triangle mesh.
+
+\paragraph{Query cost.} Memory is not the only cost of an animated collision body. We timed one frame of 100\,000 distance queries in the same band around the skin on the GPU (Warp kernels, median of 50 frames). A \dpc with 128 primitives needs 0.33\,ms, evaluating every primitive for every query without a broad phase (64 primitives: 0.23\,ms). The skinned 2\,000-triangle mesh needs 1.05\,ms for skinning, refitting its hierarchy and closest-point queries with a winding-number sign; with the cheaper normal sign, which fails where skinning makes the surface intersect itself, it needs 0.76\,ms, and the full 18\,764-triangle mesh 2.4\,ms. A $128^3$ voxel grid answers the queries in 0.05\,ms but must first be baked again (50\,ms). The neural joint functions add to this: our unoptimized CPU reference evaluates those of 195 primitives in 1.8\,ms, and a batched GPU implementation of networks of the same size (PyTorch, random weights) needs 0.20--0.26\,ms for 128--200 primitives, measured while another job ran on the GPU. A posable \dpc with 128 primitives thus needs about 0.6\,ms per frame, a rigid one 0.33\,ms, against 1.05\,ms for the skinned 2\,000-triangle mesh. In motion, \dpc therefore trades a higher distance error than a skinned mesh for queries that are about two times (posable) to three times (rigid) faster.
+
+To test a \dpc as a collision body, we integrated superquadrics and unions of superquadrics into a GPU cloth simulator with certified continuous triangle--SDF collision detection (concurrent work, anonymized). The collision method only needs a field value and a Lipschitz-type lower bound; \cref{P-prop:bound} and \cref{P-eq:lipschitz} provide both. In these experiments each primitive moves \emph{rigidly} with its bones (\cref{P-eq:motion}); the pose models of \cref{P-sec:pose}, which also change a primitive's shape within a time step, are not covered by the certificate (\cref{P-sec:limits}). A broad phase tests a swept sphere per triangle against a swept sphere per primitive.
+
+\begin{table}[t]
+    \caption{Collision detection time (ms per frame, GPU, median from frame 5) for cloth on an SMPL-X body with 122 superquadrics. A single grid cannot follow the skeleton. All runs with 19\,602 triangles were free of penetration into the composition.}
+    \label{tab:collision}
+    \footnotesize
+    \setlength{\tabcolsep}{3pt}
+    \begin{tabular}{@{}lrrr@{}}
+        \toprule
+        Body representation & Memory & Rest & Animated \\
+        \midrule
+        Grid SDF, 5\,mm & 53\,MB & 2.72 & -- \\
+        \dpc, no broad phase & 5\,kB & 6.39 & 6.34 \\
+        \dpc, per primitive + broad phase & 5\,kB & 2.99 & 2.67 \\
+        \midrule
+        \multicolumn{4}{@{}l}{\emph{99\,458 cloth triangles}} \\
+        Grid SDF, 5\,mm & 53\,MB & 14.3 & -- \\
+        \dpc, per primitive + broad phase & 5\,kB & 14.0 & -- \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\linewidth]{fig/cloth}
+    \caption{Cloth with 19\,602 triangles on an SMPL-X body represented by 122 superquadrics, at rest (left) and animated with the per-bone motion of the primitives (right). Collision handling is certified penetration-free with respect to the composition in every substep.}
+    \label{fig:cloth-sheet}
+\end{figure}
+
+\paragraph{Cloth on a character.} \Cref{fig:cloth-sheet} drapes a $1.4 \times 1.4$\,m cloth with 19\,602 triangles over an SMPL-X body \cite{pavlakos2019expressive} approximated by 122 superquadrics on 21 bones, at rest and animated, with 10 substeps per frame. \Cref{tab:collision} compares the collision time with a 5\,mm grid SDF baked from the same superquadric union. With the broad phase, the composition is as fast as the grid (2.67--2.99\,ms vs.\ 2.72\,ms per frame), and the cloth never penetrated the composition. The grid needs 53\,MB (plus 44\,MB of gradient bounds), largely because it also covers the space the cloth moves through, and cannot follow the skeleton without being rebaked or split per bone; the composition stores 122 primitives with 11 parameters each, about 5\,kB. A grid only as accurate as the composition would be much smaller (about 0.3\,MB for a $64^3$ grid, \cref{fig:collision-memory}), but still some 60 times larger. Per query near the surface, a superquadric costs 412--560\,ns, comparable to a trilinear grid lookup (462\,ns) and faster than a 60-plane convex polyhedron (1418\,ns). Scaling is less favorable for large compositions: a 438-primitive body needs 5.2\,ms against 2.7\,ms for its grid, and without the broad phase the cost grows linearly with the number of primitives. These runs measure collisions with the composition itself, whose accuracy relative to the SMPL-X mesh we did not measure separately. Wherever a composition lies inside the skin, cloth can rest inside the original body by that amount; for rigidly moved primitives this can be several millimeters (95th percentile of the distance error 2.5\,mm in the bind pose and 11\,mm in random poses for our Mixamo character, \cref{P-sec:eval-ablation}).
+
+With fast, thin superquadric bodies (a blade at 40\,rad/s, a box at 20\,m/s), the certified detection also stayed free of penetration where uncertified methods \cite{macklin2020local,pelletier2025real,kim2026adaptive} let the cloth pass; this is a property of the collision method, to which \dpc contributes the conservative field value.
+
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{references}
+
+\end{document}

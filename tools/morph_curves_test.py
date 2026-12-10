@@ -166,12 +166,12 @@ class MorphCurvesTest(unittest.TestCase):
         self.assertIn("at least 5 fitted pose keys (this fit has 1)", self.panel._function_info.text())
         self.assertEqual(self.panel._table.columnCount(), 2 + 2)
 
-    def test_real_main_window_publishes_completed_library_in_new_dock(self):
+    def test_real_main_window_publishes_completed_library_in_analysis_drawer(self):
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(app_settings, "load", return_value=app_settings.defaults()), \
                 mock.patch.object(app_settings, "load_panel", return_value={}), \
                 mock.patch.object(app_settings, "save_panel"), \
-                mock.patch.object(MainWindow, "_restore_workspace_layout", new=lambda self: False), \
+                mock.patch.object(MainWindow, "_restore_workspace_state", new=lambda self: False), \
                 mock.patch.object(MainWindow, "_save_workspace_layout", new=lambda self: None), \
                 mock.patch("main_window.default_morph_fit_path",
                     side_effect=lambda name: Path(tmp) / "auto_morph_fit.json"):
@@ -185,13 +185,12 @@ class MorphCurvesTest(unittest.TestCase):
                 window._on_pose_corrective_worker_finished()
                 self.assertIs(window._morph_curves._library, self.library)
                 self.assertEqual(window._morph_curves._table.rowCount(), 2)
-                dock = window._dock_widgets["morph_curves"]
-                self.assertEqual(dock.windowTitle(), "Morph Curves")
-                self.assertIn(dock, window.tabifiedDockWidgets(window._dock_widgets["dashboard"]))
-                action = next(a for a in window._view_menu.actions() if a.text() == "Morph Curves")
-                dock.close()
-                action.trigger()
-                self.assertFalse(dock.isHidden())
+                drawer = window._analysis
+                self.assertIn("morph_curves", drawer.keys())
+                drawer.set_open(False)
+                drawer.show_page("morph_curves", open_drawer=True)
+                self.assertTrue(drawer.is_open())
+                self.assertEqual(drawer.current_key(), "morph_curves")
                 path = Path(tmp) / "morph.json"
                 save_native_morph_fit(self.library, self.rig, path)
                 with mock.patch.object(QtWidgets.QFileDialog, "getOpenFileName", return_value=(str(path), "JSON")):
@@ -319,7 +318,7 @@ class FunctionCurveTest(unittest.TestCase):
                 mock.patch.object(app_settings, "load", return_value=app_settings.defaults()), \
                 mock.patch.object(app_settings, "load_panel", return_value={}), \
                 mock.patch.object(app_settings, "save_panel"), \
-                mock.patch.object(MainWindow, "_restore_workspace_layout", new=lambda self: False), \
+                mock.patch.object(MainWindow, "_restore_workspace_state", new=lambda self: False), \
                 mock.patch.object(MainWindow, "_save_workspace_layout", new=lambda self: None), \
                 mock.patch("main_window.default_morph_fit_path",
                     side_effect=lambda name: Path(tmp) / "auto_morph_fit.json"):

@@ -257,7 +257,10 @@ def main():
     # Create the QApplication with bare PySide6 (cheap) and get the splash on
     # screen *before* touching the heavy imports.  Everything below the
     # splash.show() runs while the loading screen is already visible.
-    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+    # GuardedApplication: no GUI event runs while the optimizer records a CUDA
+    # graph, so the fit can replay its steps as graphs in the app too.
+    import gpu_capture
+    app = QtWidgets.QApplication.instance() or gpu_capture.GuardedApplication(sys.argv)
     app.setWindowIcon(branding.make_sdf_icon())
 
     # Apply the saved appearance mode (light / dark / sync-with-OS) before the

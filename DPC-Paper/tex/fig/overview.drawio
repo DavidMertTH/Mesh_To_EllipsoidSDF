@@ -1,0 +1,112 @@
+<mxfile host="Claude" type="device">
+  <diagram id="overview" name="DPC overview">
+    <mxGraphModel dx="1200" dy="800" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1169" pageHeight="827" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+
+        <!-- 1: base fit (blue) -->
+        <mxCell id="lane-fit" value="1 · Base fit (once, ≈ 40 s)" style="swimlane;startSize=30;html=1;rounded=1;arcSize=4;fontStyle=1;fillColor=#C9DEE9;swimlaneFillColor=#EDF4F7;strokeColor=#65A0BF;fontColor=#120C10;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="150" y="0" width="390" height="150" as="geometry" />
+        </mxCell>
+        <mxCell id="fit" value="Fit superquadrics to the exact SDF&lt;br&gt;(objective, maintenance,&lt;br&gt;detail zones, motion term)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#C9DEE9;strokeColor=#65A0BF;fontColor=#120C10;fontSize=13;" vertex="1" parent="lane-fit">
+          <mxGeometry x="20" y="45" width="210" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="attach" value="Attach each&lt;br&gt;primitive to&lt;br&gt;its bones" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#C9DEE9;strokeColor=#65A0BF;fontColor=#120C10;fontSize=13;" vertex="1" parent="lane-fit">
+          <mxGeometry x="260" y="55" width="110" height="60" as="geometry" />
+        </mxCell>
+
+        <!-- 2: pose models (green) -->
+        <mxCell id="lane-pose" value="2 · Pose models (once, ≈ 14 s)" style="swimlane;startSize=30;html=1;rounded=1;arcSize=4;fontStyle=1;fillColor=#C0DECF;swimlaneFillColor=#E9F4EF;strokeColor=#4BA177;fontColor=#120C10;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="740" y="0" width="390" height="150" as="geometry" />
+        </mxCell>
+        <mxCell id="direct" value="Direct fit to the skinned&lt;br&gt;mesh in 1000 random&lt;br&gt;poses" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#C0DECF;strokeColor=#4BA177;fontColor=#120C10;fontSize=13;" vertex="1" parent="lane-pose">
+          <mxGeometry x="20" y="45" width="180" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="jf" value="Joint functions&lt;br&gt;(polynomial&lt;br&gt;or small MLP)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#221620;fontColor=#120C10;fontSize=13;" vertex="1" parent="lane-pose">
+          <mxGeometry x="240" y="55" width="130" height="60" as="geometry" />
+        </mxCell>
+
+        <!-- 3: run time (red) -->
+        <mxCell id="lane-run" value="3 · Run time (every frame)" style="swimlane;startSize=30;html=1;rounded=1;arcSize=4;fontStyle=1;fillColor=#F9BEBD;swimlaneFillColor=#FDE9E8;strokeColor=#EE4442;fontColor=#120C10;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="150" y="200" width="980" height="130" as="geometry" />
+        </mxCell>
+        <mxCell id="rot" value="Joint rotations&lt;br&gt;of pose P" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#F9BEBD;strokeColor=#EE4442;fontColor=#120C10;fontSize=13;" vertex="1" parent="lane-run">
+          <mxGeometry x="20" y="45" width="130" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="chg" value="Change each primitive&lt;br&gt;(center, size, rotation,&lt;br&gt;exponents)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#F9BEBD;strokeColor=#EE4442;fontColor=#120C10;fontSize=13;" vertex="1" parent="lane-run">
+          <mxGeometry x="190" y="40" width="190" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="mot" value="Move rigidly&lt;br&gt;with its bones" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#F9BEBD;strokeColor=#EE4442;fontColor=#120C10;fontSize=13;" vertex="1" parent="lane-run">
+          <mxGeometry x="420" y="45" width="130" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="query" value="Query: minimum of the&lt;br&gt;conservative primitive&lt;br&gt;distances" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#F9BEBD;strokeColor=#EE4442;fontColor=#120C10;fontSize=13;" vertex="1" parent="lane-run">
+          <mxGeometry x="590" y="40" width="180" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="solver" value="Distance, normal,&lt;br&gt;inside test for cloth,&lt;br&gt;fluid, soft bodies" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#221620;fontColor=#120C10;fontSize=13;" vertex="1" parent="lane-run">
+          <mxGeometry x="810" y="40" width="150" height="70" as="geometry" />
+        </mxCell>
+
+        <!-- inputs and outputs outside the lanes -->
+        <mxCell id="mesh" value="Rigged&lt;br&gt;mesh" style="shape=parallelogram;perimeter=parallelogramPerimeter;fixedSize=1;size=12;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#221620;fontColor=#120C10;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="10" y="55" width="110" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="prims" value="n superquadrics,&lt;br&gt;11 numbers each" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#221620;fontColor=#120C10;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="570" y="55" width="140" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="pose" value="Animation&lt;br&gt;or control" style="shape=parallelogram;perimeter=parallelogramPerimeter;fixedSize=1;size=12;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#221620;fontColor=#120C10;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="10" y="245" width="110" height="60" as="geometry" />
+        </mxCell>
+
+        <!-- edges -->
+        <mxCell id="e-mesh-fit" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;strokeColor=#221620;" edge="1" parent="1" source="mesh" target="fit">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-fit-attach" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;strokeColor=#221620;" edge="1" parent="lane-fit" source="fit" target="attach">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-attach-prims" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;strokeColor=#221620;" edge="1" parent="1" source="attach" target="prims">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-prims-direct" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;strokeColor=#221620;" edge="1" parent="1" source="prims" target="direct">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-direct-jf" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;strokeColor=#221620;" edge="1" parent="lane-pose" source="direct" target="jf">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-pose-rot" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;strokeColor=#221620;" edge="1" parent="1" source="pose" target="rot">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-rot-chg" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;strokeColor=#221620;" edge="1" parent="lane-run" source="rot" target="chg">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-chg-mot" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;strokeColor=#221620;" edge="1" parent="lane-run" source="chg" target="mot">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-mot-query" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;strokeColor=#221620;" edge="1" parent="lane-run" source="mot" target="query">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e-query-solver" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;strokeColor=#221620;" edge="1" parent="lane-run" source="query" target="solver">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <!-- base primitives and joint functions feed the run-time change -->
+        <mxCell id="e-prims-chg" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;strokeColor=#221620;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.35;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="prims" target="chg">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="640" y="170" />
+              <mxPoint x="407" y="170" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e-jf-chg" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;strokeColor=#221620;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.7;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="jf" target="chg">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1045" y="185" />
+              <mxPoint x="473" y="185" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

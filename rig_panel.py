@@ -41,6 +41,7 @@ from rig_loader import RiggedMesh, load_rigged_mesh, is_rigged_mesh
 from skinning import deform_mesh
 from bone_ellipsoid_mapper import BoneEllipsoidMapper, BoneLocalEllipsoids
 import pose_library
+from workspace_ui import segmented_for_combo
 
 
 class RigModePanel(QtWidgets.QGroupBox):
@@ -301,32 +302,81 @@ class RigModePanel(QtWidgets.QGroupBox):
         self._lbl_status.setStyleSheet("color: gray; font-size: 11px;")
         layout.addWidget(self._lbl_status)
 
-        self._build_workflow(layout)
-        self._build_pose_preview(layout)
-        self._build_animation(layout)
-        self._build_joint_ranges(layout)
-        self._build_morph_preview(layout)
-        self._build_primitive_set(layout)
+        # The panel is built as separate sections so the main window can place
+        # each one in the workflow step that needs it:
+        #   step_buttons    — "1 · Fit Base Pose" / "2 · Fit Joint Functions";
+        #                     the main window drives them from its top bar
+        #   motion_section  — joint-function settings and results (Motion)
+        #   motion_advanced — morph method, morph keys, joint ranges, posing
+        #   transport_bar   — animation playback, one row under the viewport
+        #   export_section  — primitive set and Unity export (Export)
+        # Standalone, the panel simply stacks them in this order.
+        self.step_buttons = QtWidgets.QWidget(self)
+        self.motion_section = QtWidgets.QWidget(self)
+        self.motion_advanced = QtWidgets.QWidget(self)
+        self.transport_bar = QtWidgets.QFrame(self)
+        self.transport_bar.setObjectName("RigTransportBar")
+        self.export_section = QtWidgets.QWidget(self)
+        self._motion_layout = QtWidgets.QVBoxLayout(self.motion_section)
+        self._motion_layout.setContentsMargins(0, 0, 0, 0)
+        self._motion_layout.setSpacing(6)
+        self._motion_adv_layout = QtWidgets.QVBoxLayout(self.motion_advanced)
+        self._motion_adv_layout.setContentsMargins(0, 0, 0, 0)
+        self._motion_adv_layout.setSpacing(8)
+        self._export_layout = QtWidgets.QVBoxLayout(self.export_section)
+        self._export_layout.setContentsMargins(0, 0, 0, 0)
+        self._export_layout.setSpacing(6)
 
-        self._btn_export = QtWidgets.QPushButton("⬆ Export for Unity (.json)")
+        self._build_workflow()
+        self._build_pose_preview()
+        self._build_animation()
+        self._build_joint_ranges()
+        self._build_morph_preview()
+        self._build_primitive_set()
+
+        self._btn_export = QtWidgets.QPushButton("Export for Unity (bone-local .json)")
         self._btn_export.setToolTip(
-            "Export bone-local ellipsoids to JSON for import into Unity")
+            "Older export: bone-local ellipsoids (and morph keys) as JSON for Unity.\n"
+            "The primitive set above holds the same primitives with their joint curves.")
         self._btn_export.setEnabled(False)
         self._btn_export.clicked.connect(lambda: self.exportUnityRequested.emit())
-        layout.addWidget(self._btn_export)
+        self._export_layout.addWidget(self._btn_export)
+
+        for section in (self.step_buttons, self.motion_section, self.transport_bar,
+                        self.motion_advanced, self.export_section):
+            layout.addWidget(section)
         layout.addStretch()
 
-    def _build_workflow(self, layout):
-        group = QtWidgets.QGroupBox("Workflow")
-        v = QtWidgets.QVBoxLayout(group)
-        v.setSpacing(4)
-        self._lbl_workflow_hint = QtWidgets.QLabel("")
+    def _set_setting_row_visible(self, widget, visible: bool) -> None:
+        """Show/hide the settings row of *widget* in whichever form holds it."""
+        shown = self._row_widgets.get(widget, widget)
+        for form in (self._workflow_form, self._workflow_adv_form):
+            if form.indexOf(shown) >= 0:
+                form.setRowVisible(shown, bool(visible))
+
+    def is_setting_row_visible(self, widget) -> bool:
+        """Whether *widget*'s settings row is shown (main or advanced form)."""
+        shown = self._row_widgets.get(widget, widget)
+        for form in (self._workflow_form, self._workflow_adv_form):
+            if form.indexOf(shown) >= 0:
+                return form.isRowVisible(shown)
+        return False
+
+    def _build_workflow(self):
+        v = self._motion_layout
+        # The workflow steps are explained by the main window's step bar; the
+        # hint is kept (updated with the method) for a standalone panel.
+        self._lbl_workflow_hint = QtWidgets.QLabel("", self)
         self._lbl_workflow_hint.setWordWrap(True)
         self._lbl_workflow_hint.setStyleSheet("font-size: 10px; color: gray;")
-        v.addWidget(self._lbl_workflow_hint)
+        self._lbl_workflow_hint.hide()
 
         form = QtWidgets.QFormLayout()
         self._workflow_form = form
+        adv_form = QtWidgets.QFormLayout()
+        self._workflow_adv_form = adv_form
+        # Settings widgets shown through another widget (combo → segments).
+        self._row_widgets: dict = {}
         self._cmb_morph_method = QtWidgets.QComboBox()
         self._cmb_morph_method.addItem("Joint functions · direct fit", "direct")
         self._cmb_morph_method.addItem("Morph keys · one fit per pose", "keys")
@@ -337,7 +387,7 @@ class RigModePanel(QtWidgets.QGroupBox):
             "limits (several axes per joint, left and right independent). No morph keys.\n"
             "Morph keys · one fit per pose: fit every joint-range pose on its own and blend the "
             "stored keys at runtime (joint functions are then regressed from the keys).")
-        form.addRow("Morph method:", self._cmb_morph_method)
+        adv_form.addRow("Morph method:", self._cmb_morph_method)
         self._spin_morph_steps = QtWidgets.QSpinBox()
         self._spin_morph_steps.setRange(10, 100000)
         self._spin_morph_steps.setSingleStep(100)
@@ -360,7 +410,7 @@ class RigModePanel(QtWidgets.QGroupBox):
         self._spin_function_steps.setToolTip(
             "Optimizer steps of the direct fit (each step uses 8 of the random poses).\n"
             "With auto-stop this is the maximum.")
-        form.addRow("Fit steps:", self._spin_function_steps)
+        adv_form.addRow("Max. fit steps:", self._spin_function_steps)
         self._cmb_function_form = QtWidgets.QComboBox()
         self._cmb_function_form.addItem("Polynomial", 0)
         self._cmb_function_form.addItem("Neural · 16 units", 16)
@@ -377,7 +427,13 @@ class RigModePanel(QtWidgets.QGroupBox):
             "  Neural · 32 units: −7 % / ~3.5× / ~4×\n"
             "Unity and the Blender add-on read all three; older readers refuse neural sets.")
         self._cmb_function_form.setCurrentIndex(self._cmb_function_form.findData(32))
-        form.addRow("Function form:", self._cmb_function_form)
+        # Shown as three segments; the (hidden) combo keeps the value.
+        self._function_form_seg = segmented_for_combo(
+            self._cmb_function_form, ["Polynomial", "Neural 16", "Neural 32"])
+        self._cmb_function_form.setParent(self)
+        self._cmb_function_form.hide()
+        self._row_widgets[self._cmb_function_form] = self._function_form_seg
+        form.addRow("Function form:", self._function_form_seg)
         self._chk_function_autostop = QtWidgets.QCheckBox("Stop at plateau")
         self._chk_function_autostop.setChecked(True)
         self._chk_function_autostop.setToolTip(
@@ -404,16 +460,17 @@ class RigModePanel(QtWidgets.QGroupBox):
             "off: fit the base as it is.")
         form.addRow("Motion split:", self._spin_function_split)
         v.addLayout(form)
+        self._motion_adv_layout.addLayout(adv_form)
 
         self._btn_workflow = QtWidgets.QPushButton("▶ Fit Base + Morph Poses")
         self._btn_workflow.setToolTip(
             "Fit the base pose, then every joint-range pose as a morph key, then save")
-        self._btn_workflow.setStyleSheet(
-            "font-weight: bold; background-color: #2d7d32; color: white; padding: 4px;")
         self._btn_workflow.clicked.connect(lambda: self.fitRequested.emit(True, True))
-        v.addWidget(self._btn_workflow)
+        # The whole chain (base, then motion); the main window's top bar
+        # drives it as "Fit all", like the two step buttons below.
 
-        row = QtWidgets.QHBoxLayout()
+        row = QtWidgets.QHBoxLayout(self.step_buttons)
+        row.setContentsMargins(0, 0, 0, 0)
         self._btn_fit_base = QtWidgets.QPushButton("1 · Fit Base Pose")
         self._btn_fit_base.setToolTip(
             "Fit the bind pose from scratch and assign the primitives to bones")
@@ -424,7 +481,7 @@ class RigModePanel(QtWidgets.QGroupBox):
             "Fit the joint-range poses from the current base fit and save the morph fit")
         self._btn_fit_morphs.clicked.connect(lambda: self.fitRequested.emit(False, True))
         row.addWidget(self._btn_fit_morphs)
-        v.addLayout(row)
+        row.addWidget(self._btn_workflow)
         self._cmb_morph_method.currentIndexChanged.connect(self._on_morph_method_changed)
         self._on_morph_method_changed()
 
@@ -444,7 +501,6 @@ class RigModePanel(QtWidgets.QGroupBox):
         self._lbl_bones.setWordWrap(True)
         self._lbl_bones.setStyleSheet("font-size: 10px; color: gray;")
         v.addWidget(self._lbl_bones)
-        layout.addWidget(group)
 
     def _workflow_label(self) -> str:
         return ("▶ Fit Base + Joint Functions" if self.morph_method == "direct"
@@ -453,13 +509,13 @@ class RigModePanel(QtWidgets.QGroupBox):
     def _on_morph_method_changed(self, *_):
         """Show the settings of the chosen morph method and name the steps after it."""
         direct = self.morph_method == "direct"
-        form = self._workflow_form
-        form.setRowVisible(self._spin_morph_steps, not direct)
-        form.setRowVisible(self._spin_function_poses, direct)
-        form.setRowVisible(self._spin_function_steps, direct)
-        form.setRowVisible(self._cmb_function_form, direct)
-        form.setRowVisible(self._chk_function_autostop, direct)
-        form.setRowVisible(self._spin_function_split, direct)
+        show = self._set_setting_row_visible
+        show(self._spin_morph_steps, not direct)
+        show(self._spin_function_poses, direct)
+        show(self._spin_function_steps, direct)
+        show(self._cmb_function_form, direct)
+        show(self._chk_function_autostop, direct)
+        show(self._spin_function_split, direct)
         if direct:
             self._lbl_workflow_hint.setText(
                 "1. Fit the base pose (main Steps / LR).\n"
@@ -484,7 +540,10 @@ class RigModePanel(QtWidgets.QGroupBox):
         if not self._pose_training_running:
             self._btn_workflow.setText(self._workflow_label())
 
-    def _build_pose_preview(self, layout):
+    def _build_pose_preview(self):
+        group = QtWidgets.QGroupBox("Pose preview")
+        layout = QtWidgets.QVBoxLayout(group)
+        layout.setSpacing(4)
         pose_row = QtWidgets.QHBoxLayout()
         pose_row.addWidget(QtWidgets.QLabel("Pose:"))
         self._slider_pose = QtWidgets.QSlider(QtCore.Qt.Horizontal)
@@ -520,13 +579,27 @@ class RigModePanel(QtWidgets.QGroupBox):
             lambda: self.jointEditRequested.emit(self._cmb_joint.currentIndex()))
         joint_row.addWidget(self._btn_edit_joint)
         layout.addLayout(joint_row)
+        self._motion_adv_layout.addWidget(group)
 
-    def _build_animation(self, layout):
-        group = QtWidgets.QGroupBox("Animation preview")
-        v = QtWidgets.QVBoxLayout(group)
-        v.setSpacing(4)
-        row = QtWidgets.QHBoxLayout()
-        row.addWidget(QtWidgets.QLabel("Clip:"))
+    def _build_animation(self):
+        """Animation playback as one row (the main window puts it under the viewport)."""
+        bar = self.transport_bar
+        bar.setToolTip("Animation preview: nothing is fitted while playing. The Pose Error "
+                       "analysis panel shows the error of no morph, morph keys and joint "
+                       "functions live.")
+        row = QtWidgets.QHBoxLayout(bar)
+        row.setContentsMargins(6, 4, 6, 4)
+        row.setSpacing(6)
+        self._btn_play = QtWidgets.QPushButton("▶ Play")
+        self._btn_play.setToolTip("Play the clip; the primitives follow the selected morph model live")
+        self._btn_play.clicked.connect(self.toggle_animation)
+        row.addWidget(self._btn_play)
+        self._btn_stop_anim = QtWidgets.QPushButton("■")
+        self._btn_stop_anim.setToolTip("Stop and return to the timeline pose")
+        self._btn_stop_anim.setFixedWidth(32)
+        self._btn_stop_anim.clicked.connect(lambda: self.stop_animation())
+        row.addWidget(self._btn_stop_anim)
+
         self._cmb_clip = QtWidgets.QComboBox()
         self._cmb_clip.setMinimumWidth(0)
         self._cmb_clip.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
@@ -534,66 +607,45 @@ class RigModePanel(QtWidgets.QGroupBox):
         self._cmb_clip.setToolTip("Random motion: random poses inside the joint limits, several axes "
                                   "per joint at once. Clips come from the pose library.")
         self._cmb_clip.currentIndexChanged.connect(self._on_clip_changed)
-        row.addWidget(self._cmb_clip, 1)
+        row.addWidget(self._cmb_clip)
         self._btn_new_motion = QtWidgets.QPushButton("New")
         self._btn_new_motion.setToolTip("Generate a different random motion")
         self._btn_new_motion.clicked.connect(self._on_new_random_motion)
         row.addWidget(self._btn_new_motion)
-        v.addLayout(row)
 
-        row = QtWidgets.QHBoxLayout()
-        self._btn_play = QtWidgets.QPushButton("▶ Play")
-        self._btn_play.setToolTip("Play the clip; the primitives follow the selected morph model live")
-        self._btn_play.clicked.connect(self.toggle_animation)
-        row.addWidget(self._btn_play)
-        self._btn_stop_anim = QtWidgets.QPushButton("■ Stop")
-        self._btn_stop_anim.setToolTip("Stop and return to the timeline pose")
-        self._btn_stop_anim.clicked.connect(lambda: self.stop_animation())
-        row.addWidget(self._btn_stop_anim)
-        row.addWidget(QtWidgets.QLabel("Speed:"))
-        self._spin_anim_speed = QtWidgets.QDoubleSpinBox()
-        self._spin_anim_speed.setRange(.05, 5)
-        self._spin_anim_speed.setDecimals(2)
-        self._spin_anim_speed.setSingleStep(.25)
-        self._spin_anim_speed.setValue(1)
-        self._spin_anim_speed.setSuffix("×")
-        row.addWidget(self._spin_anim_speed)
-        v.addLayout(row)
-
-        row = QtWidgets.QHBoxLayout()
-        row.addWidget(QtWidgets.QLabel("Show:"))
-        self._cmb_anim_show = QtWidgets.QComboBox()
-        self._cmb_anim_show.addItem("Morph keys", "keys")
-        self._cmb_anim_show.addItem("Joint functions", "function")
-        self._cmb_anim_show.addItem("No morph", "none")
-        self._cmb_anim_show.setToolTip(
-            "What drives the primitives while the clip plays (switchable at any time):\n"
-            "Morph keys: blend of the stored per-pose fits.\n"
-            "Joint functions: polynomial of the nearby joint rotations.\n"
-            "No morph: the base primitives, only skinned.\n"
-            "Same setting as 'Pose-driven primitive morphing' and 'Model' in Morph fit.")
-        self._cmb_anim_show.currentIndexChanged.connect(self._on_anim_show_changed)
-        row.addWidget(self._cmb_anim_show, 1)
-        v.addLayout(row)
-
-        row = QtWidgets.QHBoxLayout()
         self._slider_anim = QtWidgets.QSlider(QtCore.Qt.Horizontal)
         self._slider_anim.setRange(0, 1000)
         self._slider_anim.setToolTip("Scrub through the clip")
         self._slider_anim.valueChanged.connect(self._on_animation_scrubbed)
         row.addWidget(self._slider_anim, 1)
         self._lbl_anim = QtWidgets.QLabel("0.0 / 0.0 s")
-        self._lbl_anim.setFixedWidth(90)
+        self._lbl_anim.setFixedWidth(80)
         row.addWidget(self._lbl_anim)
-        v.addLayout(row)
-        hint = QtWidgets.QLabel("Nothing is fitted while playing. The Pose Error panel shows the "
-                                "total error of no morph, morph keys and joint functions live.")
-        hint.setWordWrap(True)
-        hint.setStyleSheet("font-size: 10px; color: gray;")
-        v.addWidget(hint)
-        layout.addWidget(group)
 
-    def _build_joint_ranges(self, layout):
+        self._spin_anim_speed = QtWidgets.QDoubleSpinBox()
+        self._spin_anim_speed.setRange(.05, 5)
+        self._spin_anim_speed.setDecimals(2)
+        self._spin_anim_speed.setSingleStep(.25)
+        self._spin_anim_speed.setValue(1)
+        self._spin_anim_speed.setSuffix("×")
+        self._spin_anim_speed.setToolTip("Playback speed")
+        row.addWidget(self._spin_anim_speed)
+
+        row.addWidget(QtWidgets.QLabel("Morph:"))
+        self._cmb_anim_show = QtWidgets.QComboBox()
+        self._cmb_anim_show.addItem("Morph keys", "keys")
+        self._cmb_anim_show.addItem("Joint functions", "function")
+        self._cmb_anim_show.addItem("No morph", "none")
+        self._cmb_anim_show.setToolTip(
+            "What drives the primitives in any pose (switchable at any time):\n"
+            "Morph keys: blend of the stored per-pose fits.\n"
+            "Joint functions: function of the nearby joint rotations.\n"
+            "No morph: the base primitives, only skinned.\n"
+            "Same setting as 'Pose-driven primitive morphing' and 'Model' in Morph fit.")
+        self._cmb_anim_show.currentIndexChanged.connect(self._on_anim_show_changed)
+        row.addWidget(self._cmb_anim_show)
+
+    def _build_joint_ranges(self):
         group = QtWidgets.QGroupBox("Joint-range poses")
         form = QtWidgets.QFormLayout(group)
         self._spin_sweep_step = QtWidgets.QDoubleSpinBox()
@@ -626,12 +678,12 @@ class RigModePanel(QtWidgets.QGroupBox):
         self._lbl_sweep = QtWidgets.QLabel("Load a rig to generate poses from its joint ranges.")
         self._lbl_sweep.setWordWrap(True)
         form.addRow(self._lbl_sweep)
-        layout.addWidget(group)
+        self._motion_adv_layout.addWidget(group)
         for widget in (self._spin_sweep_step, self._spin_sweep_coverage, self._spin_sweep_passes):
             widget.valueChanged.connect(self._update_systematic_summary)
         self._chk_sweep_roots.toggled.connect(self._update_systematic_summary)
 
-    def _build_morph_preview(self, layout):
+    def _build_morph_preview(self):
         morph = QtWidgets.QGroupBox("Morph fit")
         form = QtWidgets.QFormLayout(morph)
         self._chk_morph_preview = QtWidgets.QCheckBox("Pose-driven primitive morphing")
@@ -668,11 +720,11 @@ class RigModePanel(QtWidgets.QGroupBox):
         form.addRow("Transition:", self._spin_morph_smoothing)
         self._lbl_morph = QtWidgets.QLabel("No trained morph fit loaded")
         self._lbl_morph.setWordWrap(True)
-        form.addRow(self._lbl_morph)
+        self._motion_layout.addWidget(self._lbl_morph)
         self._lbl_function = QtWidgets.QLabel("")
         self._lbl_function.setWordWrap(True)
         self._lbl_function.setStyleSheet("font-size: 10px; color: gray;")
-        form.addRow(self._lbl_function)
+        self._motion_layout.addWidget(self._lbl_function)
         row = QtWidgets.QHBoxLayout()
         self._btn_save_morph = QtWidgets.QPushButton("Save as…")
         self._btn_save_morph.setEnabled(False)
@@ -682,7 +734,7 @@ class RigModePanel(QtWidgets.QGroupBox):
         self._btn_load_morph.clicked.connect(self.loadMorphRequested)
         row.addWidget(self._btn_load_morph)
         form.addRow(row)
-        layout.addWidget(morph)
+        self._motion_adv_layout.addWidget(morph)
         # The animation's "Show" choice is a view of these two controls.
         self._chk_morph_preview.toggled.connect(self._sync_anim_show)
         self._cmb_morph_model.currentIndexChanged.connect(self._sync_anim_show)
@@ -815,8 +867,8 @@ class RigModePanel(QtWidgets.QGroupBox):
             with QtCore.QSignalBlocker(combo):
                 combo.setCurrentIndex(index)
 
-    def _build_primitive_set(self, layout):
-        group = QtWidgets.QGroupBox("Primitive set")
+    def _build_primitive_set(self):
+        group = QtWidgets.QGroupBox("Saved sets")
         v = QtWidgets.QVBoxLayout(group)
         v.setSpacing(4)
         hint = QtWidgets.QLabel(
@@ -839,7 +891,7 @@ class RigModePanel(QtWidgets.QGroupBox):
         self._btn_open_set.clicked.connect(lambda: self.openPrimitiveSetRequested.emit())
         row.addWidget(self._btn_open_set)
         v.addLayout(row)
-        layout.addWidget(group)
+        self._export_layout.addWidget(group)
 
     # ── Joint-range poses ────────────────────────────────────────────
 

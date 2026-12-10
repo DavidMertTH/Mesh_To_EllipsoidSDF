@@ -407,9 +407,12 @@ class SdfSlicePanel(QtWidgets.QWidget):
             "font-weight: bold; font-size: 14px; color: palette(window-text);")
         layout.addWidget(title)
 
-        # Controls
-        form = QtWidgets.QFormLayout()
-        form.setLabelAlignment(QtCore.Qt.AlignLeft)
+        # Grid resolution + recompute: a widget of its own so the main window
+        # can show it with the mesh settings instead of beside the slice.
+        self.grid_controls = QtWidgets.QWidget(self)
+        grid_form = QtWidgets.QFormLayout(self.grid_controls)
+        grid_form.setContentsMargins(0, 0, 0, 0)
+        grid_form.setLabelAlignment(QtCore.Qt.AlignLeft)
 
         self.spin_n = QtWidgets.QSpinBox()
         self.spin_n.setRange(16, 2_000_000_000)   # no practical upper cap
@@ -419,8 +422,13 @@ class SdfSlicePanel(QtWidgets.QWidget):
         self.btn_compute = QtWidgets.QPushButton("Compute (G)")
         self.btn_compute.clicked.connect(self._on_compute_clicked)
 
-        form.addRow("Grid n:", self.spin_n)
-        form.addRow("", self.btn_compute)
+        grid_form.addRow("Grid n:", self.spin_n)
+        grid_form.addRow("", self.btn_compute)
+        layout.addWidget(self.grid_controls)
+
+        # Controls
+        form = QtWidgets.QFormLayout()
+        form.setLabelAlignment(QtCore.Qt.AlignLeft)
 
         self._combo_slice_mode = QtWidgets.QComboBox()
         self._combo_slice_mode.addItem("SDF", "sdf")

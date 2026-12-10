@@ -1,0 +1,58 @@
+dpc_mlp              N= 16: bind   6.94 mm, poses  18.58 mm (x2.68), time    44.1 s [42.1-46.1] (4 bodies)
+dpc_mlp              N= 32: bind   3.10 mm, poses   8.53 mm (x2.75), time    45.7 s [44.1-46.6] (4 bodies)
+dpc_mlp              N= 64: bind   3.03 mm, poses   8.03 mm (x2.65), time    58.2 s [56.5-59.3] (4 bodies)
+dpc_mlp              N=128: bind   1.80 mm, poses   4.64 mm (x2.58), time    62.5 s [59.5-64.8] (4 bodies)
+dpc_rigid            N= 16: bind   6.94 mm, poses  15.41 mm (x2.22), time    25.9 s [24.4-26.6] (4 bodies)
+dpc_rigid            N= 32: bind   3.10 mm, poses  10.79 mm (x3.48), time    27.9 s [26.5-28.7] (4 bodies)
+dpc_rigid            N= 64: bind   3.03 mm, poses  11.10 mm (x3.66), time    40.2 s [37.9-41.6] (4 bodies)
+dpc_rigid            N=128: bind   1.80 mm, poses   7.54 mm (x4.20), time    44.2 s [41.4-46.7] (4 bodies)
+ellipsdf_sq          N= 16: bind   8.47 mm, poses  25.94 mm (x3.06), time     6.0 s [5.6-6.4] (4 bodies)
+ellipsdf_sq          N= 32: bind   2.61 mm, poses  12.82 mm (x4.91), time     6.5 s [6.0-7.0] (4 bodies)
+ellipsdf_sq          N= 64: bind   1.71 mm, poses  11.14 mm (x6.50), time     7.9 s [7.3-8.4] (4 bodies)
+ellipsdf_sq          N=128: bind   1.37 mm, poses  10.21 mm (x7.43), time    10.8 s [10.6-11.2] (4 bodies)
+marching_primitives  N= 16: bind   7.33 mm, poses  19.52 mm (x2.66), time    12.7 s [11.5-15.9] (4 bodies)
+marching_primitives  N= 32: bind   3.58 mm, poses  11.39 mm (x3.18), time    33.5 s [30.7-36.9] (4 bodies)
+marching_primitives  N= 64: bind   2.91 mm, poses  11.59 mm (x3.98), time    48.5 s [35.8-62.6] (4 bodies)
+marching_primitives  N=128: bind   2.91 mm, poses  11.59 mm (x3.98), time    47.4 s [36.1-58.0] (4 bodies)
+light_sq             N= 16: bind  11.43 mm, poses  21.06 mm (x1.84), time    54.2 s [22.6-77.1] (4 bodies)
+light_sq             N= 32: bind   9.69 mm, poses  18.80 mm (x1.94), time   104.9 s [81.3-137.3] (4 bodies)
+light_sq             N= 64: bind   7.94 mm, poses  16.26 mm (x2.05), time   226.9 s [165.6-258.3] (4 bodies)
+light_sq             N=128: bind   7.84 mm, poses  16.09 mm (x2.05), time   255.1 s [231.3-290.3] (4 bodies)
+morphit              N= 16: bind  28.90 mm, poses  30.96 mm (x1.07), time     2.6 s [2.6-2.7] (4 bodies)
+morphit              N= 32: bind  17.08 mm, poses  18.65 mm (x1.09), time     2.7 s [2.7-2.7] (4 bodies)
+morphit              N= 64: bind   9.12 mm, poses  10.72 mm (x1.18), time     2.8 s [2.7-2.8] (4 bodies)
+morphit              N=128: bind   5.66 mm, poses   7.36 mm (x1.30), time     2.8 s [2.7-2.8] (4 bodies)
+primitive_anything   N= 16: bind  41.93 mm, poses  42.65 mm (x1.02), time    26.5 s [26.3-26.8] (4 bodies)
+primitive_anything   N= 32: bind  33.58 mm, poses  39.87 mm (x1.19), time    26.7 s [26.4-26.9] (4 bodies)
+primitive_anything   N= 64: bind  33.58 mm, poses  39.87 mm (x1.19), time    27.3 s [26.4-27.7] (4 bodies)
+primitive_anything   N=128: bind  33.58 mm, poses  39.87 mm (x1.19), time    29.3 s [26.4-37.6] (4 bodies)
+collision bind voxel 16: 6.5 KiB, MAE 21.57 mm, p95 53.47 mm, sign errors 25.11 %, bake 12 ms
+collision bind voxel 32: 45.6 KiB, MAE 6.12 mm, p95 18.36 mm, sign errors 12.36 %, bake 5 ms
+collision bind voxel 64: 342.4 KiB, MAE 1.70 mm, p95 5.76 mm, sign errors 3.88 %, bake 5 ms
+collision bind voxel 128: 2649.9 KiB, MAE 0.50 mm, p95 1.75 mm, sign errors 1.36 %, bake 28 ms
+collision bind voxel 256: 20906.2 KiB, MAE 0.14 mm, p95 0.56 mm, sign errors 0.41 %, bake 238 ms
+collision bind mesh 500: 8.8 KiB, MAE 3.45 mm, p95 8.64 mm, sign errors 5.75 %
+collision bind mesh 1000: 17.6 KiB, MAE 1.85 mm, p95 4.60 mm, sign errors 3.03 %
+collision bind mesh 2000: 35.2 KiB, MAE 0.93 mm, p95 2.38 mm, sign errors 1.52 %
+collision bind mesh 4900: 87.9 KiB, MAE 0.33 mm, p95 0.87 mm, sign errors 0.53 %
+collision bind dpc_static 16: 0.7 KiB, MAE 5.91 mm, p95 18.96 mm, sign errors 9.21 %
+collision bind dpc_static 32: 1.4 KiB, MAE 3.30 mm, p95 10.63 mm, sign errors 5.06 %
+collision bind dpc_static 64: 2.9 KiB, MAE 3.19 mm, p95 9.59 mm, sign errors 4.92 %
+collision bind dpc_static 128: 5.7 KiB, MAE 2.07 mm, p95 6.35 mm, sign errors 3.00 %
+collision pose voxel 16: 559.2 KiB, MAE 18.31 mm, p95 46.70 mm, sign errors 23.82 %, bake 14 ms
+collision pose voxel 32: 619.4 KiB, MAE 5.18 mm, p95 15.23 mm, sign errors 11.15 %, bake 4 ms
+collision pose voxel 64: 1088.8 KiB, MAE 1.49 mm, p95 5.06 mm, sign errors 3.37 %, bake 8 ms
+collision pose voxel 128: 4788.4 KiB, MAE 0.44 mm, p95 1.69 mm, sign errors 1.13 %, bake 50 ms
+collision pose voxel 256: 34135.6 KiB, MAE 0.13 mm, p95 0.55 mm, sign errors 0.32 %, bake 390 ms
+collision pose mesh 500: 14.7 KiB, MAE 5.57 mm, p95 16.26 mm, sign errors 9.07 %
+collision pose mesh 1000: 29.4 KiB, MAE 3.07 mm, p95 9.20 mm, sign errors 5.08 %
+collision pose mesh 2000: 58.7 KiB, MAE 1.64 mm, p95 5.01 mm, sign errors 2.69 %
+collision pose mesh 4900: 146.5 KiB, MAE 0.73 mm, p95 2.36 mm, sign errors 1.17 %
+collision pose dpc_static 16: 0.7 KiB, MAE 12.52 mm, p95 39.91 mm, sign errors 16.87 %
+collision pose dpc_static 32: 1.4 KiB, MAE 8.95 mm, p95 33.66 mm, sign errors 11.90 %
+collision pose dpc_static 64: 2.9 KiB, MAE 9.28 mm, p95 34.01 mm, sign errors 12.36 %
+collision pose dpc_static 128: 5.7 KiB, MAE 6.85 mm, p95 26.07 mm, sign errors 9.18 %
+collision pose dpc_dynamic 16: 136.3 KiB, MAE 8.82 mm, p95 26.96 mm, sign errors 13.41 %
+collision pose dpc_dynamic 32: 284.4 KiB, MAE 5.64 mm, p95 20.00 mm, sign errors 8.34 %
+collision pose dpc_dynamic 64: 540.8 KiB, MAE 5.56 mm, p95 19.34 mm, sign errors 8.21 %
+collision pose dpc_dynamic 128: 1093.8 KiB, MAE 3.63 mm, p95 12.41 mm, sign errors 5.09 %

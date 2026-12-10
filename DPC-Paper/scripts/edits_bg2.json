@@ -1,0 +1,17 @@
+[
+ ["The fit keeps the exponents in the open interval $(0.1, 2)$, where $F$ is differentiable away from the center.",
+  "The fit keeps the exponents in the open interval $(0.1, 2)$, where $F$ and its gauge $\\beta$ (below) are differentiable away from the center."],
+ ["it is constant along each ray (and undefined at the center), so $\\nabla\\beta(\\vect{q})$ is the surface normal at the radial point.",
+  "it is constant along each ray (and undefined at the center), so $\\nabla\\beta(\\vect{q})$ is parallel to the outward surface normal at the radial point."],
+ ["Let $\\Omega_i$ be a convex superquadric ($\\varepsilon_1, \\varepsilon_2 \\leq 2$) with exact signed distance $\\phi_i$.",
+  "Let $\\Omega_i$ be a convex superquadric ($\\varepsilon_1, \\varepsilon_2 \\leq 2$; at $\\varepsilon = 2$, where $\\beta$ is not differentiable on the coordinate planes, read $\\nabla\\beta$ as any subgradient) with exact signed distance $\\phi_i$."],
+ ["The argument only uses convexity and a differentiable gauge function, so it holds for any convex body described this way \\cite{rockafellar1970convex,schneider2014convex}; what makes it useful here is that it explains why the cheap estimate of \\cref{eq:sq-distance}, rather than the more common radial distance, is safe for collision detection.",
+  "The argument only uses convexity and a gauge function, so it holds for any convex body described this way \\cite{rockafellar1970convex,schneider2014convex}. Its value here is practical: the cheap estimate of \\cref{eq:sq-distance} is safe for collision detection, whereas the more common radial distance is not."],
+ ["and since $\\psi$ is 1-Lipschitz (although $d$ itself is not near sharp edges), for any two points",
+  "and although $\\bphi$ need not be 1-Lipschitz near sharp edges, $\\psi$ is, so for any two points"],
+ [" The union is the hard minimum. A smooth minimum would pass gradients to several primitives during fitting, but it inflates the shape where primitives meet and did not improve the fits in our tests.", ""],
+ ["Every iterate is a supporting-plane bound, so keeping the running maximum yields a non-decreasing sequence of lower bounds; it stops changing when the foot point reaches the contact point, where it equals $\\phi_i$.",
+  "Every iterate is a supporting-plane bound, so keeping the running maximum yields a non-decreasing sequence of lower bounds. Its fixed point is the contact point, where the bound equals $\\phi_i$; near the surface, a single step already reduces the median gap to the exact distance below 0.1\\,\\% (\\cref{sec:eval-collision})."],
+ ["Near the center, where $\\beta \\to 0$ and $\\nabla\\beta$ is undefined, a small regularizer in the denominator makes $d$ tend to minus the smallest semi-axis.",
+  "Near the center, where $\\beta \\to 0$ and $\\nabla\\beta$ is undefined, a regularizer in the denominator that is active only for $\\beta < 10^{-4}$ makes $d$ equal to minus the smallest semi-axis at the center."]
+]

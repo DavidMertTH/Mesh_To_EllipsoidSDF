@@ -1,0 +1,7 @@
+[
+ ["All lengths in this subsection are in \\% of the bounding-box diagonal and averaged over the 12 meshes.",
+  "All lengths in this subsection are in \\% of the bounding-box diagonal and averaged over the 12 meshes. RMS is the root of the mean squared distance over both directions; IoU is a Monte Carlo estimate of the volume overlap (inside test of the mesh by winding number); normal consistency (NC) is the mean $|\\cos|$ between the normals at corresponding closest points."],
+ ["it is best on 4, 4, 5 and 7 of the 12 meshes at $N = 8, 16, 32, 64$, and Marching-Primitives on 3, 5, 6 and 4.",
+  "it is best on 4, 4, 5 and 7 of the 12 meshes at $N = 8, 16, 32, 64$, and Marching-Primitives on 3, 5, 6 and 4. Its mean rank among the five methods is 2.00, 1.92, 1.58 and 1.42, that of Marching-Primitives 2.33, 2.08, 1.92 and 1.83, so the lower mean does not hinge on a few meshes, although the two methods are close."],
+ ["$n$: primitives actually used; $t$: fit time.}", "$n$: primitives actually used (Marching-Primitives often stops below the budget); $t$: fit time.}"]
+]

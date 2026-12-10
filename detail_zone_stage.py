@@ -250,10 +250,12 @@ def _zone_jobs(window, plan) -> list:
             n_max=int(settings.get("detail_zone_max_grid") or 320))
         partners = [z for z in plan.zones if z.mirror_of == zone.index]
         # The reserve is this zone's hard share of the total budget (each
-        # mirror partner holds the same share for its reflected copies).
+        # mirror partner holds the same share for its reflected copies).  The
+        # whole share spawns at the start: SQs added later by growth would get
+        # fewer steps than the main fit's SQs, which start with the fit.
         budget = max(1, int(zone.reserve))
         job = dict(zone=zone, partners=partners, center=center, scale=scale, n=n,
-                   num=min(budget, max(4, int(round(0.67 * budget)))), max=budget,
+                   num=budget, max=budget,
                    vertices=norm_v, faces=sub_f.astype(np.int32))
         job["crop_faces"] = dz.face_indices_in_box(plan.vertices, plan.faces, zone.lo, zone.hi)
         if seam_settings(settings)["closed_target"] and zone.limb_seam:

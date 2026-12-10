@@ -13,6 +13,16 @@ pose-corrective blend shapes.  This module turns one body into a
 * skin: the model's LBS weights, reduced to the 4 largest per vertex;
 * poses: a few presets (A-pose, arms down, walk, sit, fist, ...).
 
+Symmetry: the SMPL-X mesh is mirror-symmetric (left/right, to 1e-8), its joints
+and skin weights are not: the joint regressor puts joints up to 0.8 % of the
+height off their mirror position (feet, arms; Spine1 and Neck off the midline),
+and ~9 % of the vertices carry other weights than their mirror vertex (Spine1 /
+Spine2 swapped at the waist).  Posed bodies then differ left/right, and fits
+learn left/right differences.  ``build_rig`` therefore averages every joint
+with its mirrored twin (midline joints onto the plane) and every vertex's
+weights with its mirror vertex's (left/right bones swapped) by default
+(``symmetric=False``: the model's own values).
+
 The rig reproduces SMPL-X's LBS exactly; the pose-corrective blend shapes are
 not part of it (they are a model of what LBS gets wrong).  The two eyeballs
 (separate shells) are dropped and the open mouth is closed with a fan, so the
@@ -55,7 +65,10 @@ for _s, _S in _SIDES:
         for _k in (1, 2, 3):
             _MIXAMO[f"{_s}_{_f}{_k}"] = f"{_S}Hand{_f.capitalize()}{_k}"
 BONE_NAMES = [_MIXAMO[n] for n in JOINT_NAMES]
+JOINT_MIRROR = np.array([JOINT_NAMES.index(n.replace("left_", "#").replace("right_", "left_")
+                                           .replace("#", "right_")) for n in JOINT_NAMES])
 BODY_JOINTS = JOINT_NAMES[1:22]                  # SMPL-X body_pose order
+MIRROR_TOLERANCE = 1e-4                          # of the body size: mirror vertex match of the bind mesh
 HAND_SLICES = {"left": slice(25, 40), "right": slice(40, 55)}
 
 # Axis-angle rotations (radians) in the model frame: Y up, the body faces +Z,
@@ -234,7 +247,8 @@ def normalize(vertices: np.ndarray, target_scale: float = 1.0):
     return (vertices - center) * scale, center, scale
 
 
-def preview_body(gender: str = "neutral", betas=None, model_dir: Path | str = DEFAULT_MODEL_DIR) -> dict:
+def preview_body(gender: str = "neutral", betas=None, model_dir: Path | str = DEFAULT_MODEL_DIR,
+                 symmetric: bool = True) -> dict:
     """Fast bind mesh + joints for live display (no rig, ~5 ms).
 
     ``vertices`` and ``joints`` are in the normalized frame :func:`build_rig`
@@ -243,12 +257,71 @@ def preview_body(gender: str = "neutral", betas=None, model_dir: Path | str = DE
     model, _ = _load_model(str(model_dir), gender)
     verts, faces, joints = evaluate(gender, betas, None, model_dir)
     verts, faces, _, _ = clean_body(verts, faces)
+    if symmetric:
+        joints, _, _ = symmetrize(verts, joints)
     v_norm, center, scale = normalize(verts)
     return {"vertices": v_norm.astype(np.float32), "faces": faces.astype(np.int32),
             "joints": ((joints - center) * scale).astype(np.float32),
             "parents": model.parents.detach().numpy().astype(np.int32),
             "names": list(BONE_NAMES),
             "height_m": float(np.ptp(verts[:, 1])), "span_m": float(np.ptp(verts[:, 0]))}
+
+
+# ── symmetry ─────────────────────────────────────────────────────────────────
+
+_MIRROR_MAPS: dict[int, np.ndarray] = {}
+
+
+def _nearest(points: np.ndarray, cloud: np.ndarray):
+    index = np.empty(len(points), np.int64)
+    distance = np.empty(len(points))
+    for start in range(0, len(points), 1024):
+        d = ((points[start:start + 1024, None, :] - cloud[None]) ** 2).sum(-1)
+        index[start:start + 1024] = d.argmin(1)
+        distance[start:start + 1024] = np.sqrt(d[np.arange(len(d)), index[start:start + 1024]])
+    return index, distance
+
+
+def mirror_vertices(vertices: np.ndarray):
+    """(mirror vertex per vertex, plane x, worst mismatch / body size) about x = AABB centre.
+
+    The map depends only on the topology, which all SMPL-X bodies share: it is
+    computed once and then only verified.
+    """
+    v = np.asarray(vertices, np.float64)
+    lo, hi = v.min(0), v.max(0)
+    plane = 0.5 * float(lo[0] + hi[0])
+    size = float(np.ptp(v, axis=0).max()) or 1.0
+    image = v.copy()
+    image[:, 0] = 2.0 * plane - image[:, 0]
+    index = _MIRROR_MAPS.get(len(v))
+    if index is not None:
+        worst = float(np.linalg.norm(image - v[index], axis=1).max()) / size
+        if worst <= MIRROR_TOLERANCE:
+            return index, plane, worst
+    index, distance = _nearest(image, v)
+    worst = float(distance.max()) / size
+    if worst <= MIRROR_TOLERANCE and np.array_equal(index[index], np.arange(len(v))):
+        _MIRROR_MAPS[len(v)] = index
+    return index, plane, worst
+
+
+def symmetrize(vertices: np.ndarray, joints: np.ndarray, weights: np.ndarray | None = None):
+    """Mirror-averaged joints (55, 3) and skin weights (V, 55) of a symmetric bind mesh.
+
+    Returns ``(joints, weights, worst)``; unchanged (and ``worst`` above
+    ``MIRROR_TOLERANCE``) when the mesh itself is not mirror-symmetric.
+    """
+    index, plane, worst = mirror_vertices(vertices)
+    if worst > MIRROR_TOLERANCE:
+        return joints, weights, worst
+    twin = np.asarray(joints, np.float64)[JOINT_MIRROR].copy()
+    twin[:, 0] = 2.0 * plane - twin[:, 0]
+    joints = 0.5 * (np.asarray(joints, np.float64) + twin)
+    if weights is not None:
+        weights = np.asarray(weights, np.float64)
+        weights = 0.5 * (weights + weights[index][:, JOINT_MIRROR])
+    return joints, weights, worst
 
 
 # ── rig ──────────────────────────────────────────────────────────────────────
@@ -264,8 +337,9 @@ def _rot4(aa: np.ndarray) -> np.ndarray:
 
 
 def build_rig(gender: str = "neutral", betas=None, target_scale: float = 1.0,
-              model_dir: Path | str = DEFAULT_MODEL_DIR, max_influences: int = 4):
-    """A :class:`rig_loader.RiggedMesh` for one SMPL-X body (see module doc)."""
+              model_dir: Path | str = DEFAULT_MODEL_DIR, max_influences: int = 4, symmetric: bool = True):
+    """A :class:`rig_loader.RiggedMesh` for one SMPL-X body (see module doc; ``symmetric``:
+    mirror-averaged joints and skin weights)."""
     from rig_loader import RiggedMesh
     from skeleton import Bone, Pose, Skeleton
 
@@ -278,6 +352,8 @@ def build_rig(gender: str = "neutral", betas=None, target_scale: float = 1.0,
     weights = weights[kept]
     if loops:   # the mouth centroid follows the lips
         weights = np.vstack([weights] + [weights[loop].mean(axis=0, keepdims=True) for loop in loops])
+    if symmetric:
+        joints, weights, _ = symmetrize(verts, joints, weights)
 
     # Same normalization as rig_loader._normalize_mesh_np, applied to the bones too.
     v_norm, center, scale = normalize(verts, target_scale)
@@ -297,8 +373,17 @@ def build_rig(gender: str = "neutral", betas=None, target_scale: float = 1.0,
                           local_bind_transform=local, inverse_bind_matrix=np.linalg.inv(world[j])))
     skeleton = Skeleton(bones)
 
-    top = np.argsort(-weights, axis=1)[:, :max_influences]
+    # Equal weights: break ties by the joint pair, not the joint index, so a vertex
+    # and its mirror vertex keep the same (mirrored) influences.
+    tie = np.minimum(np.arange(55), JOINT_MIRROR) * 1e-12 if symmetric else 0.0
+    top = np.argsort(-(weights - tie), axis=1, kind="stable")[:, :max_influences]
     w = np.take_along_axis(weights, top, axis=1)
+    if symmetric:
+        # A left/right joint pair of equal weight that the cut splits (midline
+        # vertices: LeftFoot = RightFoot) keeps neither, as its mirror vertex does.
+        twin = JOINT_MIRROR[top]
+        cut = (twin != top) & ~(twin[:, :, None] == top[:, None, :]).any(-1)             & (np.take_along_axis(weights, twin, axis=1) >= w - 1e-12)
+        w = np.where(cut, 0.0, w)
     w /= np.maximum(w.sum(axis=1, keepdims=True), 1e-12)
 
     def pose(name, label, hands="relaxed"):

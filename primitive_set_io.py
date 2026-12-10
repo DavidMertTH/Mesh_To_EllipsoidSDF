@@ -58,6 +58,7 @@ UNITY_LIVE_MESH_NAME = "Unity (live)"
 
 DEFAULT_PRIMITIVE_SET_DIR = Path(__file__).parent / "primitive_sets"
 FILE_FILTER = "EllipSDF primitive sets (*.json);;All files (*)"
+OPEN_FILE_FILTER = "EllipSDF primitive sets (*.json *.ellipsdf);;All files (*)"
 
 
 @dataclass
@@ -277,7 +278,11 @@ def save_primitive_set(path, rigged, base: BoneLocalEllipsoids, *, base_pose: Po
     data = primitive_set_to_json(rigged, base, base_pose=base_pose, curves=curves,
                                  coordinate_system=coordinate_system)
     primitive_set_from_json(rigged, data)          # the file must reopen before it is written
-    text = _dump(data) + "\n"
+    return write_text_atomic(path, _dump(data) + "\n")
+
+
+def write_text_atomic(path, text: str) -> Path:
+    """Write *text* to *path*; an existing file is only replaced on success."""
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
     temporary = None

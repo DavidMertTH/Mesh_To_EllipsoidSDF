@@ -22,7 +22,7 @@ renames its bone channels to the armature's bone names.
 
 from __future__ import annotations
 
-import colorsys
+import json
 import math
 import re
 from pathlib import Path
@@ -30,11 +30,15 @@ from pathlib import Path
 import bpy
 import numpy as np
 from bpy.app.handlers import persistent
-from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
+from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty, IntProperty,
+                       PointerProperty, StringProperty)
 from bpy_extras.io_utils import ImportHelper
 from mathutils import Matrix
 
+from . import figure_data as fd
 from . import primitive_runtime as rt
+from . import recording_data as rd
+from . import primitive_colors as pc
 from .primitive_set_data import PrimitiveSetError, canonical_bone_name, load_primitive_set_text
 
 NODE_GROUP = "EllipSDF Superquadric"
@@ -828,11 +832,6 @@ def duplicate_figure(context, collection, copies=3, spacing=0.0, stagger=True, c
 
 # ── import / objects ────────────────────────────────────────────────────────
 
-def _bone_color(index):
-    r, g, b = colorsys.hsv_to_rgb((index * 0.618034) % 1.0, 0.55, 0.95)
-    return (r, g, b, 1.0)
-
-
 def build_objects(collection, data, segments):
     """(Re)create one object per primitive in *collection*."""
     for obj in list(collection.objects):
@@ -842,6 +841,11 @@ def build_objects(collection, data, segments):
     identifiers = exponent_identifiers(group)
     mesh = ensure_base_mesh()
     armature = collection.ellipsdf.armature
+    bones = [data.bone_names[int(b)] for b in data.primary]
+    bind = data.bind_world[data.primary]                       # bone-local -> model (bind pose)
+    model_centers = np.einsum("nij,nj->ni", bind[:, :3, :3], data.centers) + bind[:, :3, 3]
+    partners = pc.mirror_partners(model_centers, data.radii, bones)
+    colors = pc.primitive_colors(partners)
     for index in range(data.count):
         obj = bpy.data.objects.new(data.names[index], mesh)
         collection.objects.link(obj)
@@ -849,7 +853,9 @@ def build_objects(collection, data, segments):
         obj.rotation_mode = 'QUATERNION'
         obj.ellipsdf_primitive_id = index
         obj["ellipsdf_bone"] = data.bone_names[int(data.primary[index])]
-        obj.color = _bone_color(int(data.primary[index]))
+        obj.color = tuple(float(v) for v in colors[index])
+        if partners[index] >= 0:
+            obj["ellipsdf_mirror"] = str(data.names[int(partners[index])])
         modifier = obj.modifiers.new(MODIFIER, 'NODES')
         modifier.node_group = group
         for identifier, value in zip(identifiers, data.exponents[index]):
@@ -857,10 +863,41 @@ def build_objects(collection, data, segments):
     assign_material(collection)
 
 
+def _without_figure(text, raw):
+    """*text* without its last top-level ``figure`` block, in the file's own line layout.
+
+    The set text is kept in a Blender text block, which slows down quadratically
+    with line length: a one-line JSON dump of a set takes minutes to store.
+    """
+    marker = text.rfind('"figure":')
+    head = text[:marker].rstrip() if marker > 0 else ""
+    if head.endswith(","):
+        candidate = head[:-1] + "\n}\n"
+        try:
+            if json.loads(candidate) == raw:
+                return candidate
+        except ValueError:
+            pass
+    return json.dumps(raw, indent=1)
+
+
+def set_text_of(text):
+    """``(set dict, set text, figure block or None)`` of a primitive-set or ``.ellipsdf`` file text."""
+    try:
+        raw = json.loads(text)
+    except ValueError as exc:
+        raise PrimitiveSetError(f"Not a JSON file: {exc}") from exc
+    if isinstance(raw, dict) and "figure" in raw:
+        block = raw.pop("figure")
+        return raw, _without_figure(text, raw), block
+    return raw, text, None
+
+
 def import_primitive_set(context, filepath, armature=None, conversion="AUTO", apply_curves=True,
-                         smooth_attachments=True, live=True):
-    """Import *filepath* onto *armature* (None: find it); returns the new collection."""
-    text = Path(filepath).read_text(encoding="utf-8")
+                         smooth_attachments=True, live=True, text=None):
+    """Import *filepath* (or its already read set *text*) onto *armature* (None: find it)."""
+    if text is None:
+        text = set_text_of(Path(filepath).read_text(encoding="utf-8"))[1]
     data = load_primitive_set_text(text)
     if armature is None:
         armature = find_armature(context, data)
@@ -893,7 +930,7 @@ def import_primitive_set(context, filepath, armature=None, conversion="AUTO", ap
 def reload_primitive_set(context, collection):
     settings = collection.ellipsdf
     path = bpy.path.abspath(settings.filepath)
-    text = Path(path).read_text(encoding="utf-8")
+    text = set_text_of(Path(path).read_text(encoding="utf-8"))[1]
     data = load_primitive_set_text(text)
     names, rest = armature_rest(settings.armature)
     rt.Binding(data, names, rest, settings.conversion)
@@ -903,6 +940,348 @@ def reload_primitive_set(context, collection):
     _bindings.pop(collection.session_uid, None)
     build_objects(collection, data, context.scene.ellipsdf_resolution)
     update_set(collection, context.evaluated_depsgraph_get())
+
+
+# ── figures (.ellipsdf: character + motion + primitives) ────────────────────
+
+FIGURE_TAG = "ellipsdf_figure"
+
+
+def _ensure_object_mode(context):
+    active = context.view_layer.objects.active
+    if active is not None and active.mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
+
+
+def matching_armature(context, data):
+    """The selected character the set fits (active armature or its mesh), else None.
+
+    Figures imported from an ``.ellipsdf`` file never count: dropping a file again
+    brings its own character instead of stacking two sets on one figure.
+    """
+    active = context.active_object
+    if active is None or not active.select_get():
+        return None
+    candidates = []
+    if active.type == 'ARMATURE':
+        candidates.append(active)
+    if active.parent is not None and active.parent.type == 'ARMATURE':
+        candidates.append(active.parent)
+    candidates += [m.object for m in getattr(active, "modifiers", [])
+                   if m.type == 'ARMATURE' and m.object is not None]
+    wanted = {canonical_bone_name(name) for name in data.bone_names}
+    for armature in candidates:
+        if armature.get(FIGURE_TAG):
+            continue
+        names = {canonical_bone_name(bone.name) for bone in armature.data.bones}
+        if wanted and len(names & wanted) >= 0.5 * len(wanted):
+            return armature
+    return None
+
+
+def _write_pose_channel(armature, bone, attribute, index, frames, values):
+    path = f'pose.bones["{bpy.utils.escape_identifier(bone)}"].{attribute}'
+    _write_channel(armature, path, index, frames, values)
+
+
+def build_figure(context, figure, stem):
+    """Armature, skinned mesh and motion action of *figure*; returns (armature, action)."""
+    _ensure_object_mode(context)
+    rest = fd.rest_matrices(figure)
+    lengths = fd.bone_lengths(figure, rest)
+    collection = bpy.data.collections.new(stem)
+    context.scene.collection.children.link(collection)
+    armature_data = bpy.data.armatures.new(stem)
+    armature = bpy.data.objects.new(stem, armature_data)
+    collection.objects.link(armature)
+    armature[FIGURE_TAG] = stem
+    armature.rotation_mode = 'XYZ'
+    armature.rotation_euler = (math.pi / 2, 0.0, 0.0)       # the file is Y up, Blender Z up
+    armature.location = context.scene.cursor.location
+    for obj in context.selected_objects:
+        obj.select_set(False)
+    context.view_layer.objects.active = armature
+    armature.select_set(True)
+
+    bpy.ops.object.mode_set(mode='EDIT')
+    edit_bones = []
+    for index, name in enumerate(figure.names):
+        bone = armature_data.edit_bones.new(name)
+        bone.head = (0.0, 0.0, 0.0)
+        bone.tail = (0.0, float(lengths[index]), 0.0)
+        bone.matrix = Matrix(rest[index].tolist())
+        edit_bones.append(bone)
+    for index, parent in enumerate(figure.parents):
+        if parent >= 0:
+            edit_bones[index].parent = edit_bones[parent]
+            edit_bones[index].use_connect = False
+    names = [bone.name for bone in edit_bones]           # Blender may shorten long names
+    bpy.ops.object.mode_set(mode='OBJECT')
+
+    mesh = bpy.data.meshes.new(f"{stem} body")
+    mesh.from_pydata(figure.positions.tolist(), [], figure.triangles.tolist())
+    mesh.validate()
+    if hasattr(mesh, "shade_smooth"):
+        mesh.shade_smooth()
+    else:
+        mesh.polygons.foreach_set("use_smooth", [True] * len(mesh.polygons))
+    body = bpy.data.objects.new(f"{stem} body", mesh)
+    collection.objects.link(body)
+    body.parent = armature
+    groups = [body.vertex_groups.new(name=name) for name in names]
+    for vertex, (joints, weights) in enumerate(zip(figure.joints, figure.weights)):
+        for joint, weight in zip(joints, weights):
+            if weight > 0.0:
+                groups[int(joint)].add([vertex], float(weight), 'ADD')
+    body.modifiers.new("Armature", 'ARMATURE').object = armature
+
+    action = None
+    if figure.frame_count > 1:
+        scene = context.scene
+        scene_fps = scene.render.fps / scene.render.fps_base
+        frames = scene.frame_start + np.arange(figure.frame_count) * (scene_fps / figure.fps)
+        location, rotation, scale = fd.basis_channels(fd.pose_bases(figure))
+        for index, name in enumerate(names):
+            armature.pose.bones[name].rotation_mode = 'QUATERNION'
+            channels = (("location", location[:, index], 0.0),
+                        ("rotation_quaternion", rotation[:, index], (1.0, 0.0, 0.0, 0.0)),
+                        ("scale", scale[:, index], 1.0))
+            for attribute, values, identity in channels:
+                if np.allclose(values, identity, atol=1e-6):
+                    continue                                 # the rest pose already shows it
+                for axis in range(values.shape[1]):
+                    _write_pose_channel(armature, name, attribute, axis, frames, values[:, axis])
+        if armature.animation_data is not None and armature.animation_data.action is not None:
+            action = armature.animation_data.action
+            action.name = figure.clip_name
+        # The last frame repeats the first: play up to the one before it, then loop.
+        scene.frame_end = max(scene.frame_start + 1, int(round(frames[-1])) - 1)
+    return armature, action
+
+
+def import_figure(context, filepath, onto_selected=True):
+    """Import an ``.ellipsdf`` file (or a primitive-set JSON); returns the set collection.
+
+    With a matching character selected (and *onto_selected*), only the primitives
+    go onto it.  Otherwise the file's own character is built: armature, skinned
+    mesh and motion, with the primitives on it.
+    """
+    path = Path(filepath)
+    raw, text, block = set_text_of(path.read_text(encoding="utf-8"))
+    data = load_primitive_set_text(text)
+    armature = matching_armature(context, data) if onto_selected else None
+    action = None
+    if armature is None:
+        if block is None:
+            armature = find_armature(context, data)
+        else:
+            figure = fd.parse_figure({**raw, "figure": block})
+            armature, action = build_figure(context, figure, path.stem)
+    collection = import_primitive_set(context, str(path), armature, "AUTO", True, True, True, text=text)
+    if action is not None:
+        settings = collection.ellipsdf
+        settings.loop = True
+        settings.action = action                             # plays through the set's NLA strip
+    context.scene.frame_set(context.scene.frame_start)
+    return collection
+
+
+
+
+# ── Unity scene recordings (.ellipsdfrec) ───────────────────────────────────
+
+RECORDING_CACHE_MODIFIER = "EllipSDF Recording"
+RECORDING_KIND_LABELS = {"body": "Bodies", "simulation": "Simulation", "primitives": "Primitives"}
+
+
+def _recording_cache_dir(path: Path) -> Path:
+    """PC2 caches live next to the take (``<stem>_cache``); the temp folder when that is read-only."""
+    preferred = path.with_name(path.stem + "_cache")
+    try:
+        preferred.mkdir(parents=True, exist_ok=True)
+        probe = preferred / ".write_test"
+        probe.write_bytes(b"")
+        probe.unlink()
+        return preferred
+    except OSError:
+        fallback = Path(bpy.app.tempdir or ".") / (path.stem + "_cache")
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
+
+
+def _recording_material(name, color, texture):
+    """One material per Unity material name, reused when the same take is imported again."""
+    name = name or "Unity Material"
+    material = bpy.data.materials.get(name)
+    if material is not None and material.get("ellipsdf_recording"):
+        return material
+    material = bpy.data.materials.new(name)
+    material["ellipsdf_recording"] = True
+    linear = [float(v) for v in rd.srgb_to_linear(color[:3])] + [float(color[3]) if len(color) > 3 else 1.0]
+    material.diffuse_color = linear
+    material.use_nodes = True
+    tree = material.node_tree
+    bsdf = next((n for n in tree.nodes if n.bl_idname == 'ShaderNodeBsdfPrincipled'), None)
+    if bsdf is not None:
+        bsdf.inputs["Base Color"].default_value = linear
+        bsdf.inputs["Roughness"].default_value = 0.7
+        if texture and Path(texture).is_file():
+            try:
+                image = bpy.data.images.load(texture, check_existing=True)
+                node = tree.nodes.new('ShaderNodeTexImage')
+                node.image = image
+                node.location = (bsdf.location.x - 320, bsdf.location.y)
+                mix = tree.nodes.new('ShaderNodeMix')
+                mix.data_type = 'RGBA'
+                mix.blend_type = 'MULTIPLY'
+                mix.inputs["Factor"].default_value = 1.0
+                mix.location = (bsdf.location.x - 160, bsdf.location.y + 40)
+                tree.links.new(node.outputs["Color"], mix.inputs[6])
+                mix.inputs[7].default_value = linear
+                tree.links.new(mix.outputs[2], bsdf.inputs["Base Color"])
+            except RuntimeError:
+                pass                                    # unreadable image: plain colour
+    return material
+
+
+def _child_collection(parent, name):
+    collection = bpy.data.collections.new(name)
+    parent.children.link(collection)
+    return collection
+
+
+def _build_recording_mesh(recording, mesh, collection, cache_dir, frame_start):
+    rest = recording.blender_mesh_frames(mesh, 0, 1)[0]
+    triangles = mesh.triangles.astype(np.int32)
+    data = bpy.data.meshes.new(mesh.name)
+    data.vertices.add(mesh.vertex_count)
+    data.vertices.foreach_set("co", rest.ravel())
+    count = len(triangles)
+    data.loops.add(3 * count)
+    data.loops.foreach_set("vertex_index", triangles.ravel())
+    data.polygons.add(count)
+    data.polygons.foreach_set("loop_start", np.arange(0, 3 * count, 3, dtype=np.int32))
+    if hasattr(data.polygons, "foreach_set") and count:
+        try:
+            data.polygons.foreach_set("loop_total", np.full(count, 3, dtype=np.int32))
+        except (AttributeError, TypeError, RuntimeError):
+            pass                                        # read-only since Blender 4.0 (derived from loop_start)
+    data.polygons.foreach_set("material_index", mesh.triangle_materials())
+    data.polygons.foreach_set("use_smooth", np.ones(count, dtype=bool))
+    if mesh.uv is not None and count:
+        layer = data.uv_layers.new(name="UVMap")
+        layer.data.foreach_set("uv", mesh.uv[triangles.ravel()].astype(np.float32).ravel())
+    if mesh.colors is not None:
+        attribute = data.color_attributes.new("Color", 'BYTE_COLOR', 'POINT')
+        attribute.data.foreach_set("color_srgb", np.clip(mesh.colors, 0, 1).astype(np.float32).ravel())
+    data.update()
+    data.validate(clean_customdata=False)
+    for sub in mesh.submeshes:
+        data.materials.append(_recording_material(sub.get("material", ""), sub.get("color", [1, 1, 1, 1]),
+                                                  sub.get("texture", "")))
+    obj = bpy.data.objects.new(mesh.name, data)
+    collection.objects.link(obj)
+    obj["ellipsdf_recording"] = str(recording.path)
+    obj["ellipsdf_kind"] = mesh.kind
+    if mesh.path:
+        obj["unity_path"] = mesh.path
+    if recording.frame_count > 1:
+        cache = rd.write_pc2(cache_dir / (_safe_file_name(mesh.name) + ".pc2"), recording, mesh)
+        modifier = obj.modifiers.new(RECORDING_CACHE_MODIFIER, 'MESH_CACHE')
+        modifier.cache_format = 'PC2'
+        modifier.filepath = str(cache)
+        modifier.frame_start = float(frame_start)
+        modifier.forward_axis, modifier.up_axis = 'POS_Y', 'POS_Z'      # the cache is already in Blender space
+    return obj
+
+
+def _safe_file_name(name):
+    return re.sub(r'[\\/:*?"<>|]+', "_", name).strip() or "mesh"
+
+
+def _build_recording_primitives(recording, collection, frame_start, segments):
+    group = ensure_node_group(segments)
+    identifiers = exponent_identifiers(group)
+    base = ensure_base_mesh()
+    material = ensure_material()
+    location, rotation, scale, exponents = recording.blender_primitives()
+    frames = np.arange(recording.frame_count, dtype=np.float64) + frame_start
+    names = [str(item.get("name", f"Primitive {i}")) for i, item in enumerate(recording.primitive_items)]
+    partners = pc.recording_partners(recording.primitive_items, recording.primitive_frames())
+    colors = pc.primitive_colors(partners)
+    objects = []
+    for index, item in enumerate(recording.primitive_items):
+        obj = bpy.data.objects.new(str(item.get("name", f"Primitive {index}")), base)
+        collection.objects.link(obj)
+        obj.rotation_mode = 'QUATERNION'
+        obj["ellipsdf_recording"] = str(recording.path)
+        obj["ellipsdf_bone"] = str(item.get("bone", ""))
+        if item.get("path"):
+            obj["unity_path"] = str(item["path"])
+        obj.color = tuple(float(v) for v in colors[index])
+        if partners[index] >= 0:
+            obj["ellipsdf_mirror"] = names[int(partners[index])]
+        if len(obj.material_slots) == 0:
+            obj.data.materials.append(material)
+        obj.material_slots[0].link = 'OBJECT'
+        obj.material_slots[0].material = material
+        modifier = obj.modifiers.new(MODIFIER, 'NODES')
+        modifier.node_group = group
+        for column, identifier in enumerate(identifiers):
+            modifier[identifier] = float(exponents[0, index, column])
+        obj.location = location[0, index]
+        obj.rotation_quaternion = rotation[0, index]
+        obj.scale = scale[0, index]
+        if recording.frame_count > 1:
+            for axis in range(3):
+                _write_channel(obj, "location", axis, frames, location[:, index, axis])
+                _write_channel(obj, "scale", axis, frames, scale[:, index, axis])
+            for axis in range(4):
+                _write_channel(obj, "rotation_quaternion", axis, frames, rotation[:, index, axis])
+            if np.ptp(exponents[:, index], axis=0).max() > 1e-6:
+                for column, identifier in enumerate(identifiers):
+                    _write_channel(obj, f'modifiers["{MODIFIER}"]["{identifier}"]', -1, frames,
+                                   exponents[:, index, column])
+        objects.append(obj)
+    return objects
+
+
+def import_recording(context, filepath, frame_start=None, set_scene=True, segments=None):
+    """Build a take: one collection with Bodies / Simulation / Primitives sub-collections."""
+    _ensure_object_mode(context)
+    path = Path(filepath)
+    recording = rd.read_recording(path)
+    scene = context.scene
+    frame_start = int(scene.frame_start if frame_start is None else frame_start)
+    segments = int(segments or getattr(scene, "ellipsdf_resolution", 24))
+    root = bpy.data.collections.new(path.stem)
+    scene.collection.children.link(root)
+    root["ellipsdf_recording"] = str(path)
+    cache_dir = _recording_cache_dir(path) if recording.frame_count > 1 else None
+    groups = {}
+    built = []
+    for mesh in recording.meshes:
+        kind = mesh.kind if mesh.kind in RECORDING_KIND_LABELS else "simulation"
+        if kind not in groups:
+            groups[kind] = _child_collection(root, f"{path.stem} {RECORDING_KIND_LABELS[kind]}")
+        built.append(_build_recording_mesh(recording, mesh, groups[kind], cache_dir, frame_start))
+    if recording.primitive_count:
+        primitives = _child_collection(root, f"{path.stem} {RECORDING_KIND_LABELS['primitives']}")
+        built += _build_recording_primitives(recording, primitives, frame_start, segments)
+    if set_scene:
+        scene.render.fps = recording.fps
+        scene.render.fps_base = 1.0
+        scene.frame_start = frame_start
+        scene.frame_end = frame_start + max(recording.frame_count, 1) - 1
+        scene.frame_set(frame_start)
+    for obj in context.view_layer.objects.selected:
+        obj.select_set(False)
+    for obj in built:
+        obj.select_set(True)
+    if built:
+        context.view_layer.objects.active = built[0]
+    notes = [f"{m.name}: {m.note}" for m in recording.meshes if m.note]
+    return root, recording, notes
 
 
 # ── bake ────────────────────────────────────────────────────────────────────
@@ -1025,6 +1404,107 @@ class ELLIPSDF_OT_import_primitive_set(bpy.types.Operator, ImportHelper):
         self.report({'INFO'}, f"{settings.summary} → '{settings.armature.name}'. "
                               + " ".join(settings.report.splitlines()[:3]))
         return {'FINISHED'}
+
+
+class ELLIPSDF_OT_import_figure(bpy.types.Operator, ImportHelper):
+    """Import an EllipSDF figure (.ellipsdf): character, motion and primitives in one go.
+With your own matching character selected, only the primitives go onto it"""
+    bl_idname = "import_scene.ellipsdf_figure"
+    bl_label = "Import EllipSDF Figure"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    filename_ext = ".ellipsdf"
+    filter_glob: StringProperty(default="*.ellipsdf;*.json", options={'HIDDEN'})
+    directory: StringProperty(subtype='DIR_PATH', options={'HIDDEN', 'SKIP_SAVE'})
+    files: CollectionProperty(type=bpy.types.OperatorFileListElement, options={'HIDDEN', 'SKIP_SAVE'})
+    onto_selected: BoolProperty(
+        name="Onto Selected Character", default=True,
+        description="With a matching armature (or its mesh) selected, put only the primitives on it "
+                    "instead of bringing the file's own character")
+
+    def invoke(self, context, event):
+        if self.filepath or (self.directory and len(self.files)):      # dropped on the window
+            return self.execute(context)
+        return ImportHelper.invoke(self, context, event)
+
+    def execute(self, context):
+        if self.directory and len(self.files):
+            paths = [Path(self.directory, item.name) for item in self.files if item.name]
+        else:
+            paths = [Path(self.filepath)]
+        imported = []
+        for path in paths:
+            try:
+                collection = import_figure(context, path, self.onto_selected)
+            except (OSError, PrimitiveSetError, fd.FigureError, rt.BindingError) as exc:
+                self.report({'ERROR'}, f"{path.name}: {exc}")
+                return {'CANCELLED'} if not imported else {'FINISHED'}
+            imported.append(collection)
+        settings = imported[-1].ellipsdf
+        self.report({'INFO'}, f"{settings.summary} → '{settings.armature.name}'")
+        return {'FINISHED'}
+
+
+class ELLIPSDF_FH_figure(bpy.types.FileHandler):
+    bl_idname = "ELLIPSDF_FH_figure"
+    bl_label = "EllipSDF Figure"
+    bl_import_operator = ELLIPSDF_OT_import_figure.bl_idname
+    bl_file_extensions = ".ellipsdf"
+
+    @classmethod
+    def poll_drop(cls, context):
+        return context.area is not None and context.area.type in {'VIEW_3D', 'OUTLINER'}
+
+
+class ELLIPSDF_OT_import_recording(bpy.types.Operator, ImportHelper):
+    """Import a Unity scene recording (.ellipsdfrec): animated bodies, simulation meshes and
+superquadrics, keyed per frame"""
+    bl_idname = "import_scene.ellipsdf_recording"
+    bl_label = "Import EllipSDF Recording"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    filename_ext = rd.EXTENSION
+    filter_glob: StringProperty(default="*" + rd.EXTENSION, options={'HIDDEN'})
+    directory: StringProperty(subtype='DIR_PATH', options={'HIDDEN', 'SKIP_SAVE'})
+    files: CollectionProperty(type=bpy.types.OperatorFileListElement, options={'HIDDEN', 'SKIP_SAVE'})
+    set_scene: BoolProperty(
+        name="Set Frame Range and FPS", default=True,
+        description="Match the scene's frame rate and end frame to the recording")
+
+    def invoke(self, context, event):
+        if self.filepath or (self.directory and len(self.files)):      # dropped on the window
+            return self.execute(context)
+        return ImportHelper.invoke(self, context, event)
+
+    def execute(self, context):
+        if self.directory and len(self.files):
+            paths = [Path(self.directory, item.name) for item in self.files if item.name]
+        else:
+            paths = [Path(self.filepath)]
+        summary = ""
+        for path in paths:
+            try:
+                root, recording, notes = import_recording(context, path, set_scene=self.set_scene)
+            except (OSError, rd.RecordingError) as exc:
+                self.report({'ERROR'}, f"{path.name}: {exc}")
+                return {'CANCELLED'}
+            for note in notes:
+                self.report({'WARNING'}, note)
+            summary = (f"'{root.name}': {len(recording.meshes)} meshes, {recording.primitive_count} primitives, "
+                       f"{recording.frame_count} frames at {recording.fps} fps")
+        self.report({'INFO'}, summary)
+        return {'FINISHED'}
+
+
+class ELLIPSDF_FH_recording(bpy.types.FileHandler):
+    bl_idname = "ELLIPSDF_FH_recording"
+    bl_label = "EllipSDF Recording"
+    bl_import_operator = ELLIPSDF_OT_import_recording.bl_idname
+    bl_file_extensions = rd.EXTENSION
+
+    @classmethod
+    def poll_drop(cls, context):
+        return context.area is not None and context.area.type in {'VIEW_3D', 'OUTLINER'}
 
 
 class _SetOperator:
@@ -1289,7 +1769,9 @@ class VIEW3D_PT_ellipsdf_primitive_sets(bpy.types.Panel):
 
 
 def _menu_import(self, context):
+    self.layout.operator(ELLIPSDF_OT_import_figure.bl_idname, text="EllipSDF Figure (.ellipsdf)")
     self.layout.operator(ELLIPSDF_OT_import_primitive_set.bl_idname, text="EllipSDF Primitive Set (.json)")
+    self.layout.operator(ELLIPSDF_OT_import_recording.bl_idname, text="EllipSDF Unity Recording (.ellipsdfrec)")
 
 
 # ── registration ────────────────────────────────────────────────────────────
@@ -1297,6 +1779,10 @@ def _menu_import(self, context):
 CLASSES = (
     EllipSDFSetSettings,
     ELLIPSDF_OT_import_primitive_set,
+    ELLIPSDF_OT_import_figure,
+    ELLIPSDF_FH_figure,
+    ELLIPSDF_OT_import_recording,
+    ELLIPSDF_FH_recording,
     ELLIPSDF_OT_update,
     ELLIPSDF_OT_reload,
     ELLIPSDF_OT_bake,

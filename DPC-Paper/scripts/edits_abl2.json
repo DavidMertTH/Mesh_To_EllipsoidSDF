@@ -1,0 +1,14 @@
+[
+ ["A second run of the full configuration shows the run-to-run variation, about 2\\,\\% in the bind pose and 5\\,\\% in random poses.",
+  "A second run of the full configuration indicates the run-to-run variation: 2\\,\\% in the bind-pose Chamfer distance, 5\\,\\% in random poses and up to 11\\,\\% in their 95th percentile. With a single pair of runs this is only a rough estimate, and we do not interpret differences of this size."],
+ ["\\caption{Ablation of the base fit on the character (one run each, $m = 40\\,000$). $n$: primitives; Chamfer distance and H95 in mm; hands: Chamfer distance in the hand region; NC: normal consistency. Random: 50 random poses with rigidly moved primitives (no pose model).}",
+  "\\caption{Ablation of the base fit on the character (one run each, $m = 40\\,000$). $n$: primitives; Chamfer distance and H95 in mm; hands: Chamfer distance in the hand region; NC: normal consistency. Random: 50 random poses with rigidly moved primitives (no pose model). Samples differ from \\cref{tab:pose}, hence 0.70 vs.\\ 0.69\\,mm for the same base.}"],
+ ["        No motion term & 193 & 0.65 & 1.92 & 0.33 & 0.985 & 6.44 & 50.2 \\\\",
+  "        No bone-aware fitting & 193 & 0.65 & 1.92 & 0.33 & 0.985 & 6.44 & 50.2 \\\\"],
+ ["Three components matter clearly. Without the \\emph{motion term}, the bind-pose fit is slightly better,",
+  "Three components matter clearly. Without \\emph{bone-aware fitting} (motion term, joint splits and per-bone budgets), the bind-pose fit is slightly better,"],
+ ["Without \\emph{maintenance}, the fit keeps only 167 of its 200 allowed primitives,",
+  "Without \\emph{maintenance}, the fit keeps its initial primitives (167 including the detail zones) and never fills its budget of 200,"],
+ ["Two components show no measurable effect at this budget: with equal gap and protrusion weights and without the normal term, all distances and the normal consistency stay within the run-to-run variation.",
+  "Two components show no measurable effect at this budget: with equal gap and protrusion weights and without the normal term, all distances, the one-sided gap and protrusion means (0.70 and 0.70\\,mm for the full fit, 0.71 and 0.71\\,mm with equal weights) and the normal consistency stay within the run-to-run variation. Conversely, three ablations are slightly better than the full fit in random poses (2.46--2.56 vs.\\ 2.68\\,mm), also within this variation."]
+]

@@ -1,0 +1,24 @@
+\section{Base Fit}
+\label{sec:basefit}
+
+The base fit approximates the mesh in its bind pose by superquadrics. For a character, it has a second task: the primitives will move with the skeleton, so they must be placed where they can follow it. Supplement A defines every term and lists all constants.
+
+\paragraph{Samples and objective.} The mesh is scaled to the box $[-1, 1]^3$, and tolerances are multiples of the voxel size $h$ of a $256^3$ grid. The fit compares $\bphi$ with $\phi$ at a fixed pool of samples: points on the surface, copied along the normal to offsets of $0, \pm1, \pm2, \pm4$ voxels, plus a coarse lattice for the far field. Each sample stores its exact signed distance (sign by ray parity or the generalized winding number \cite{jacobson2013robust,barill2018fast}), the normal of its triangle and the local thickness of the body \cite{hildebrand1997new}. A collision representation can err in two ways: a \emph{gap} is a point inside the body that no primitive covers, and a \emph{protrusion} a point outside that a primitive covers. The objective penalizes errors in the three things a collision solver reads from the field, its value, sign and gradient:
+\begin{equation}
+    \begin{split}
+    L = {} & \underbrace{L_{\text{data}} + \lambda_{\text{far}} L_{\text{far}}}_{\text{value}}
+      + \underbrace{\lambda_{\text{gap}} L_{\text{gap}} + \lambda_{\text{prot}} L_{\text{prot}}}_{\text{sign}}
+      + \underbrace{\lambda_{\text{n}} h\, \alpha(t)\, L_{\text{n}}}_{\text{gradient}} \\
+      & + L_{\text{shape}} + L_{\text{context}} .
+    \end{split}
+    \label{eq:objective}
+\end{equation}
+The data term is a Huber loss on soft-clamped distances, weighted towards the surface and towards thin parts. The sign terms penalize gaps linearly and protrusions quadratically with a larger weight ($\lambda_{\text{gap}} = 3$, $\lambda_{\text{prot}} = 14$), so that a few distant protrusions cannot hide among many small errors. The normal term compares the normal of the closest primitive with the triangle normal and is faded in after 20\,\% of the steps. Shape terms keep primitives from degenerating into flat discs, and context terms act with detail zones and skeletons (below).
+
+\paragraph{Optimization and maintenance.} The fit starts with $n_0$ ellipsoids at depth-weighted farthest-point samples inside the body, oriented by a local PCA and shrunk until they lie inside, and optimizes all parameters with Adam \cite{kingma2015adam} in an unconstrained parametrization (logarithmic semi-axes, normalized quaternions, logistic exponents). Gradient descent cannot divide a primitive that spans two parts, and it cannot reach a region that no primitive covers, because the gradient of the minimum only reaches the closest primitive. Every 300 steps, a maintenance round therefore removes primitives that lie outside or have degenerated, splits up to three that straddle a joint, are spiky, bridge a gap or protrude, and adds up to three spheres at the most severe uncovered regions.
+
+\paragraph{Detail zones.} Since all tolerances scale with $h$, fingers and toes, only a few voxels wide, fit poorly. \dpc detects thin regions from the local thickness, clusters them into zones, such as the fingers of one hand, and fits each zone on its own finer grid in parallel to the main fit. The budget is split in proportion to surface area divided by a power of the median diameter, an intrusion term keeps the main fit out of the zones, and the seams are refitted after merging.
+
+\paragraph{Bone-aware fitting.}
+\label{sec:boneaware}
+A primitive centered on an elbow pokes out of the skin as soon as the elbow bends, although it fits perfectly in the bind pose. The base fit therefore anticipates motion. A \emph{motion term} moves points on the surface of every primitive rigidly with its bones (\cref{eq:motion}) in 24 random poses and penalizes points that poke out of the skinned mesh or sink below it; it fades out towards the end, so that the last steps only refine the bind-pose shape. Maintenance additionally cuts primitives that straddle a joint at that joint, and a per-bone budget keeps a few bones from collecting all primitives. The bones of a primitive are scored by the skin weights of the 20 mesh vertices closest to its center, and after the fit each primitive is attached to its four best bones with normalized weights. Together, these parts reduce the mean distance error of rigidly moved primitives in random poses from 4.2 to 2.7\,mm and the RMS error from 8.3 to 4.8\,mm, at a cost of 0.05\,mm in the bind pose (\cref{sec:eval-ablation}).

@@ -1,0 +1,51 @@
+\section{Evaluation}
+\label{sec:eval}
+
+We first animate all compared methods on four SMPL-X bodies (\cref{sec:eval-smplx}), then analyze on a Mixamo character with motion capture what makes the pose dependence accurate (\cref{sec:eval-pose}) and which parts of the base fit matter (\cref{sec:eval-ablation}), and finally check the base fit on static shapes (\cref{sec:eval-static}). All experiments ran on one NVIDIA RTX 5080; the supplementary material contains further results.
+
+\paragraph{Metric.} We measure distance, sign and gradient directly, at the same query points for every method: points on the surface of the body, moved along its normal by a random offset between 20\,mm inside and 50\,mm outside for characters scaled to a height of 1.80\,m (static meshes: $-0.5$ to $+1.5$\,\% of the bounding-box diagonal). At each point we compare the exact SDF $\phi$ of the body with the exact SDF $\psi$ of the union of the primitives (a dense tessellation, signed by its inside test), independently of the estimate of \cref{eq:sq-distance}. We report the mean absolute error (MAE) of $\psi - \phi$, the RMS error, which weights large deviations more, and the mean angle between $\nabla\psi$ and the surface normal (normal error, NE). Unlike a Chamfer distance, the query points do not depend on the approximation, and gaps and protrusions both count. Skin that linear blend skinning folds into the body is excluded. With 8\,000 points per pose, two point sets give 0.79 and 0.81\,mm for the bind pose of the character, so differences of a few percent in one pose are within the sampling noise.
+
+\paragraph{Baselines.} \emph{Marching-Primitives} \cite{liu2023} and \emph{Light-SQ} \cite{wang2025light} fit superquadrics (ports of the reference code, Light-SQ without its convex-decomposition stage, each with the grid resolution of lower bind-pose error), \emph{MorphIt} \cite{nechyporenko2025morphit} fits spheres (a re-implementation aligned with the official code), \emph{PrimitiveAnything} \cite{ye2025primitiveanything} generates primitives with a learned model (original code and weights), and \emph{SuperFit} \cite{ganeshan2026superfit} fits SuperFrusta (original code, default parsimony weight, which chooses its own primitive count). All methods receive the same normalized mesh and, except SuperFit, the same budget $N$.
+
+\input{sec_eval_smplx}
+
+\subsection{Pose models on a motion-captured character}
+\label{sec:eval-pose}
+
+We fitted a rigged Mixamo character (65 bones, 14\,442 vertices) with bone-aware fitting and detail zones for both hands, which gave 195 superquadrics in 41\,s. On this base we compare five variants: \emph{rigid} (moved only by \cref{eq:motion}), \emph{morph targets} (63 keys), \emph{JF keys}, and polynomial and neural joint functions fitted directly (\emph{JF direct}, three seeds each). We test on 150 held-out random poses; on the 63 training poses of the morph targets, a set that favors them; on 60 \emph{extrapolation} poses in which every joint covers its full range instead of the central 90\,\% used for training; and on every third frame of two motion-captured animations, \emph{Fight Idle} (226 frames) and \emph{Dancing} (245 frames).
+
+\begin{table}[t]
+    \caption{Field error of the pose models (mm, character of height 1.80\,m). Upper block: MAE per test set, mean over poses; $\pm$ standard deviation over three seeds of the direct fits. Lower block, random poses: RMS error, normal error and 95th percentile of the absolute error.}
+    \label{tab:pose}
+    \footnotesize
+    \setlength{\tabcolsep}{2.6pt}
+    \input{tables/pose_field}
+\end{table}
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=\textwidth]{fig/pose_errors}
+    \caption{The character in a frame of the Fight Idle animation (not used for fitting). In each pair, the left image shows the 195 superquadrics colored by their distance to the skin, and the right image the skin colored by its distance to the superquadrics. Left pair: the primitives of the bind-pose fit only follow their bones rigidly and leave gaps and protrusions at every bent joint. Right pair: neural joint functions change every primitive with the pose and reduce the mean distance error by 70\,\%, from 3.4\,mm to 1.0\,mm. Color scale clipped at 10\,mm.}
+    \label{fig:pose-errors}
+\end{figure*}
+
+\paragraph{Accuracy.} Joint functions fitted directly to the skinned mesh remove 61\,\% (polynomial) and 63\,\% (neural) of the error of the rigid base on unseen random poses and 62--67\,\% in the animations, whereas morph targets remove 16--19\,\% and JF keys 16--26\,\% (\cref{tab:pose}). Large deviations shrink at least as much: the RMS error drops from 4.7\,mm (rigid) and 3.8\,mm (morph targets) to 1.6\,mm, the 95th percentile from 10.5 and 8.1\,mm to 3.2\,mm, and the normal error from 14.5 and 13.2 to 9.5 degrees. The ranking is the same on every test set. In paired comparisons, the direct fits are better than the morph targets in 99--100\,\% of the random, extrapolation and animation poses, and even on the poses the morph targets were trained on (polynomial JF direct better in 71\,\% of them, mean difference $-0.11$\,mm, 95\,\% bootstrap CI $[-0.17, -0.07]$). Neural joint functions are 5--8\,\% more accurate than polynomial ones. In extrapolation, the error grows by 9--11\,\% for the direct fits, by 21\,\% for the morph targets and by 28\,\% for the rigid base. \Cref{fig:pose-errors} shows where the differences arise: at the hips, shoulders and elbows, where linear blend skinning deforms the skin most.
+
+\begin{table}[t]
+    \caption{Ablation of the direct fit (polynomial joint functions, seed 100): MAE in mm. Rows change one factor at a time, cumulatively from top to bottom; morph targets for reference. ``Morph poses'' are the 63 training poses of the morph targets (training data for the first two rows).}
+    \label{tab:jf-ablation}
+    \footnotesize
+    \setlength{\tabcolsep}{2.2pt}
+    \input{tables/jf_ablation_field}
+\end{table}
+
+\paragraph{The training target matters more than the model.} The direct fit differs from the morph targets in four ways: it fits all primitives jointly to the geometry instead of fitting keys independently, its training poses move many joints at once, it uses 1000 instead of 63 poses, and it may move the centers. \Cref{tab:jf-ablation} changes these factors one at a time. The first step does most of the work: fitted directly on exactly the 63 poses of the morph targets, joint functions reduce the error on unseen poses from 2.29 to 1.53\,mm. Since JF keys are as accurate as the morph targets (2.28\,mm), the model itself contributes little; the gain comes from fitting all primitives jointly to the geometry. Random multi-axis poses bring the error to 1.22\,mm and 1000 poses to 1.07\,mm, while fixing the centers costs only 0.08\,mm. Regressed on the keys, joint functions instead inherit their noise: they explain only 53\,\% of the held-out variance of the keys, a geometric check switches off 95 of the 195 primitives because their functions make the fit worse than no change, and the bind pose is no longer exact (0.97 against 0.81\,mm).
+
+\paragraph{Cost and stability.} The direct fit takes 13--14\,s, 24 times less than the 63 pose fits of the morph targets (330\,s). The pose models dominate the memory: the 195 primitives take 8.6\,kB, polynomial joint functions 0.5\,MB and neural ones 1.8\,MB in single precision. When a key enters or leaves the six nearest ones, morph targets make primitives jump: measured as the mean second difference of probe points between frames, they jitter 3.4--6.4 times more than the direct fits, and still 1.6--2.7 times more with temporal smoothing. Per region, the direct fits improve every part of the body; the feet stay at 2.6--2.9\,mm for all models, an error already present in the bind pose (2.3\,mm) and thus a limit of the base fit. A 296-primitive fit whose detail zones also cover the toes (\cref{fig:teaser}) lowers it to 1.2\,mm and, with neural joint functions, stays at 0.79--0.86\,mm in animation frames (Supplement B).
+
+\subsection{Ablation of the base fit}
+\label{sec:eval-ablation}
+
+\input{sec_eval_ablation}
+
+\input{sec_eval_static}

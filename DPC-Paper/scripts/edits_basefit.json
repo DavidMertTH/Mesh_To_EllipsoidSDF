@@ -1,0 +1,18 @@
+[
+ ["This section describes the five design decisions that matter most: what the fit compares, what it penalises, how it starts, how it changes the number of primitives, and how it handles thin parts and skeletons. \\Cref{tab:params} in the appendix lists all constants.",
+  "This section describes the six design decisions that matter most: what the fit compares, what it penalizes, how it starts and optimizes, how it changes the number of primitives, how it handles thin parts, and how it anticipates the skeleton. \\Cref{app:terms} defines every term of the objective, and \\cref{tab:params} lists all constants."],
+ ["most tolerances are multiples of the voxel size $h$ of an $N^3$ grid with $N = 256$.",
+  "most tolerances are multiples of the voxel size $h$ of a $256^3$ grid over the bounding box."],
+ ["and adds up to three spheres where the composition misses most of the body.",
+  "and adds up to three spheres at the largest uncovered regions."],
+ ["\\Require primitives $P$, budget $n_{\\max}$",
+  "\\Require primitives $\\mathcal{P}$, budget $n_{\\max}$"],
+ ["\\State add up to $\\min(3, n_{\\max} - |P|)$ spheres at the most severe gaps",
+  "\\State add up to $\\min(3, n_{\\max} - |\\mathcal{P}|)$ spheres at the most severe gaps"],
+ ["All tolerances scale with $h$, which is chosen for the whole body. Fingers and toes span only a few voxels and are fitted poorly, although the same hand fits well on its own.",
+  "Because all tolerances scale with the global voxel size $h$, fingers and toes, only a few voxels wide, fit poorly, although the same hand fitted alone on a finer grid is accurate."],
+ ["moves points on the surface of every primitive rigidly with its bones in 24 random test poses",
+  "moves points on the surface of every primitive rigidly with its bones in 24 random poses"],
+ ["After the fit, each primitive is attached to up to four bones, scored by the skin weights of the 20 mesh vertices closest to its centre, and its centre and rotation are stored in the bind frame of its primary bone.",
+  "The bones of a primitive are scored by the skin weights of the 20 mesh vertices closest to its center, weighted by inverse distance. During the fit, the motion term re-scores them every 25 steps; after the fit, each primitive is attached to its four best bones with normalized weights, and its center and rotation are stored in the bind frame of its primary (best) bone."]
+]

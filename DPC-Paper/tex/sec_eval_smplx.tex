@@ -1,0 +1,31 @@
+% Animated comparison on SMPL-X bodies (pose_eval/bench_smplx.py, bench_superfit.py, field_eval.py smplx; numbers: scripts/bench_anim_field_numbers.txt)
+\subsection{Static fitting methods in motion}
+\label{sec:eval-smplx}
+
+We fitted all methods to four SMPL-X bodies \cite{pavlakos2019expressive} that differ in sex, height and build (9\,384 vertices and 55 joints each, linear blend skinning without pose blend shapes) at budgets $N = 16, 32, 64, 128, 200$, and animated the results. \dpc runs its full pipeline with $n_0 = n_{\max} = N$ and neural joint functions; we also report it rigid, and its static configuration (no skeleton, no symmetry, no detail zones) to separate bone-aware fitting from the pose model. The other methods know no skeleton. We attach each of their primitives either rigidly to the bone that carries most skin weight inside it or with the blended four-bone attachment of \dpc, and report the better of the two at each budget; SuperFit's primitives are meshed closed and animated as meshes\pending{counts, all bodies}. We test on 30 random body poses per body, drawn like the training poses of the direct fit, with fingers, jaw and eyes in the bind pose.
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=\textwidth]{fig/anim_bench}
+    \caption{Animated comparison on four SMPL-X bodies, mean over the bodies. (a) Mean absolute distance error in the bind pose, in which all methods were fitted. (b) The same compositions in 30 random body poses each; methods without a skeleton use the better of two attachments to the bones. (c) Normal error in the random poses. (d) Fit time on one RTX~5080; \dpc: bind-pose SDF and base fit (dashed), plus neural joint functions (solid). Marching-Primitives, Light-SQ and PrimitiveAnything stop below large budgets (at most 50, 85 and 32 primitives); SuperFit chooses its own count.}
+    \label{fig:anim-bench}
+\end{figure*}
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=0.84\textwidth]{fig/anim_gallery}
+    \caption{The four SMPL-X bodies in preset poses, approximated with a budget of $N = 64$ primitives fitted in the bind pose (SuperFit: its own count in brackets). \dpc uses neural joint functions; the other methods move each primitive rigidly with its dominant bone. Primitives that span a joint break apart at the hips, knees and shoulders; spheres do not break but are coarse already in the bind pose. Numbers: mean absolute distance error in this pose (mm, height 1.80\,m), lowest per row in bold. In the third row, Marching-Primitives is more accurate than \dpc.}
+    \label{fig:anim-gallery}
+\end{figure*}
+
+\begin{table}[t]
+    \caption{Animated comparison at $N = 64$ and $N = 200$ in 30 random body poses (mean over four SMPL-X bodies): MAE and RMS (mm, height 1.80\,m), normal error NE (degrees), and the fit time at $N = 200$\pending{SuperFit: one body so far}. Marching-Primitives, Light-SQ and PrimitiveAnything stop well below the budget, so their values hardly change with $N$.}
+    \label{tab:anim}
+    \footnotesize
+    \setlength{\tabcolsep}{2.2pt}
+    \input{../scripts/anim_table.tex}
+\end{table}
+
+\paragraph{Results.} In the bind pose, in which all methods were fitted, fitting without a skeleton pays off: the skeleton-free \dpc fit reaches 1.60\,mm at $N = 128$ and Marching-Primitives 2.94\,mm, against 1.89\,mm for bone-aware \dpc (\cref{fig:anim-bench}a). In motion, primitives that span a joint break apart (\cref{fig:anim-gallery}), and more primitives hardly help: from $N = 32$ to $200$, the skeleton-free \dpc fit stays between 7.4 and 6.2\,mm, up to 4.7 times its bind-pose error, Marching-Primitives at 7.1--7.7\,mm and Light-SQ at 12--15\,mm. MorphIt's spheres lose least when animated (a factor of 1.05--1.23), because a sphere has no orientation that could go wrong, but they are coarse already in the bind pose. With neural joint functions, \dpc improves with the budget, from 8.6\,mm at $N = 16$ to 3.2\,mm at $N = 128$ and 1.43\,mm at $N = 200$, and has the lowest mean error, RMS error, 95th percentile and normal error in motion at every budget\pending{SuperFit in motion.}. At $N = 200$ it is about four times more accurate than the next best, rigid \dpc (5.4\,mm) and MorphIt (5.6\,mm), with a normal error of 11 degrees against 18--33 for the others (\cref{tab:anim}).
+
+\paragraph{Budget and time.} The benefit of the joint functions grows with the budget: they remove 33\,\% of the error of rigid primitives at $N = 16$, 40--43\,\% at $N = 32$ and $64$, 51\,\% at $N = 128$ and 74\,\% at $N = 200$. With few primitives, each covers a whole body part, and no pose model can make it follow the bending skin closely; in addition, the detail zones give the hands 38 and 76 primitives at $N = 64$ and $128$, leaving only 26 and 52 for torso, arms and legs\pending{control runs: $N = 128$ without zones, $N = 160$}. A complete \dpc fit takes 44--63\,s up to $N = 128$ and 81\,s at $N = 200$, more than MorphIt (2.6--2.9\,s) and Marching-Primitives (13--48\,s) and less than Light-SQ (54--255\,s), but \dpc is the only method that gets below 5\,mm in motion.

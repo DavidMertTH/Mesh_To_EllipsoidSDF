@@ -342,6 +342,16 @@ SETTINGS_SPEC = [
              "whole fit took ~12 s instead of ~2 min. Repeated runs differ\n"
              "slightly (GPU atomics), like a different seed.\n"
              "Off: the plain torch path (bit-reproducible). CUDA only."),
+            ("direct_fit_motion", "Motion penalty (×1e-4)", "float", 0.0, 100.0, 0.5, 1, 3.0,
+             "Keeps mostly hidden primitives calm in motion. A primitive that is\n"
+             "largely covered by others gets fit samples only on its small\n"
+             "visible part, so without this it may turn and reshape as a whole\n"
+             "(a pelvis core turning ~30° with one leg). Penalises each\n"
+             "primitive's surface motion (size × delta), scaled by how hidden\n"
+             "it is in the training samples. SMPL-X female, 258 SQ: 3 =\n"
+             "rotation of the pelvis core 24° -> 12°, primitives turning more\n"
+             "than 45° 28 -> 8, error +2 %; 10 = 8° / 2, error +3 %.\n"
+             "0 = off (the fits before 2026-12-07)."),
         ]),
     ]),
 

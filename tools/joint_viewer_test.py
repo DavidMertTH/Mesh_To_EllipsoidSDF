@@ -377,6 +377,14 @@ class JointInteractionTest(unittest.TestCase):
             controls = viewer._overlay._checks
             self.assertEqual(controls["joints"].text(), "Joint")
             self.assertFalse(controls["joints"].isHidden())
+            # Only mesh and primitives are shown at start.
+            self.assertEqual(
+                [key for key, box in controls.items() if box.isChecked()],
+                ["mesh", "ellipsoids"])
+            self.assertFalse(viewer._bone_line_item.visible())
+            self.assertTrue(viewer._joint_overlay.isHidden())
+            controls["skeleton"].setChecked(True)
+            controls["joints"].setChecked(True)
             controls["skeleton"].setChecked(False)
             self.assertFalse(viewer._bone_line_item.visible())
             self.assertFalse(viewer._joint_overlay.isHidden())

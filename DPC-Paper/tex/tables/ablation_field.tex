@@ -1,0 +1,14 @@
+\begin{tabular}{@{}lrrrrrr@{}}
+    \toprule
+    & \multicolumn{3}{c}{Bind pose} & \multicolumn{3}{c}{Random poses} \\
+    \cmidrule(lr){2-4}\cmidrule(l){5-7}
+    Variant & MAE & NE & hands & MAE & RMS & NE \\
+    \midrule
+    Full & $0.77 \pm .01$ & $8.2 \pm .1$ & $0.35 \pm .03$ & $2.70 \pm .07$ & $4.8 \pm .2$ & $14.5 \pm .2$ \\
+    Equal gap/prot.\ weights & $0.82 \pm .02$ & $8.4 \pm .1$ & $0.33 \pm .01$ & $2.74 \pm .02$ & $4.8 \pm .1$ & $14.8 \pm .1$ \\
+    No normal term & $0.78 \pm .00$ & $8.2 \pm .2$ & $0.37 \pm .01$ & $2.65 \pm .09$ & $4.7 \pm .3$ & $14.4 \pm .3$ \\
+    No maintenance & $0.85 \pm .03$ & $8.3 \pm .1$ & $0.54 \pm .16$ & $2.80 \pm .21$ & $4.9 \pm .4$ & $14.8 \pm .5$ \\
+    No detail zones & $0.73 \pm .02$ & $8.2 \pm .2$ & $1.14 \pm .01$ & $2.55 \pm .09$ & $4.6 \pm .2$ & $14.5 \pm .1$ \\
+    No bone-aware fitting & $0.72 \pm .01$ & $8.2 \pm .2$ & $0.42 \pm .01$ & $4.17 \pm .07$ & $8.3 \pm .3$ & $17.9 \pm .1$ \\
+    \bottomrule
+\end{tabular}

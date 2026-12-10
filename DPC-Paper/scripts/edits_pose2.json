@@ -1,0 +1,14 @@
+[
+ ["For each context joint, the quaternion $\\vect{r} = (x, y, z, w)$ gives 13 features",
+  "For each context joint, the quaternion $\\vect{r} = (r_x, r_y, r_z, r_w)$ gives 13 features"],
+ ["\\vect{f}(\\vect{r}) = (x,\\, y,\\, z,\\, w - 1,\\, x^2,\\, y^2,\\, z^2,\\, xy,\\, xz,\\, yz,\\, x^3,\\, y^3,\\, z^3),",
+  "\\vect{f}(\\vect{r}) = (r_x,\\, r_y,\\, r_z,\\, r_w - 1,\\, r_x^2,\\, r_y^2,\\, r_z^2,\\, r_x r_y,\\, r_x r_z,\\, r_y r_z,\\, r_x^3,\\, r_y^3,\\, r_z^3),"],
+ ["W_i^\\top \\vect{f}_i(P) + \\vect{b}_i,\\; \\vect{y}_i^{\\text{low}}", "W_i^\\top \\vect{f}_i(P) + \\vect{k}_i,\\; \\vect{y}_i^{\\text{low}}"],
+ ["The constant term $\\vect{b}_i$ is only needed", "The constant term $\\vect{k}_i$ is only needed"],
+ ["\\vect{y}_i(P) = \\operatorname{clamp}\\Bigl(W_i^\\top \\bigl(\\tanh(A_i^\\top \\vect{f}_i(P) + \\vect{a}_i) - \\tanh(\\vect{a}_i)\\bigr) + \\vect{b}_i,",
+  "\\vect{y}_i(P) = \\operatorname{clamp}\\Bigl(W_i^\\top \\bigl(\\tanh(U_i^\\top \\vect{f}_i(P) + \\vect{u}_i) - \\tanh(\\vect{u}_i)\\bigr) + \\vect{k}_i,"],
+ ["again with $\\vect{b}_i = \\vect{0}$. Subtracting $\\tanh(\\vect{a}_i)$ keeps the bind pose exact,",
+  "again with $\\vect{k}_i = \\vect{0}$. Subtracting $\\tanh(\\vect{u}_i)$ keeps the bind pose exact,"],
+ ["and with $\\rho = (\\bphi - \\phi)/h$ the loss is", "and with the scaled residual $r = (\\bphi - \\phi)/h$ the loss is"],
+ ["H_{0.25}(\\rho)", "H_{0.25}(r)"]
+]

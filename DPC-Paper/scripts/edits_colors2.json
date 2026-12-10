@@ -1,0 +1,6 @@
+[
+ ["PALETTE = [\"#F58F8E\", \"#F2C48B\", \"#93C7AD\", \"#A3C6D9\", \"#E8C9A0\", \"#F2A9B5\", \"#8FC9C4\", \"#C7B3DE\"]",
+  "PALETTE = [\"#F58F8E\", \"#F2C48B\", \"#93C7AD\", \"#A3C6D9\", \"#E8C9A0\", \"#F2A9B5\", \"#8FC9C4\", \"#C7B3DE\",\n           \"#B9D98F\", \"#F7B07A\", \"#9DB4E8\", \"#E3A3CF\"]"],
+ ["order = sorted(range(len(units)), key=lambda u: -len(adj[u]))\ncolor = {}\nused = np.zeros(len(PALETTE), int)\nfor u in order:\n    taken = {color[v] for v in adj[u] if v in color}\n    free = [k for k in range(len(PALETTE)) if k not in taken] or list(range(len(PALETTE)))\n    k = min(free, key=lambda k: used[k])\n    color[u] = k\n    used[k] += len(units[u])",
+  "# DSatur: color the unit with the most distinct neighbor colors next.\ncolor = {}\nused = np.zeros(len(PALETTE), int)\nwhile len(color) < len(units):\n    u = max((v for v in range(len(units)) if v not in color),\n            key=lambda v: (len({color[w] for w in adj[v] if w in color}), len(adj[v])))\n    clash = np.zeros(len(PALETTE), int)\n    for w in adj[u]:\n        if w in color:\n            clash[color[w]] += 1\n    k = min(range(len(PALETTE)), key=lambda k: (clash[k], used[k]))\n    color[u] = k\n    used[k] += len(units[u])"]
+]

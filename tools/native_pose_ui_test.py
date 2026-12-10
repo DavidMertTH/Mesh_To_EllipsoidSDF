@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import numpy as np
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtTest, QtWidgets
 
 from bone_ellipsoid_mapper import BoneEllipsoidMapper, BoneLocalEllipsoids
 from ellipsoid import best_device
@@ -762,6 +762,63 @@ class NativePoseUiTest(unittest.TestCase):
         self.assertEqual(path.read_bytes(), previous)
         self.assertIn("disk replacement failed", host._status.showMessage.call_args.args[0])
         self.assertEqual(sorted(p.name for p in Path(self.temp.name).iterdir()), ["saved.json"])
+
+class FitAllChainTest(unittest.TestCase):
+    """'Fit all' (base, then motion) follows the chain and opens Export at its end.
+
+    Between the stages (bone assignment after the base fit) the app is idle for
+    an instant; that must not end the chain.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+    def setUp(self):
+        host = QtWidgets.QWidget()
+        self.addCleanup(host.deleteLater)
+        host._fit_all_active = True
+        host._fit_all_motion_before = None
+        host._joint_function = None
+        host._pose_corrective_worker = None
+        host.busy, host.steps = True, []
+        self.host = host
+        for name, replacement in (("_is_work_running", lambda w: w.busy),
+                                  ("_show_step", lambda w, key: w.steps.append(key)),
+                                  ("_refresh_workflow_state", lambda w: None)):
+            patcher = mock.patch.object(MainWindow, name, replacement)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def follow(self, step):
+        changed = MainWindow._follow_fit_all(self.host, self.host.busy, step)
+        QtTest.QTest.qWait(320)
+        return changed
+
+    def test_chain_survives_the_idle_instant_and_ends_on_export(self):
+        host = self.host
+        self.assertFalse(self.follow("fit"))               # base fit running
+        host.busy = False                                   # bones assigned, motion not started yet
+        MainWindow._follow_fit_all(host, False, "fit")
+        host.busy, host._pose_corrective_worker = True, object()
+        QtTest.QTest.qWait(320)
+        self.assertTrue(host._fit_all_active)
+        self.assertTrue(self.follow("fit"))
+        self.assertEqual(host.steps, ["motion"])
+        host.busy, host._pose_corrective_worker, host._joint_function = False, None, object()
+        self.follow("motion")
+        self.assertEqual(host.steps, ["motion", "export"])
+        self.assertFalse(host._fit_all_active)
+        self.assertTrue(host._motion_done_seen)
+
+    def test_stopped_chain_does_not_open_export(self):
+        host = self.host
+        host._joint_function = host._fit_all_motion_before = object()   # an older fit
+        host.busy = False
+        self.follow("fit")
+        self.assertFalse(host._fit_all_active)
+        self.assertEqual(host.steps, [])
+
 
 class NativePoseWorkerSmokeTest(unittest.TestCase):
     @classmethod

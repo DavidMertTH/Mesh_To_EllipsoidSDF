@@ -257,7 +257,43 @@ class DirectMorphFitTest(unittest.TestCase):
         self.assertEqual(len(fit.parameters()), 3)
         np.testing.assert_allclose(fit.to_model(self.data).deltas(self.library.base_pose), 0, atol=1e-9)
 
+    def test_motion_penalty_measures_size_scaled_surface_motion(self):
+        fit = self.fit()
+        n, scale = self.library.base.num_ellipsoids, .01
+        d = torch.zeros((2, n, dmf.OUTPUTS), device=DEVICE)
+        self.assertEqual(float(fit.motion_penalty(d, scale)), 0.0)
+        size = float(fit._size[0])
+        d[0, 0, 6] = .2                     # rotation: moves the surface by ~ size * 0.2
+        d[1, 0, 9] = .5                     # exponent: a third as far per unit
+        want = (size / scale) ** 2 * (.2 ** 2 + dmf.MOTION_EXPONENT_FACTOR ** 2 * .5 ** 2) / (2 * n)
+        self.assertAlmostEqual(float(fit.motion_penalty(d, scale)) / want, 1.0, places=5)
+        # The same delta costs a primitive twice the size four times as much.
+        fit._size = fit._size * 2
+        self.assertAlmostEqual(float(fit.motion_penalty(d, scale)) / want, 4.0, places=5)
+
+    def test_motion_penalty_calms_the_functions(self):
+        def trained(motion):
+            fit = dmf.DirectFunctionFit(torch, self.rig, self.library.base, self.library.base_pose,
+                                        hidden=8, init_seed=3, device=DEVICE, fast=False)
+            fit.refresh_candidates(self.data)
+            before = fit.validation(self.data, .01)
+            after = fit.train(self.data, validation=self.data, scale=.01, steps=60, batch=4, lr=1e-2,
+                              refresh_every=0, eval_every=20, log=None, motion=motion)
+            idx = torch.arange(len(self.poses), device=DEVICE)
+            with torch.no_grad():
+                *_, d = fit.geometry(self.data, idx, .01, with_deltas=True)
+                return before, after, float(fit.motion_penalty(d, .01))
+
+        before, free_loss, free_motion = trained(0.0)
+        _, calm_loss, calm_motion = trained(1.0)
+        self.assertLess(free_loss, before)
+        self.assertLess(calm_loss, before)
+        self.assertLess(calm_motion, .5 * free_motion)
+
     def test_settings_check_form_and_auto_stop(self):
+        self.assertEqual(dmf.DirectFitSettings().motion, 0.0)
+        with self.assertRaises(ValueError):
+            dmf.DirectFitSettings(motion=-1.0)
         self.assertTrue(dmf.DirectFitSettings().auto_stop)
         with self.assertRaises(ValueError):
             dmf.DirectFitSettings(hidden=-1)
@@ -440,20 +476,54 @@ class DirectFitFastPathTest(unittest.TestCase):
         fit.refresh_candidates(self.data)
         self.assertEqual(self.data.candidates.data_ptr(), pointer)
 
+    def test_hidden_weights_spare_visible_primitives(self):
+        base = several_primitives()
+        # One more primitive deep inside primitive 0: it never defines the surface.
+        inner = BoneLocalEllipsoids(
+            local_centers=np.r_[base.local_centers, base.local_centers[:1]],
+            local_radii=np.r_[base.local_radii, base.local_radii[:1] * .3],
+            local_rotations=np.r_[base.local_rotations, base.local_rotations[:1]],
+            bone_assignments=np.r_[base.bone_assignments, base.bone_assignments[:1]],
+            attachment_joints=np.r_[base.attachment_joints, base.attachment_joints[:1]],
+            attachment_weights=np.r_[base.attachment_weights, base.attachment_weights[:1]],
+            primitive_type="superquadric",
+            shape_exponents=np.r_[base.shape_exponents, base.shape_exponents[:1]])
+        data = dmf.build_pose_data(torch, self.rig, inner, Pose.t_pose(), self.poses, device=DEVICE,
+                                   surface=300, near=300, wide=300, scale=.01, log=None)
+        fit = dmf.DirectFunctionFit(torch, self.rig, inner, Pose.t_pose(), hidden=4, device=DEVICE)
+        fit.refresh_candidates(data)
+        weights = fit.hidden_weights(data).cpu().numpy()
+        self.assertEqual(weights.shape, (inner.num_ellipsoids,))
+        self.assertTrue(np.all((weights >= 0) & (weights <= 1)))
+        self.assertAlmostEqual(float(weights[-1]), 1.0, places=6)
+        winners = np.bincount(data.candidates[:, :data.surface, 0].long().reshape(-1).cpu().numpy(),
+                              minlength=inner.num_ellipsoids)
+        self.assertLess(float(weights[int(np.argmax(winners))]), 1.0)
+        # Training with motion_hidden installs the weights; without it the penalty is uniform.
+        fit.train(data, scale=.01, steps=4, batch=3, refresh_every=0, eval_every=4, log=None,
+                  motion=1e-3, motion_hidden=True)
+        np.testing.assert_allclose(fit.motion_scale.cpu().numpy(), weights, atol=1e-6)
+        fit.train(data, scale=.01, steps=4, batch=3, refresh_every=0, eval_every=4, log=None, motion=1e-3)
+        np.testing.assert_allclose(fit.motion_scale.cpu().numpy(), 1.0)
+
     def test_graph_replays_match_eager_steps(self):
-        fits = []
-        for graph in (False, True):
-            fit = self.fit()
-            fit.cuda_graph = graph
-            fit.refresh_candidates(self.data)
-            fit.train(self.data, scale=.01, steps=14, batch=3, lr=1e-2, refresh_every=5, eval_every=4, log=None)
-            fits.append(fit)
-        eager, graphed = fits
-        self.assertEqual((eager.graph_replays, graphed.graph_replays), (0, 14 - dmf.GRAPH_WARMUP))
-        self.assertTrue(graphed.cuda_graph, "the capture worked")
-        np.testing.assert_allclose([h[1] for h in graphed.history], [h[1] for h in eager.history], rtol=1e-4)
-        for a, b in zip(graphed.parameters(), eager.parameters()):
-            torch.testing.assert_close(a, b, atol=1e-5, rtol=1e-4)
+        for motion in (0.0, 1e-3):          # the motion penalty must not break the capture
+            with self.subTest(motion=motion):
+                fits = []
+                for graph in (False, True):
+                    fit = self.fit()
+                    fit.cuda_graph = graph
+                    fit.refresh_candidates(self.data)
+                    fit.train(self.data, scale=.01, steps=14, batch=3, lr=1e-2, refresh_every=5, eval_every=4,
+                              log=None, motion=motion)
+                    fits.append(fit)
+                eager, graphed = fits
+                self.assertEqual((eager.graph_replays, graphed.graph_replays), (0, 14 - dmf.GRAPH_WARMUP))
+                self.assertTrue(graphed.cuda_graph, "the capture worked")
+                np.testing.assert_allclose([h[1] for h in graphed.history], [h[1] for h in eager.history],
+                                           rtol=1e-4)
+                for a, b in zip(graphed.parameters(), eager.parameters()):
+                    torch.testing.assert_close(a, b, atol=1e-5, rtol=1e-4)
 
     def test_batch_schedule_draws_one_choice_per_step(self):
         schedule = dmf._BatchSchedule(torch, np.random.default_rng(5), 7, 3, DEVICE)
@@ -491,6 +561,75 @@ class DirectFitFastPathTest(unittest.TestCase):
         self.assertEqual(tuple(plain.points.shape), tuple(data.points.shape))
         torch.testing.assert_close(data.features, plain.features)
         torch.testing.assert_close(data.linear, plain.linear)
+
+
+def box_mesh(lo, hi, first=0):
+    """Closed box with outward winding: (vertices, faces offset by *first*)."""
+    lo, hi = np.asarray(lo, np.float32), np.asarray(hi, np.float32)
+    v = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])], np.float32)
+    f = np.array([[0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5], [0, 4, 5], [0, 5, 1],
+                  [2, 3, 7], [2, 7, 6], [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3]], np.int32)
+    return v, f + first
+
+
+class ThinSamplingTest(unittest.TestCase):
+    """Thickness-adaptive samples: face thickness, more samples on thin parts, offsets at their scale."""
+
+    @classmethod
+    def setUpClass(cls):
+        bar_v, bar_f = box_mesh([0, 0, 0], [1, .1, .1])
+        cube_v, cube_f = box_mesh([2, 0, 0], [3, 1, 1], first=8)
+        cls.vertices, cls.faces = np.r_[bar_v, cube_v], np.r_[bar_f, cube_f]
+        cls.bar = np.arange(len(cls.faces)) < 12
+
+    def test_face_thickness_is_the_feature_diameter(self):
+        t = dmf.face_thickness(self.vertices, self.faces, device=DEVICE)
+        long_sides = np.zeros(len(self.faces), bool)
+        long_sides[4:12] = True                                      # faces 0-3: the end caps (x = 0 and 1)
+        # Cone rays run up to 1 / cos(THICKNESS_CONE) longer through a slab, or leave
+        # early through a side wall near an edge.
+        slab = 1 / np.cos(dmf.THICKNESS_CONE)
+        self.assertTrue(np.all((t[long_sides] > .05) & (t[long_sides] < .1 * slab * 1.05)), t[long_sides])
+        self.assertTrue(np.all(t[~self.bar] > .5), t[~self.bar])
+        # An end cap of the bar sees the side walls through its cone, not the bar's length.
+        self.assertTrue(np.all(t[:4] < .3), t[:4])
+
+    def test_thin_parts_get_more_samples_and_narrow_offsets(self):
+        thin = dmf.ThinSampling.from_mesh(self.vertices, self.faces, power=1.0, near=.1, wide=.5, device=DEVICE)
+        rng = np.random.default_rng(0)
+        _, _, face = dmf._surface_samples_weighted(self.vertices, self.faces, 20000, rng, thin.factor)
+        tri = self.vertices[self.faces].astype(np.float64)
+        area = .5 * np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
+        area_share = area[self.bar].sum() / area.sum()
+        self.assertGreater(np.isin(face, np.flatnonzero(self.bar)).mean(), 3 * area_share)
+        caps = thin.caps()
+        self.assertTrue(np.isinf(caps[0]).all())
+        np.testing.assert_allclose(caps[2], .5 * thin.thickness)
+        off = dmf.ThinSampling.from_mesh(self.vertices, self.faces, power=0.0, device=DEVICE)
+        np.testing.assert_array_equal(off.factor, 1)
+        self.assertTrue(np.isinf(off.caps()).all())
+
+    def test_both_samplers_narrow_the_offsets(self):
+        rig = make_rig()
+        base = make_library(rig).base
+        poses = [Pose.t_pose(), hinge(rig, 40)]
+        thin = dmf.ThinSampling.from_mesh(rig.vertices, rig.faces, power=1.0, near=.05, wide=.05, device=DEVICE)
+        cap = float(.05 * thin.thickness.max())
+        for fast in (True, False):
+            wide = dmf.build_pose_data(torch, rig, base, Pose.t_pose(), poses, device=DEVICE, surface=200, near=200,
+                                       wide=2000, scale=.05, log=None, fast=fast)
+            narrow = dmf.build_pose_data(torch, rig, base, Pose.t_pose(), poses, device=DEVICE, surface=200,
+                                         near=200, wide=2000, scale=.05, log=None, fast=fast, thin=thin)
+            spread = float(narrow.targets[:, 400:].abs().max())
+            self.assertLess(spread, 5 * cap, f"fast={fast}")
+            self.assertGreater(float(wide.targets[:, 400:].abs().max()), 2 * spread, f"fast={fast}")
+            self.assertLess(float(narrow.targets[:, :200].abs().max()), 1e-5, "surface samples lie on the mesh")
+
+    def test_worker_settings_switch_thin_sampling(self):
+        self.assertFalse(dmf.DirectFitSettings().thin)
+        self.assertTrue(dmf.DirectFitSettings(thin_wide=.5).thin)
+        with self.assertRaises(ValueError):
+            dmf.DirectFitSettings(thin_power=3)
 
 
 class MotionSplitTest(unittest.TestCase):
@@ -592,6 +731,21 @@ class MotionSplitTest(unittest.TestCase):
             dmf.refit_bind_pose(torch, self.rig, split, Pose.t_pose(), scale=.01, device=DEVICE, steps=5,
                                 samples=50, sets=1, should_stop=lambda: True)
 
+    def test_bind_refit_can_keep_the_unsplit_primitives(self):
+        # The motion split refits only its halves: an all-free refit made SMPL-X finger
+        # SQs long and pointy (ε 0.6 -> 1.5) where its samples barely reach.
+        split = dmf.split_primitives(self.base, [0])
+        halves = [0, self.base.num_ellipsoids]
+        refit = dmf.refit_bind_pose(torch, self.rig, split, Pose.t_pose(), scale=.01, device=DEVICE, steps=60,
+                                    samples=400, sets=1, free=halves)
+        others = np.setdiff1d(np.arange(split.num_ellipsoids), halves)
+        for field in ("local_centers", "local_radii", "shape_exponents"):
+            np.testing.assert_allclose(getattr(refit, field)[others], getattr(split, field)[others], atol=1e-6,
+                                       err_msg=field)
+        moved = np.abs(refit.local_radii[halves] - split.local_radii[halves]).max()
+        self.assertGreater(moved, 1e-4, "the halves are refitted")
+        self.assertTrue(dmf.DirectFitSettings().refit_split_only)
+
 
 class DirectHost(WindowHost):
     """Real slots: PySide cannot deliver queued signals to ``__getattr__`` methods."""
@@ -646,19 +800,19 @@ class DirectFitWorkflowTest(unittest.TestCase):
         panel = self.panel
         self.assertEqual(panel.morph_method, "direct")
         self.assertEqual(panel._btn_fit_morphs.text(), "2 · Fit Joint Functions")
-        self.assertTrue(panel._workflow_form.isRowVisible(panel._spin_function_poses))
-        self.assertFalse(panel._workflow_form.isRowVisible(panel._spin_morph_steps))
+        self.assertTrue(panel.is_setting_row_visible(panel._spin_function_poses))
+        self.assertFalse(panel.is_setting_row_visible(panel._spin_morph_steps))
         panel.set_morph_method("keys")
         self.assertEqual(panel._btn_fit_morphs.text(), "2 · Fit Morph Poses")
         self.assertEqual(panel._btn_workflow.text(), "▶ Fit Base + Morph Poses")
-        self.assertTrue(panel._workflow_form.isRowVisible(panel._spin_morph_steps))
-        self.assertFalse(panel._workflow_form.isRowVisible(panel._spin_function_steps))
+        self.assertTrue(panel.is_setting_row_visible(panel._spin_morph_steps))
+        self.assertFalse(panel.is_setting_row_visible(panel._spin_function_steps))
         keys = [key for key, _widget, _kind in panel.pose_tool_setting_specs()]
         for key in ("morph_method", "function_poses", "function_steps", "function_form", "function_auto_stop"):
             self.assertIn(key, keys)
-        self.assertFalse(panel._workflow_form.isRowVisible(panel._cmb_function_form))
+        self.assertFalse(panel.is_setting_row_visible(panel._cmb_function_form))
         panel.set_morph_method("direct")
-        self.assertTrue(panel._workflow_form.isRowVisible(panel._chk_function_autostop))
+        self.assertTrue(panel.is_setting_row_visible(panel._chk_function_autostop))
         panel._spin_sweep_coverage.setValue(80)
         self.assertAlmostEqual(panel.direct_fit_values()["coverage"], .8)
 
@@ -700,6 +854,14 @@ class DirectFitWorkflowTest(unittest.TestCase):
         self.assertTrue(dmf.DirectFitSettings().fast)
         host._settings = {"direct_fit_fast": False}
         self.assertFalse(MainWindow._direct_fit_settings(host).fast)
+        # The app calms hidden primitives by default (units of 1e-4); scripts keep it off.
+        self.assertEqual(app_settings.defaults()["direct_fit_motion"], 3.0)
+        settings = MainWindow._direct_fit_settings(host)
+        self.assertAlmostEqual(settings.motion, 3e-4)
+        self.assertTrue(settings.motion_hidden)
+        self.assertEqual(dmf.DirectFitSettings().motion, 0.0)
+        host._settings = {"direct_fit_motion": 0.0}
+        self.assertEqual(MainWindow._direct_fit_settings(host).motion, 0.0)
         form = self.panel._cmb_function_form
         self.assertEqual(form.currentData(), 32, "32 units by default")
         self.assertEqual([form.itemData(i) for i in range(form.count())], [0, 16, 32])

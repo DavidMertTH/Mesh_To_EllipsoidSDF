@@ -1,0 +1,16 @@
+\begin{tabular}{@{}lrrrrr@{}}
+    \toprule
+    Test set (poses) & Rigid & Morph & JF keys & JF direct & Neural JF \\
+    \midrule
+    Bind pose (1) & \textbf{0.81} & \textbf{0.81} & 0.97 & \textbf{0.81}\,$\pm$\,.00 & \textbf{0.81}\,$\pm$\,.00 \\
+    Random, held out (150) & 2.72 & 2.29 & 2.28 & 1.07\,$\pm$\,.00 & \textbf{1.00}\,$\pm$\,.01 \\
+    Morph training poses (63) & 1.96 & 1.12 & 1.54 & 1.00\,$\pm$\,.00 & \textbf{0.95}\,$\pm$\,.00 \\
+    Extrapolation (60) & 3.48 & 2.78 & 2.80 & 1.19\,$\pm$\,.01 & \textbf{1.09}\,$\pm$\,.01 \\
+    Fight Idle (76) & 3.07 & 2.53 & 2.28 & 1.08\,$\pm$\,.01 & \textbf{1.01}\,$\pm$\,.01 \\
+    Dancing (82) & 2.64 & 2.13 & 2.05 & 1.01\,$\pm$\,.00 & \textbf{0.95}\,$\pm$\,.01 \\
+    \midrule
+    RMS, random poses & 4.7 & 3.8 & 3.8 & 1.7 & \textbf{1.6} \\
+    Normal error, random [$^\circ$] & 14.5 & 13.2 & 13.6 & 9.8 & \textbf{9.5} \\
+    95th percentile, random & 10.5 & 8.1 & 8.1 & 3.5 & \textbf{3.2} \\
+    \bottomrule
+\end{tabular}

@@ -1,0 +1,3 @@
+[
+ ["    bpy.ops.mesh.primitive_disk_add if False else None\n", ""]
+]

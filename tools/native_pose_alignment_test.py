@@ -119,7 +119,7 @@ class NativePoseAlignmentTest(unittest.TestCase):
                     mock.patch.object(app_settings, "load_panel", return_value=panel_state), \
                     mock.patch.object(app_settings, "save_panel"), \
                     mock.patch.object(OptimizationWorker, "__init__", new=capture_optimizer_init), \
-                    mock.patch.object(MainWindow, "_restore_workspace_layout", new=lambda self: False), \
+                    mock.patch.object(MainWindow, "_restore_workspace_state", new=lambda self: False), \
                     mock.patch.object(MainWindow, "_save_workspace_layout", new=lambda self: None), \
                     mock.patch("main_window.default_morph_fit_path",
                         side_effect=lambda name: Path(tmp) / "morph_fit.json"):

@@ -150,7 +150,8 @@ with mock.patch.object(app_settings, "load", return_value=advanced), \
         mock.patch.object(app_settings, "load_panel", return_value=panel), \
         mock.patch.object(app_settings, "save_panel"), \
         mock.patch.object(app_settings, "save", create=True), \
-        mock.patch.object(MainWindow, "_restore_workspace_layout", new=lambda self: False), \
+        mock.patch.object(MainWindow, "_restore_workspace_layout", new=lambda self: False,
+                          create=True), \
         mock.patch.object(MainWindow, "_save_workspace_layout", new=lambda self: None), \
         mock.patch.object(PoseCorrectiveWorker, "_run_all", new=timed_run_all), \
         mock.patch("main_window.default_morph_fit_path",

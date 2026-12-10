@@ -25,6 +25,7 @@ from tools.native_pose_ui_test import make_rig  # noqa: E402
 
 DEVICE = best_device()
 JOINT = np.array([1.0, 0.0, 0.0])
+bm.GRID_CACHE_DIR = None          # tests never write posed-skin grids to the app's cache
 
 
 def _tube(length=2.0, half=0.1, rings=21):
@@ -215,6 +216,216 @@ class SurfaceMeasureTest(unittest.TestCase):
         buried = _drift(data, *rod, measure=bm.MEASURE_SURFACE, band=0.05)[0]
         self.assertLess(float(max(buried[up], buried[down], buried[side])), 1.0e-4)
         self.assertAlmostEqual(float(_drift(data, *rod)[0][up]), 0.05, places=3)
+
+
+class PlaneScheduleTest(unittest.TestCase):
+    """Surface planes: re-queried every ``surface_every`` refreshes, optionally async."""
+
+    COUNT = 3
+
+    def _params(self, k):
+        centers = np.array([[1.1 + 0.07 * k, 0.01 * k, 0.0], [0.5, 0.0, 0.02 * k],
+                            [1.4, -0.01 * k, 0.0]], np.float32)
+        radii = np.array([[0.5 + 0.03 * k, 0.08, 0.08], [0.3, 0.09, 0.08], [0.2, 0.08, 0.1]],
+                         np.float32)
+        return centers, radii
+
+    def _arrays(self):
+        centers, radii = self._params(0)
+        q = np.tile(np.array(IDENTITY[0], np.float32), self.COUNT)
+        return (wp.array(centers, dtype=wp.vec3, device=DEVICE),
+                wp.array(radii, dtype=wp.vec3, device=DEVICE),
+                wp.array(q, dtype=wp.float32, device=DEVICE),
+                wp.array(np.ones(2 * self.COUNT, np.float32), dtype=wp.float32, device=DEVICE),
+                wp.array(np.zeros(2 * self.COUNT, np.float32), dtype=wp.float32, device=DEVICE))
+
+    def _set(self, arrays, k):
+        centers, radii = self._params(k)
+        arrays[0].assign(centers)
+        arrays[1].assign(radii)
+
+    @staticmethod
+    def _planes(field):
+        return np.concatenate([field._base_planes.numpy().ravel(), field._planes.numpy().ravel()])
+
+    def test_planes_wait_for_their_period(self):
+        field = bm.BoneMotionField(_hinge_data(), DEVICE, measure=bm.MEASURE_SURFACE,
+                                   surface_every=3, async_planes=False)
+        arrays = self._arrays()
+        seen = []
+        for k in range(5):
+            self._set(arrays, k)
+            field.refresh(*arrays, self.COUNT)
+            seen.append(self._planes(field))
+        np.testing.assert_array_equal(seen[1], seen[0])
+        np.testing.assert_array_equal(seen[2], seen[0])
+        self.assertGreater(float(np.abs(seen[3] - seen[0]).max()), 1.0e-3)   # step 3 queries again
+        np.testing.assert_array_equal(seen[4], seen[3])
+
+    @unittest.skipUnless(wp.get_device(DEVICE).is_cuda, "async planes need CUDA")
+    def test_async_planes_are_the_inline_planes_one_period_late(self):
+        data = _hinge_data()
+        inline = bm.BoneMotionField(data, DEVICE, measure=bm.MEASURE_SURFACE,
+                                    surface_every=1, async_planes=False)
+        lagged = bm.BoneMotionField(data, DEVICE, measure=bm.MEASURE_SURFACE,
+                                    surface_every=1, async_planes=True)
+        self.assertTrue(lagged.async_planes)
+        a_inline, a_lagged = self._arrays(), self._arrays()
+        expected, got = [], []
+        for k in range(5):
+            self._set(a_inline, k)
+            self._set(a_lagged, k)
+            inline.refresh(*a_inline, self.COUNT)
+            lagged.refresh(*a_lagged, self.COUNT)
+            # The optimizer step overwrites the parameters while the side stream runs.
+            a_lagged[0].fill_(wp.vec3(9.0, 9.0, 9.0))
+            expected.append(self._planes(inline))
+            got.append(self._planes(lagged))
+        np.testing.assert_array_equal(got[0], expected[0])     # first query in line
+        np.testing.assert_array_equal(got[1], expected[0])     # nothing published yet
+        for k in range(2, 5):
+            np.testing.assert_allclose(got[k], expected[k - 1], atol=1.0e-6)
+        lagged._drain(publish=True)
+        np.testing.assert_allclose(self._planes(lagged), expected[4], atol=1.0e-6)
+
+    @unittest.skipUnless(wp.get_device(DEVICE).is_cuda, "async planes need CUDA")
+    def test_forced_refresh_queries_in_line_and_drops_the_pending_planes(self):
+        data = _hinge_data()
+        inline = bm.BoneMotionField(data, DEVICE, measure=bm.MEASURE_SURFACE,
+                                    surface_every=1, async_planes=False)
+        lagged = bm.BoneMotionField(data, DEVICE, measure=bm.MEASURE_SURFACE,
+                                    surface_every=1, async_planes=True)
+        arrays = self._arrays()
+        for k in range(3):
+            self._set(arrays, k)
+            lagged.refresh(*arrays, self.COUNT)
+        inline.refresh(*arrays, self.COUNT, force=True)
+        lagged.refresh(*arrays, self.COUNT, force=True)
+        np.testing.assert_allclose(self._planes(lagged), self._planes(inline), atol=1.0e-6)
+        self.assertFalse(lagged._pending)
+
+
+@wp.kernel
+def _eval_points_kernel(centers: wp.array(dtype=wp.vec3), radii: wp.array(dtype=wp.vec3),
+                        rot_flat: wp.array(dtype=wp.float32), eps: wp.array(dtype=wp.float32),
+                        bend: wp.array(dtype=wp.float32), dirs: wp.array(dtype=wp.vec4),
+                        num_dirs: int, num_poses: int, num_bones: int,
+                        att_j: wp.array(dtype=wp.int32), att_w: wp.array(dtype=wp.float32),
+                        mats: wp.array(dtype=wp.mat44), quats: wp.array(dtype=wp.quat),
+                        out: wp.array(dtype=wp.vec3)):
+    # The point each lookup thread evaluates (rigid probe; the probe itself in slot P).
+    tid = wp.tid()
+    slot = tid % (num_poses + 1)
+    rest = tid // (num_poses + 1)
+    i = rest // num_dirs
+    x = bm._primitive_probe(i, rest % num_dirs, centers, radii, rot_flat, eps, bend, 0, 0, 0, dirs)
+    y = x
+    if slot < num_poses:
+        y = bm._rigid_point(x, centers[i], i, slot, num_bones, att_j, att_w, mats, quats)
+    out[tid] = y
+
+
+class SkinGridTest(unittest.TestCase):
+    """Cached posed-skin distance bricks give the exact lookup's tangent planes."""
+
+    CENTERS = [[1.1, 0.0, 0.0], [0.5, 0.02, 0.0], [1.6, 0.0, 0.03]]
+    RADII = [[0.5, 0.08, 0.08], [0.3, 0.09, 0.07], [0.25, 0.07, 0.1]]
+
+    def _arrays(self, centers, radii):
+        n = len(centers)
+        q = np.tile(np.array(IDENTITY[0], np.float32), n)
+        return (wp.array(np.asarray(centers, np.float32), dtype=wp.vec3, device=DEVICE),
+                wp.array(np.asarray(radii, np.float32), dtype=wp.vec3, device=DEVICE),
+                wp.array(q, dtype=wp.float32, device=DEVICE),
+                wp.array(np.ones(2 * n, np.float32), dtype=wp.float32, device=DEVICE),
+                wp.array(np.zeros(2 * n, np.float32), dtype=wp.float32, device=DEVICE))
+
+    def _field(self, data, grid, **kw):
+        return bm.BoneMotionField(data, DEVICE, measure=bm.MEASURE_SURFACE, skin_grid=grid,
+                                  surface_every=1, async_planes=False, **kw)
+
+    def _distances(self, field, arrays, count):
+        """Signed distance each lookup's plane gives at its own evaluation point."""
+        field.refresh(*arrays, count, force=True)
+        p = field.data.num_poses
+        pts = wp.zeros(count * field.num_dirs * (p + 1), dtype=wp.vec3, device=DEVICE)
+        wp.launch(_eval_points_kernel, dim=pts.shape[0],
+                  inputs=[*arrays, field._dirs, field.num_dirs, p, field.data.num_bones,
+                          field._att_j, field._att_w, field._mats, field._quats, pts], device=DEVICE)
+        y = pts.numpy().reshape(-1, p + 1, 3)
+        planes = np.concatenate([field._planes.numpy().reshape(-1, p, 4),
+                                 field._base_planes.numpy().reshape(-1, 1, 4)], axis=1)
+        return np.einsum("ijk,ijk->ij", planes[..., :3], y) + planes[..., 3], planes
+
+    def test_grid_distances_match_the_exact_lookup_near_the_skin(self):
+        data = _hinge_data(60.0)
+        arrays = self._arrays(self.CENTERS, self.RADII)
+        exact, grid = self._field(data, False), self._field(data, True)
+        sd_e, _ = self._distances(exact, arrays, 3)
+        sd_g, _ = self._distances(grid, arrays, 3)
+        near = np.abs(sd_e) < grid.grid_reach
+        self.assertGreater(near.mean(), 0.5)
+        err = np.abs(sd_g - sd_e)[near]
+        self.assertLess(float(np.median(err)), 0.05 * grid.grid_voxel)
+        self.assertLess(float(np.percentile(err, 95)), 0.5 * grid.grid_voxel)
+        self.assertGreater(grid._grid().num_bricks, 0)
+
+    def test_penalty_with_the_grid_matches_the_exact_penalty(self):
+        data = _hinge_data(60.0)
+        arrays = self._arrays(self.CENTERS, self.RADII)
+        values = []
+        for use_grid in (False, True):
+            field = self._field(data, use_grid)
+            field.refresh(*arrays, 3, force=True)
+            loss = wp.zeros(1, dtype=wp.float32, device=DEVICE)
+            field.launch_penalty(*arrays, loss, offset=0, count=3, weight=1.0, tol=0.01, dx=0.02)
+            values.append(float(loss.numpy()[0]))
+        self.assertGreater(values[0], 0.0)
+        self.assertAlmostEqual(values[1], values[0], delta=0.03 * values[0])
+
+    def test_probes_far_outside_take_the_exact_query(self):
+        data = _hinge_data(60.0)
+        centers = self.CENTERS + [[1.0, 0.9, 0.0]]          # 0.8 above the tube, far beyond reach
+        radii = self.RADII + [[0.05, 0.05, 0.05]]
+        arrays = self._arrays(centers, radii)
+        exact, grid = self._field(data, False), self._field(data, True)
+        _, pe = self._distances(exact, arrays, 4)
+        _, pg = self._distances(grid, arrays, 4)
+        self.assertGreater(int(grid._fail_count.numpy()[0]), 0)
+        far = pe.reshape(4, -1, data.num_poses + 1, 4)[3]
+        np.testing.assert_allclose(pg.reshape(4, -1, data.num_poses + 1, 4)[3], far, atol=1.0e-6)
+
+    def test_grid_is_kept_on_disk_and_loaded_by_the_next_fit(self):
+        import tempfile
+        data = _hinge_data(60.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            first = bm.PosedSkinGrid(bm.BoneMotionRig(data, DEVICE), 0.02, 0.06, cache_dir=tmp)
+            second = bm.PosedSkinGrid(bm.BoneMotionRig(data, DEVICE), 0.02, 0.06, cache_dir=tmp)
+            other = bm.PosedSkinGrid(bm.BoneMotionRig(data, DEVICE), 0.025, 0.06, cache_dir=tmp)
+            self.assertFalse(first.loaded_from_disk)
+            self.assertTrue(second.loaded_from_disk)
+            self.assertFalse(other.loaded_from_disk)            # other voxel = other file
+            np.testing.assert_array_equal(second.index.numpy(), first.index.numpy())
+            v1, v2 = first.values.numpy(), second.values.numpy()
+            np.testing.assert_allclose(v2, v1, atol=1.0e-3 * float(np.abs(v1).max()))
+
+    def test_fit_box_limits_the_bricks_to_the_skin_around_it(self):
+        data = _hinge_data(60.0)
+        rig = bm.BoneMotionRig(data, DEVICE)
+        full = bm.PosedSkinGrid(rig, 0.02, 0.06)
+        box = bm.PosedSkinGrid(rig, 0.02, 0.06, roi=([1.4, -0.2, -0.2], [1.9, 0.2, 0.2]))
+        self.assertLess(box.num_bricks, 0.7 * full.num_bricks)
+        arrays = self._arrays([[1.65, 0.0, 0.0]], [[0.2, 0.08, 0.08]])
+        exact = self._distances(self._field(data, False), arrays, 1)[0]
+        boxed = self._field(data, True, grid_roi=([1.4, -0.2, -0.2], [1.9, 0.2, 0.2]))
+        sd = self._distances(boxed, arrays, 1)[0]
+        self.assertEqual(int(boxed._fail_count.numpy()[0]), 0)      # all inside the box's bricks
+        # Near the skin equal up to interpolation; deep inside (kinks of the
+        # distance field on the medial axis, no penalty there) only the sign.
+        near = np.abs(exact) < 2.0 * boxed.visible_band
+        self.assertGreaterEqual(int(near.sum()), 4)
+        np.testing.assert_allclose(sd[near], exact[near], atol=0.25 * boxed.grid_voxel)
+        np.testing.assert_array_equal(np.sign(sd[~near]), np.sign(exact[~near]))
 
 
 class JointSplitTest(unittest.TestCase):

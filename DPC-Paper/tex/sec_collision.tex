@@ -1,0 +1,42 @@
+\section{Use Case: Collision Detection}
+\label{sec:collision}
+
+A \dpc gives a collision solver distance, sign and gradient in closed form for every primitive, without a hierarchy that has to be refitted when the character moves. A certified solver additionally needs distances that are never too large.
+
+\paragraph{Conservative distance.} Because $\beta$ is homogeneous of degree one, $\nabla\beta$ is constant along each ray from the center, so $\nabla\beta(\vect{q})$ is parallel to the outward normal at the radial point, and Euler's theorem $\nabla\beta(\vect{q}) \cdot \vect{q} = \beta(\vect{q})$ turns \cref{eq:sq-distance} into
+\begin{equation}
+    d(\vect{q}) = \vect{n} \cdot (\vect{q} - \vect{q}_{\text{rad}}), \qquad \vect{n} = \nabla\beta / \lVert\nabla\beta\rVert,
+    \label{eq:tangent}
+\end{equation}
+the signed distance from $\vect{q}$ to the tangent plane at the radial point.
+
+\begin{proposition}[Conservative distance]
+\label{prop:bound}
+Let $\Omega_i$ be a convex superquadric ($\varepsilon_1, \varepsilon_2 \leq 2$; at $\varepsilon = 2$, where $\beta$ is not differentiable on the coordinate planes, read $\nabla\beta$ as any subgradient) with exact signed distance $\phi_i$. For every point $\vect{q}$ other than the center,
+\begin{equation*}
+    \begin{aligned}
+    0 &\leq d \leq \phi_i \leq d_{\text{rad}} && \text{if } \vect{q} \notin \Omega_i, \\
+    d_{\text{rad}} &\leq d \leq \phi_i \leq 0 && \text{if } \vect{q} \in \Omega_i .
+    \end{aligned}
+\end{equation*}
+\end{proposition}
+
+\emph{Proof.} Let $\Pi$ be the tangent plane at $\vect{q}_{\text{rad}}$. Since $\Omega_i$ is convex, $\Pi$ is a supporting plane: $\vect{n}\cdot(\vect{x} - \vect{q}_{\text{rad}}) \leq 0$ for all $\vect{x} \in \Omega_i$. (i) If $\vect{q}$ lies outside and $\vect{p}^\ast$ is its closest point on $\Omega_i$, then $\phi_i = \lVert\vect{q} - \vect{p}^\ast\rVert \geq \vect{n}\cdot(\vect{q} - \vect{p}^\ast) \geq \vect{n}\cdot(\vect{q} - \vect{q}_{\text{rad}}) = d$ by Cauchy--Schwarz and the supporting property. (ii) If $\vect{q}$ lies inside, its foot point $\vect{q} - d\,\vect{n}$ on $\Pi$ is not interior to $\Omega_i$, so the segment to it, of length $|d|$, meets the boundary: $|\phi_i| \leq |d|$, i.e.\ $d \leq \phi_i$. (iii) In both cases $\vect{q}_{\text{rad}}$ lies on the surface, so $|\phi_i| \leq \lVert\vect{q} - \vect{q}_{\text{rad}}\rVert = |d_{\text{rad}}|$, and $|d| = |\vect{n}\cdot(\vect{q} - \vect{q}_{\text{rad}})| \leq \lVert\vect{q} - \vect{q}_{\text{rad}}\rVert$. The signs follow from $\beta \gtrless 1$. \hfill$\square$
+
+The argument only uses convexity and a gauge function \cite{rockafellar1970convex,schneider2014convex}. Outside its primitive, $d$ never reports a contact too late; inside, it never underestimates the penetration depth into that primitive. For the union, $\psi = \min_i \phi_i$ has the sign of the SDF of the union and equals it outside \cite{hart1996sphere}. A minimum of lower bounds is a lower bound, so $\bphi \leq \psi$, and since $\psi$ is 1-Lipschitz, for any two points
+\begin{equation}
+    \psi(\vect{x}) \geq \bphi(\vect{p}) - \lVert \vect{x} - \vect{p} \rVert .
+    \label{eq:lipschitz}
+\end{equation}
+Continuous collision methods that exclude contacts with such bounds can thus use a \dpc with one evaluation of $\bphi$ per test. At points at known distances of 0.5--64\,mm from the surface, the largest violation of $d \leq \phi_i$ was $8 \cdot 10^{-17}$\,m in double and $3 \cdot 10^{-8}$\,m in single precision, so a solver should subtract a small margin. At 4\,mm from the surface, the estimate is within 0.6\,\% of the exact distance in the median.
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=\textwidth]{fig/cloth_dress}
+    \caption{A simulated dress (8\,138 triangles) on an animated SMPL-X body represented by 187 superquadrics, three frames of the animation. The skinned body is hidden: the dress rests on the composition alone. Mirror twins share a color.}
+    \label{fig:cloth}
+\end{figure*}
+
+\paragraph{Certified cloth simulation.} We integrated unions of superquadrics into a GPU cloth simulator with certified continuous triangle--SDF collision detection (concurrent work, anonymized), which needs a field value and a Lipschitz-type lower bound; \cref{prop:bound,eq:lipschitz} provide both. Each primitive moves \emph{rigidly} with its bones; the joint functions, which also change a primitive's shape within a time step, are not covered by the certificate. \Cref{fig:cloth} shows a dress on an animated body. For measurements, we draped a $1.4 \times 1.4$\,m cloth with 19\,602 triangles over an SMPL-X body approximated by 122 superquadrics on 21 bones, at rest and animated, with 10 substeps per frame (Supplement E). The cloth never penetrated the composition. With a broad phase of swept spheres, collision handling took 2.67--2.99\,ms per frame, as fast as a 5\,mm grid SDF baked from the same union (2.72\,ms), which needs 53\,MB and cannot follow the skeleton, against about 5\,kB for the composition. With fast, thin superquadric bodies (a blade at 40\,rad/s, a box at 20\,m/s), the certified detection also stayed free of penetration where uncertified methods \cite{macklin2020local,pelletier2025real,kim2026adaptive} let the cloth pass.
+
+\paragraph{Cost in motion.} Against a skinned and decimated mesh, the natural alternative for an animated body, \dpc trades accuracy for speed. On the SMPL-X bodies, a mesh of 2\,000 triangles with skin weights takes 59\,KiB at an error of 1.6\,mm, whereas \dpc with 128 primitives takes 5.7\,KiB rigidly at 6.9\,mm and 1.1\,MiB with neural joint functions at 3.6\,mm (errors of the conservative estimate, which underestimates distances away from the surface by design). For 100\,000 distance queries per frame, however, the skinned mesh needs 1.05\,ms for skinning, refitting its hierarchy and closest-point queries, whereas \dpc needs 0.33\,ms rigidly and about 0.6\,ms with joint functions (Supplement E).

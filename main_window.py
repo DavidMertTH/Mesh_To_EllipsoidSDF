@@ -86,6 +86,7 @@ import detail_zone_stage
 from pose_correctives import PoseCorrectiveLibrary, PoseCorrectiveWorker
 from native_morph import NativeMorphDriver
 from native_morph_io import default_morph_fit_path, load_native_morph_fit, save_native_morph_fit
+import figure_export
 import primitive_set_io
 from morph_curve_panel import MorphCurvePanel
 from morph_error import SurfaceErrorMeter
@@ -96,6 +97,11 @@ from direct_morph_fit import DirectFitSettings, DirectFunctionWorker
 from rig_world_transform import RigWorldTransform
 from run_tracker import RunTrackerPanel
 from dashboard import DashboardPanel
+from workspace_ui import (
+    AnalysisDrawer, CollapsibleSection, FileDragChip, LiveFitStatus, PresetControl,
+    SegmentedControl, StepBar, card_frame, muted_label, primary_button_style,
+    secondary_button_style, section_label, stop_button_style, style_cards, workspace_colors,
+)
 from mesh_settings import MeshSettingsPanel, rotate_mesh, rotation_matrix
 from joint_dof import joint_rotation_frames
 from rig_panel import RigModePanel, try_load_rigged
@@ -541,34 +547,6 @@ class SdfWorker(QtCore.QThread):
             self.failed.emit(str(e))
 
 
-class _DockDragStrip(QtWidgets.QWidget):
-    """Minimal dock handle without repeating the panel title above its content."""
-
-    def __init__(self, parent: QtWidgets.QWidget | None = None):
-        super().__init__(parent)
-        self.setObjectName("WorkspaceDockDragStrip")
-        self.setFixedHeight(5)
-        self.setSizePolicy(
-            QtWidgets.QSizePolicy.Expanding,
-            QtWidgets.QSizePolicy.Fixed,
-        )
-        self.setCursor(QtCore.Qt.OpenHandCursor)
-
-    # Unhandled mouse events must reach QDockWidget so this remains a working
-    # drag / double-click handle even though it has no caption of its own.
-    def mousePressEvent(self, event) -> None:
-        event.ignore()
-
-    def mouseMoveEvent(self, event) -> None:
-        event.ignore()
-
-    def mouseReleaseEvent(self, event) -> None:
-        event.ignore()
-
-    def mouseDoubleClickEvent(self, event) -> None:
-        event.ignore()
-
-
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self, mesh_dir: Path | str | None = None, progress=None):
         super().__init__()
@@ -922,71 +900,150 @@ class MainWindow(QtWidgets.QMainWindow):
         # timers and restored settings must exist before loading the default.
         self._load_default_mesh()
 
+    # ── workflow workspace: top bar, step pages, analysis drawer ──────────
+    #
+    # The window follows the fitting workflow instead of free docks:
+    #   top bar   — mesh selector, the steps (Mesh → Fit → Motion → Export),
+    #               live fit status, Stop and the one primary action of the step
+    #   centre    — the 3-D view (with the animation timeline for rigs) and an
+    #               inspector beside it that shows the current step's page;
+    #               every page keeps expert knobs in a collapsed "Advanced" part
+    #   bottom    — the analysis drawer (progress graphs, SDF slice, runs,
+    #               morph curves, pose error), folded to its tab row by default
+    # Motion and Export only appear for rigged models (both need a rig).
+
+    _WORKSPACE_KEY = "workspace/v2"
+    _INSPECTOR_WIDTH = 340
+    _STEPS = (
+        ("mesh", "Mesh", "Load a mesh, a rigged model or an SMPL-X body; its SDF is computed"),
+        ("fit", "Fit", "Fit the primitives to the mesh (the base pose for rigs)"),
+        ("motion", "Motion", "Make the primitives follow the joints (rigged models)"),
+        ("export", "Export", "Save the primitive set for Unity and the Blender add-on"),
+    )
+    # Optimizer steps of the base-fit quality presets (all ≥ 3000 steps).
+    _QUALITY_PRESETS = (
+        ("Fast", 3000, "3000 optimizer steps: a quick look"),
+        ("Balanced", 5000, "5000 optimizer steps"),
+        ("Best", 8000, "8000 optimizer steps: slowest, lowest error"),
+    )
+
     def _build_layout(self):
-        """Build a Unity-style workspace from independently dockable panels."""
+        """Build the workflow workspace (see the comment above)."""
         self._build_option_widgets()
-        mesh_panel = self._build_mesh_tab()
-        self._options_panel = self._build_options_column()
         self._morph_curves = MorphCurvePanel()
         self._morph_error = MorphErrorPanel()
         self._smplx_panel = SmplxPanel()
         self._smplx_panel.rigReady.connect(self._load_smplx_rig)
         self._smplx_panel.previewReady.connect(self._preview_smplx_body)
 
-        self.setDockOptions(
-            QtWidgets.QMainWindow.AnimatedDocks
-            | QtWidgets.QMainWindow.AllowNestedDocks
-            | QtWidgets.QMainWindow.AllowTabbedDocks
-            # Qt otherwise only reorders a visible dock tab inside its current
-            # tab bar.  This also lets an individual tab leave that group and
-            # be dropped onto another group, e.g. Mesh beside Runs.
-            | QtWidgets.QMainWindow.GroupedDragging
-        )
-        self.setTabPosition(
-            QtCore.Qt.AllDockWidgetAreas, QtWidgets.QTabWidget.North)
+        # Widgets that belong to no visible page (the rig panel's frame and its
+        # per-step fit buttons, which the top bar drives) live in a holder that
+        # is never shown, so a stray setVisible(True) cannot pop them up.
+        self._hidden_holder = QtWidgets.QWidget(self)
+        self._hidden_holder.hide()
+        self._rig_panel.setParent(self._hidden_holder)
+        self._btn_open_dir.setParent(self._hidden_holder)
+        self._btn_fit.setParent(self._hidden_holder)
+        self._btn_stop.setParent(self._hidden_holder)
 
-        # A zero-sized centre lets every visible workspace panel participate in
-        # Qt's dock layout, including the 3-D scene.  There is no permanently
-        # fixed panel: any dock can become a tab, a split, or a floating window.
         centre = QtWidgets.QWidget(self)
-        centre.setObjectName("WorkspaceDockCentre")
-        centre.setFixedSize(0, 0)
+        centre.setObjectName("WorkspaceCentre")
+        outer = QtWidgets.QVBoxLayout(centre)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        outer.addWidget(MainWindow._build_top_bar(self))
+
+        self._inspector = QtWidgets.QStackedWidget()
+        self._inspector.setMinimumWidth(280)
+        self._step_pages = {}
+        for key, builder in (("mesh", MainWindow._build_mesh_page),
+                             ("fit", MainWindow._build_fit_page),
+                             ("motion", MainWindow._build_motion_page),
+                             ("export", MainWindow._build_export_page)):
+            scroll = QtWidgets.QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+            scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+            scroll.setWidget(builder(self))
+            self._step_pages[key] = scroll
+            self._inspector.addWidget(scroll)
+
+        viewport = QtWidgets.QWidget()
+        viewport_layout = QtWidgets.QVBoxLayout(viewport)
+        viewport_layout.setContentsMargins(0, 0, 0, 0)
+        viewport_layout.setSpacing(0)
+        viewport_layout.addWidget(self._viewer.widget, 1)
+        viewport_layout.addWidget(self._rig_panel.transport_bar)
+        self._rig_panel.transport_bar.setVisible(False)
+
+        self._upper_split = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
+        self._upper_split.setObjectName("WorkspaceUpperSplit")
+        self._upper_split.addWidget(viewport)
+        self._upper_split.addWidget(self._inspector)
+        self._upper_split.setStretchFactor(0, 1)
+        self._upper_split.setStretchFactor(1, 0)
+        self._upper_split.setCollapsible(0, False)
+        self._upper_split.setCollapsible(1, False)
+
+        self._analysis = AnalysisDrawer("Analysis")
+        self._analysis.add_page("dashboard", self._dashboard, "Progress")
+        self._analysis.add_page("slice", self._mesh_sdf_panel, "SDF slice")
+        self._analysis.add_page("runs", self._run_tracker, "Runs")
+        self._analysis.add_page("morph_curves", self._morph_curves, "Morph curves")
+        self._analysis.add_page("pose_error", self._morph_error, "Pose error")
+
+        self._main_split = QtWidgets.QSplitter(QtCore.Qt.Vertical)
+        self._main_split.setObjectName("WorkspaceMainSplit")
+        self._main_split.addWidget(self._upper_split)
+        self._main_split.addWidget(self._analysis)
+        self._main_split.setStretchFactor(0, 1)
+        self._main_split.setStretchFactor(1, 0)
+        self._main_split.setCollapsible(0, False)
+        self._main_split.setCollapsible(1, False)
+        outer.addWidget(self._main_split, 1)
         self.setCentralWidget(centre)
 
-        self._dock_widgets = {
-            "scene": self._make_workspace_dock(
-                "Scene", "DockScene", self._viewer.widget),
-            "sdf": self._make_workspace_dock(
-                "Slice", "DockSdfSlice", self._mesh_sdf_panel),
-            "mesh": self._make_workspace_dock(
-                "Mesh", "DockMesh", mesh_panel),
-            "dashboard": self._make_workspace_dock(
-                "Dashboard", "DockDashboard", self._dashboard),
-            "runs": self._make_workspace_dock(
-                "Runs", "DockRuns", self._run_tracker),
-            "morph_curves": self._make_workspace_dock(
-                "Morph Curves", "DockMorphCurves", self._morph_curves),
-            "pose_error": self._make_workspace_dock(
-                "Pose Error", "DockPoseError", self._morph_error),
-            "options": self._make_workspace_dock(
-                "Options", "DockOptions", self._options_panel),
-            "smplx": self._make_workspace_dock(
-                "SMPL-X", "DockSmplx", self._smplx_panel),
-        }
-        self._layout_settings = QtCore.QSettings(
-            "EllipSDF", "MeshToEllipsoidSDF")
-        self._arrange_default_workspace()
-        self._default_workspace_resize_pending = (
-            not self._restore_workspace_layout())
-        # A layout saved before the SMPL-X tab existed does not know its dock:
-        # place it as a tab beside Mesh instead of leaving it on its own.
-        if (not self._default_workspace_resize_pending
-                and not self._saved_layout_has_dock("DockSmplx")):
-            self.tabifyDockWidget(
-                self._dock_widgets["mesh"], self._dock_widgets["smplx"])
-        self._schedule_workspace_dock_tab_style()
-        # File: save/open a primitive set (primitives + joint curves) of the rig.
+        self._layout_settings = QtCore.QSettings("EllipSDF", "MeshToEllipsoidSDF")
+        self._analysis_height = 320
+        self._workspace_sized = False
+        self._analysis.openChanged.connect(
+            lambda open_: MainWindow._on_analysis_open_changed(self, open_))
+        self._dashboard.statusChanged.connect(
+            lambda text, frac: self._live_status.set_status(
+                text, None if frac < 0 else frac))
+
+        # Primary action and done marks follow the buttons they stand for.
+        self._workflow_refresh_timer = QtCore.QTimer(self)
+        self._workflow_refresh_timer.setSingleShot(True)
+        self._workflow_refresh_timer.setInterval(0)
+        self._workflow_refresh_timer.timeout.connect(
+            lambda: MainWindow._refresh_workflow_state(self))
+        # While work runs, look again now and then (one pending poll at most).
+        self._workflow_poll_timer = QtCore.QTimer(self)
+        self._workflow_poll_timer.setSingleShot(True)
+        self._workflow_poll_timer.setInterval(400)
+        self._workflow_poll_timer.timeout.connect(self._schedule_workflow_refresh)
+        panel = self._rig_panel
+        for button in (self._btn_fit, self._btn_stop, panel._btn_fit_base,
+                       panel._btn_fit_morphs, panel._btn_save_set,
+                       panel._btn_workflow):
+            button.installEventFilter(self)
+        panel._cmb_morph_method.currentIndexChanged.connect(
+            self._schedule_workflow_refresh)
+        self._cmb_fit_scope.currentIndexChanged.connect(
+            self._schedule_workflow_refresh)
+
+        MainWindow._set_rig_ui(self, False)
+        MainWindow._restore_workspace_state(self)
+        self._style_workspace()
+
+        # File: meshes and primitive sets (primitives + joint curves).
         self._file_menu = self.menuBar().addMenu("File")
+        act_open_mesh = self._file_menu.addAction(
+            "Open mesh…", lambda: MainWindow._on_open_mesh_file(self))
+        act_open_mesh.setShortcut(QtGui.QKeySequence("Ctrl+Shift+O"))
+        self._file_menu.addAction("Show mesh folder", self._open_mesh_dir)
+        self._file_menu.addSeparator()
         act_open_set = self._file_menu.addAction(
             "Open primitive set…", lambda: MainWindow._on_open_primitive_set(self))
         act_open_set.setShortcut(QtGui.QKeySequence.Open)
@@ -994,247 +1051,694 @@ class MainWindow(QtWidgets.QMainWindow):
             "Save primitive set…", lambda: MainWindow._on_save_primitive_set(self))
         act_save_set.setShortcut(QtGui.QKeySequence.Save)
         # 'Settings' is a clickable menu-bar entry (not a submenu) that opens a
-        # small dialog with the detailed fitting knobs + theme colours.
+        # dialog with every detailed fitting knob + theme colours.
         self._settings_action = self.menuBar().addAction(
             "Settings", self._open_settings_dialog)
-        # Keep workspace visibility controls directly beside Settings so a
-        # completely closed panel is always easy to recover.
-        self._build_view_menu()
         self._scan_mesh_dir()
 
-    def _make_workspace_dock(
-            self, title: str, object_name: str,
-            widget: QtWidgets.QWidget) -> QtWidgets.QDockWidget:
-        dock = QtWidgets.QDockWidget(title, self)
-        # saveState/restoreState require a unique, stable object name.
-        dock.setObjectName(object_name)
-        dock.setAllowedAreas(QtCore.Qt.AllDockWidgetAreas)
-        dock.setFeatures(
-            QtWidgets.QDockWidget.DockWidgetClosable
-            | QtWidgets.QDockWidget.DockWidgetMovable
-            | QtWidgets.QDockWidget.DockWidgetFloatable
-        )
-        dock.setWidget(widget)
-        dock.setMinimumSize(140, 100)
-        drag_strip = _DockDragStrip(dock)
-        dock._workspace_drag_strip = drag_strip
-        dock.setTitleBarWidget(drag_strip)
-        dock.topLevelChanged.connect(
-            lambda floating, d=dock: self._sync_workspace_dock_title_bar(
-                d, floating))
-        dock.dockLocationChanged.connect(
-            lambda _area: self._schedule_workspace_dock_tab_style())
-        dock.visibilityChanged.connect(
-            lambda _visible: self._schedule_workspace_dock_tab_style())
-        return dock
+    # ── top bar ──────────────────────────────────────────────────────────
 
-    def _sync_workspace_dock_title_bar(
-            self, dock: QtWidgets.QDockWidget, floating: bool) -> None:
-        """Keep close controls visible without duplicating tab captions.
+    def _build_top_bar(self) -> QtWidgets.QWidget:
+        bar = QtWidgets.QFrame()
+        bar.setObjectName("WorkspaceTopBar")
+        self._top_bar = bar
+        row = QtWidgets.QHBoxLayout(bar)
+        row.setContentsMargins(8, 6, 8, 6)
+        row.setSpacing(6)
 
-        A lone or floating dock uses Qt's native title bar (including its close
-        button).  In a tab group the tab itself carries the close button, so a
-        slim drag strip avoids repeating the active panel title above it.
+        self._mesh_combo.setMinimumWidth(180)
+        self._mesh_combo.setSizePolicy(
+            QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Fixed)
+        self._mesh_combo.setToolTip(
+            "Meshes in the meshes/ folder (and files opened this session).\n"
+            "Drop a mesh file onto the 3-D view to open it.")
+        row.addWidget(self._mesh_combo)
+        self._btn_refresh.setText("↻")
+        self._btn_refresh.setFixedWidth(30)
+        row.addWidget(self._btn_refresh)
+        self._btn_open_mesh = QtWidgets.QPushButton("Open…")
+        self._btn_open_mesh.setToolTip("Open a mesh file (Ctrl+Shift+O)")
+        self._btn_open_mesh.clicked.connect(lambda: MainWindow._on_open_mesh_file(self))
+        row.addWidget(self._btn_open_mesh)
+        row.addSpacing(14)
+
+        self._step_bar = StepBar(self._STEPS)
+        self._step_bar.stepSelected.connect(
+            lambda key: MainWindow._show_step(self, key))
+        row.addWidget(self._step_bar)
+        row.addStretch(1)
+
+        self._live_status = LiveFitStatus()
+        row.addWidget(self._live_status)
+        self._btn_stop_top = QtWidgets.QPushButton("■ Stop")
+        self._btn_stop_top.setToolTip("Stop the running fit")
+        self._btn_stop_top.clicked.connect(lambda: self._on_stop_clicked())
+        self._btn_stop_top.setVisible(False)
+        row.addWidget(self._btn_stop_top)
+        self._btn_fit_all = QtWidgets.QPushButton("▶▶ Fit all")
+        self._btn_fit_all.setMinimumWidth(110)
+        self._btn_fit_all.clicked.connect(lambda: MainWindow._on_fit_all(self))
+        self._btn_fit_all.setVisible(False)
+        row.addWidget(self._btn_fit_all)
+        self._btn_step_action = QtWidgets.QPushButton("▶ Fit")
+        self._btn_step_action.setMinimumWidth(170)
+        self._btn_step_action.clicked.connect(lambda: MainWindow._on_primary_action(self))
+        row.addWidget(self._btn_step_action)
+        return bar
+
+    # ── step pages ───────────────────────────────────────────────────────
+
+    @staticmethod
+    def _new_page() -> tuple[QtWidgets.QWidget, QtWidgets.QVBoxLayout]:
+        page = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(page)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(8)
+        return page, layout
+
+    def _build_mesh_page(self) -> QtWidgets.QWidget:
+        page, v = MainWindow._new_page()
+        v.addWidget(section_label("Source"))
+        self._seg_mesh_source = SegmentedControl(
+            [("File", "file", "A mesh or rigged model from a file"),
+             ("SMPL-X body", "smplx", "Build a rigged SMPL-X body from shape sliders")])
+        self._seg_mesh_source.setCurrentIndex(0)
+        self._seg_mesh_source.currentIndexChanged.connect(
+            lambda _i: MainWindow._on_mesh_source_changed(self))
+        v.addWidget(self._seg_mesh_source)
+
+        card, card_layout = card_frame()
+        self._lbl_model_info = QtWidgets.QLabel("No mesh loaded")
+        self._lbl_model_info.setWordWrap(True)
+        card_layout.addWidget(self._lbl_model_info)
+        self._model_card = card
+        v.addWidget(card)
+        self._lbl_mesh_hint = muted_label(
+            "Pick a mesh in the top bar, open a file, or drop one onto the 3-D view. "
+            "Rigged FBX files unlock the Motion and Export steps.")
+        v.addWidget(self._lbl_mesh_hint)
+        self._smplx_panel.setVisible(False)
+        v.addWidget(self._smplx_panel)
+
+        v.addWidget(section_label("SDF resolution"))
+        n = self._mesh_sdf_panel.spin_n
+        sizes = (64, 128, 192) if self._cpu_only else (256, 512, 640)
+        self._lbl_sdf_hint = muted_label("")
+        self._preset_sdf = PresetControl(
+            n,
+            [("Coarse", sizes[0], f"{sizes[0]}³ grid: fast, loses thin parts"),
+             ("Normal", sizes[1], f"{sizes[1]}³ grid"),
+             ("Fine", sizes[2], f"{sizes[2]}³ grid: slower, more GPU memory")],
+            hint=self._lbl_sdf_hint,
+            describe=lambda value, name: f"{value}³ grid · changing it recomputes the SDF")
+        self._preset_sdf.currentIndexChanged.connect(
+            lambda _i: self._on_compute_all())
+        v.addWidget(self._preset_sdf)
+        v.addWidget(self._lbl_sdf_hint)
+
+        advanced = CollapsibleSection("Advanced: SDF and mesh")
+        grid = self._mesh_sdf_panel.grid_controls
+        advanced.add_widget(grid)
+        margin_row = QtWidgets.QWidget()
+        margin_form = QtWidgets.QFormLayout(margin_row)
+        margin_form.setContentsMargins(0, 0, 0, 0)
+        margin_box = QtWidgets.QHBoxLayout()
+        margin_box.addWidget(self._slider_margin)
+        margin_box.addWidget(self._lbl_margin)
+        margin_form.addRow("SDF margin:", margin_box)
+        advanced.add_widget(margin_row)
+        advanced.add_widget(self._mesh_settings)
+        v.addWidget(advanced)
+        v.addStretch(1)
+        return page
+
+    def _build_fit_page(self) -> QtWidgets.QWidget:
+        page, v = MainWindow._new_page()
+        v.addWidget(section_label("Primitives"))
+        form = QtWidgets.QFormLayout()
+        form.setLabelAlignment(QtCore.Qt.AlignLeft)
+        # Shape selector — picks which primitive is fitted; its own options
+        # are mounted in the Advanced part below.
+        self._combo_shape = QtWidgets.QComboBox()
+        for shape in self._shapes:
+            self._combo_shape.addItem(shape.display_name, shape.id)
+            if not shape.available:
+                item = self._combo_shape.model().item(self._combo_shape.count() - 1)
+                item.setEnabled(False)            # greyed-out placeholder
+                self._combo_shape.setItemData(
+                    self._combo_shape.count() - 1,
+                    f"{shape.display_name} — coming soon", QtCore.Qt.ToolTipRole)
+        self._combo_shape.setToolTip("Primitive type to fit to the mesh SDF")
+        self._select_shape_in_combo(self._shape)
+        self._combo_shape.currentIndexChanged.connect(self._on_shape_changed)
+        form.addRow("Type:", self._combo_shape)
+        count_row = QtWidgets.QHBoxLayout()
+        count_row.addWidget(self._spin_num_ellipsoids, 1)
+        count_row.addWidget(QtWidgets.QLabel("up to"))
+        count_row.addWidget(self._spin_max_ellipsoids, 1)
+        self._lbl_count_row = QtWidgets.QLabel("Count:")
+        form.addRow(self._lbl_count_row, count_row)
+        v.addLayout(form)
+        v.addWidget(muted_label(
+            "The fit starts with the first number and may grow up to the second."))
+
+        v.addWidget(section_label("Quality"))
+        self._lbl_quality_hint = muted_label("")
+        self._preset_quality = PresetControl(
+            self._spin_max_steps, self._QUALITY_PRESETS,
+            hint=self._lbl_quality_hint,
+            describe=lambda value, name: (
+                f"{value} optimizer steps" if name != "Custom"
+                else f"Custom: {value} optimizer steps (Advanced)"))
+        v.addWidget(self._preset_quality)
+        v.addWidget(self._lbl_quality_hint)
+
+        v.addWidget(section_label("Options"))
+        v.addWidget(self._chk_symmetry)
+        # Rig-only fit options (bone awareness); shown with a rigged model.
+        self._grp_rig = QtWidgets.QWidget()
+        rig_box = QtWidgets.QVBoxLayout(self._grp_rig)
+        rig_box.setContentsMargins(0, 0, 0, 0)
+        rig_box.addWidget(self._chk_bone_aware)
+        v.addWidget(self._grp_rig)
+        self._chk_detail_zones = QtWidgets.QCheckBox("Detail zones (fingers, toes)")
+        self._chk_detail_zones.setChecked(bool(self._settings.get("detail_zones", True)))
+        self._chk_detail_zones.setToolTip(
+            "Fit regions thinner than the SDF grid can resolve (fingers, toes) in their\n"
+            "own finer grid, in parallel with the main fit. Settings → Local fit →\n"
+            "Detail zones holds the thresholds.")
+        self._chk_detail_zones.toggled.connect(
+            lambda on: MainWindow._on_detail_zones_toggled(self, on))
+        v.addWidget(self._chk_detail_zones)
+        self._lbl_ell_count.setStyleSheet("color: gray;")
+        v.addWidget(self._lbl_ell_count)
+
+        advanced = CollapsibleSection("Advanced fit settings")
+        adv = QtWidgets.QWidget()
+        adv_form = QtWidgets.QFormLayout(adv)
+        adv_form.setContentsMargins(0, 0, 0, 0)
+        adv_form.setLabelAlignment(QtCore.Qt.AlignLeft)
+        adv_form.addRow("Steps:", self._spin_max_steps)
+        adv_form.addRow(self._chk_region_budget)
+        self._fit_scope_row = QtWidgets.QWidget()
+        scope_row = QtWidgets.QHBoxLayout(self._fit_scope_row)
+        scope_row.setContentsMargins(0, 0, 0, 0)
+        scope_row.addWidget(QtWidgets.QLabel("Fit scope:"))
+        scope_row.addWidget(self._cmb_fit_scope, 1)
+        adv_form.addRow(self._fit_scope_row)
+        adv_form.addRow("Learning rate start:", self._spin_lr_init)
+        adv_form.addRow("Learning rate end:", self._spin_lr_final)
+        adv_form.addRow("Decay k:", self._spin_lr_decay)
+        advanced.add_widget(adv)
+        # Shape-specific options — mounted/swapped by the shape selector.
+        self._shape_options_container = QtWidgets.QWidget()
+        self._shape_options_layout = QtWidgets.QVBoxLayout(self._shape_options_container)
+        self._shape_options_layout.setContentsMargins(0, 0, 0, 0)
+        self._shape_options_layout.setSpacing(8)
+        advanced.add_widget(self._shape_options_container)
+        self._mount_shape_options(self._shape)
+        v.addWidget(advanced)
+        v.addStretch(1)
+        self._update_primitive_labels()
+        return page
+
+    def _build_motion_page(self) -> QtWidgets.QWidget:
+        page, v = MainWindow._new_page()
+        v.addWidget(section_label("Joint functions"))
+        v.addWidget(muted_label(
+            "Each primitive gets a small function of its nearby joint rotations, "
+            "fitted on random poses inside the joint limits."))
+        v.addWidget(self._rig_panel.motion_section)
+        advanced = CollapsibleSection("Advanced: method, poses, morph keys")
+        advanced.add_widget(self._rig_panel.motion_advanced)
+        v.addWidget(advanced)
+        v.addStretch(1)
+        return page
+
+    def _build_export_page(self) -> QtWidgets.QWidget:
+        page, v = MainWindow._new_page()
+        v.addWidget(section_label("Primitive set"))
+        card, card_layout = card_frame()
+        self._lbl_export_info = QtWidgets.QLabel("")
+        self._lbl_export_info.setWordWrap(True)
+        card_layout.addWidget(self._lbl_export_info)
+        v.addWidget(card)
+        panel = self._rig_panel
+
+        # One file per tool: the character, its motion and the primitives.
+        self._figure_exports = {}
+        for target, title, hint, drop in (
+                ("unity", "Export for Unity",
+                 "Drag the .ellipsdf file into Unity's Project window: it becomes a prefab with the "
+                 "character, its motion and the primitives. Drag that into the scene and press Play. "
+                 "Dropped on your own character instead, it adds only the primitives.",
+                 "Drag into Unity"),
+                ("blender", "Export for Blender",
+                 "Drag the .ellipsdf file into Blender's 3D viewport (EllipSDF add-on 1.2): armature, "
+                 "mesh, motion and primitives in one go; press Space to play. With your own character "
+                 "selected, it adds only the primitives.",
+                 "Drag into Blender")):
+            v.addWidget(section_label(title.replace("Export for ", "")))
+            button = QtWidgets.QPushButton(f"{title}…")
+            button.setMinimumHeight(34)
+            button.clicked.connect(lambda _checked=False, t=target: MainWindow._on_export_figure(self, t))
+            v.addWidget(button)
+            v.addWidget(muted_label(hint))
+            chip = FileDragChip(f"{drop} — or double-click to show it in its folder")
+            v.addWidget(chip)
+            self._figure_exports[target] = (button, chip)
+        self._lbl_export_motion = muted_label("")
+        v.addWidget(self._lbl_export_motion)
+
+        v.addWidget(panel.export_section)
+        more = CollapsibleSection("More formats")
+        panel._btn_save_set.setText("Save primitive set (.json)…")
+        more.add_widget(panel._btn_save_set)
+        more.add_widget(panel._btn_export)
+        v.addWidget(more)
+        v.addStretch(1)
+        return page
+
+    def _figure_export_ready(self) -> bool:
+        return MainWindow._is_rig_ui(self) and MainWindow._primitive_set_source(self) is not None
+
+    def _on_export_figure(self, target: str) -> None:
+        """Write an ``.ellipsdf`` file: primitives, joint functions, character and motion."""
+        source = MainWindow._primitive_set_source(self)
+        if source is None:
+            self._status.showMessage("Fit the base pose first; then it can be exported.")
+            return
+        if MainWindow._is_fit_running(self):
+            self._status.showMessage("Wait until the running fit has finished, then export.")
+            return
+        rm, base, library = source
+        settings = self._layout_settings
+        key = f"export/{target}Dir"
+        folder = Path(str(settings.value(key, "") or "")) if settings.value(key, "") else None
+        if folder is None or not folder.is_dir():
+            folder = Path(__file__).parent / "exports"
+        stem = Path(str(self._current_mesh_name or rm.mesh_name or "figure")).stem or "figure"
+        name = "Unity" if target == "unity" else "Blender"
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, f"Export for {name}", str(folder / f"{stem}{figure_export.EXTENSION}"),
+            figure_export.FILE_FILTER)
+        if not path:
+            return
+        if Path(path).suffix.lower() != figure_export.EXTENSION:
+            path += figure_export.EXTENSION
+        track = self._rig_panel.animation_track
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        try:
+            curves = MainWindow._joint_function_for(self, library) if library is not None else None
+            out = figure_export.save_figure_bundle(
+                path, rm, base, base_pose=library.base_pose if library is not None else None,
+                curves=curves, track=track)
+        except (OSError, ValueError, np.linalg.LinAlgError) as exc:
+            self._status.showMessage(f"Export for {name} failed: {exc}")
+            return
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        settings.setValue(key, str(Path(out).parent))
+        self._figure_exports[target][1].set_file(out)
+        motion = track.name if track is not None else "bind pose (no motion)"
+        functions = "with joint functions" if curves is not None else "without joint functions"
+        self._status.showMessage(
+            f"Exported for {name}: {base.num_ellipsoids} primitives {functions}, motion '{motion}' → {out}")
+
+    # ── step switching, primary action, workflow state ───────────────────
+
+    def _show_step(self, key: str) -> None:
+        if not self._step_bar.is_step_visible(key):
+            key = "fit"
+        self._step_bar.set_current(key)
+        page = self._step_pages.get(key)
+        if page is not None:
+            self._inspector.setCurrentWidget(page)
+        MainWindow._refresh_workflow_state(self)
+
+    def _schedule_workflow_refresh(self, *_args) -> None:
+        timer = getattr(self, "_workflow_refresh_timer", None)
+        if timer is not None:
+            timer.start()
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 - Qt override
+        if event.type() == QtCore.QEvent.EnabledChange:
+            self._schedule_workflow_refresh()
+        return super().eventFilter(obj, event)
+
+    def _set_rig_ui(self, active: bool) -> None:
+        """Show or hide the rig-only parts of the workspace.
+
+        Rig mode adds the Motion and Export steps, the animation timeline under
+        the view and the bone-aware / fit-scope options of the Fit step.
         """
-        if floating or not self.tabifiedDockWidgets(dock):
-            dock.setTitleBarWidget(None)
-        else:
-            dock.setTitleBarWidget(dock._workspace_drag_strip)
-        self._schedule_workspace_dock_tab_style()
+        active = bool(active)
+        self._rig_ui_enabled = active
+        self._grp_rig.setVisible(active)
+        scope_row = getattr(self, "_fit_scope_row", None)
+        if scope_row is not None:
+            scope_row.setVisible(active)
+        if hasattr(self, "_step_bar"):
+            self._rig_panel.transport_bar.setVisible(active)
+            self._step_bar.set_step_visible("motion", active)
+            self._step_bar.set_step_visible("export", active)
+            if not active and self._step_bar.current() in ("motion", "export"):
+                MainWindow._show_step(self, "fit")
+            MainWindow._refresh_workflow_state(self)
 
-    def _schedule_workspace_dock_tab_style(self) -> None:
-        """Restyle Qt-created dock tabs after the layout has settled."""
-        QtCore.QTimer.singleShot(0, self._style_workspace_dock_tabs)
+    def _is_rig_ui(self) -> bool:
+        """Whether a rigged model is active in the workspace."""
+        return bool(getattr(self, "_rig_ui_enabled", False))
 
-    def _style_workspace_dock_tabs(self) -> None:
-        """Make the visible dock obvious through its selected tab."""
-        if not hasattr(self, "_dock_widgets"):
+    def _primary_target(self):
+        """The (hidden) button the top bar's primary action stands for."""
+        step = self._step_bar.current()
+        panel = self._rig_panel
+        rig = (MainWindow._is_rig_ui(self) and panel.is_active
+               and panel.rigged_mesh is not None)
+        if step == "fit":
+            if rig and self._cmb_fit_scope.currentData() != "bone":
+                return panel._btn_fit_base
+            return self._btn_fit
+        if step == "motion":
+            return panel._btn_fit_morphs
+        return None                 # export: the page's own two export buttons
+
+    def _primary_text(self, step: str) -> str:
+        panel = self._rig_panel
+        if step == "mesh":
+            return "Next: Fit  ›"
+        if step == "fit":
+            if MainWindow._primary_target(self) is panel._btn_fit_base:
+                return "▶ Fit base pose"
+            return self._btn_fit.text()
+        if step == "motion":
+            return ("▶ Fit joint functions" if panel.morph_method == "direct"
+                    else "▶ Fit morph poses")
+        return "Save primitive set…"
+
+    def _on_primary_action(self) -> None:
+        step = self._step_bar.current()
+        if step == "mesh":
+            MainWindow._show_step(self, "fit")
             return
-        if theme.is_dark_mode():
-            inactive_bg, hover_bg, active_bg = "#252830", "#303540", "#383e4b"
-            inactive_fg, active_fg = "#9da5b4", "#f3f5f8"
-            separator = "#3a3f4b"
-        else:
-            inactive_bg, hover_bg, active_bg = "#e3e6eb", "#edf0f4", "#ffffff"
-            inactive_fg, active_fg = "#5e6673", "#171a20"
-            separator = "#c3c8d0"
-        css = f"""
-            QTabBar {{
-                background: {inactive_bg};
-            }}
-            QTabBar::tab {{
-                min-width: 72px;
-                padding: 6px 14px 5px 14px;
-                color: {inactive_fg};
-                background: {inactive_bg};
-                border: 0;
-                border-right: 1px solid {separator};
-                border-bottom: 2px solid transparent;
-            }}
-            QTabBar::tab:hover:!selected {{
-                background: {hover_bg};
-            }}
-            QTabBar::tab:selected {{
-                color: {active_fg};
-                background: {active_bg};
-                border-bottom: 2px solid {theme.BLUE_HEX};
-                font-weight: 600;
-            }}
-        """
-        for tab_bar in self.findChildren(
-                QtWidgets.QTabBar,
-                options=QtCore.Qt.FindDirectChildrenOnly):
-            tab_bar.setDrawBase(False)
-            tab_bar.setExpanding(False)
-            tab_bar.setElideMode(QtCore.Qt.ElideRight)
-            tab_bar.setTabsClosable(True)
-            if not tab_bar.property("workspaceCloseConnected"):
-                tab_bar.tabCloseRequested.connect(
-                    lambda index, bar=tab_bar:
-                    self._close_workspace_dock_tab(bar, index))
-                tab_bar.setProperty("workspaceCloseConnected", True)
-            tab_bar.setStyleSheet(css)
+        target = MainWindow._primary_target(self)
+        if target is not None and target.isEnabled():
+            target.click()
 
-        strip_css = (
-            "#WorkspaceDockDragStrip {"
-            f"background: {separator}; border: 0;"
-            "}"
-        )
-        for dock in self._dock_widgets.values():
-            dock._workspace_drag_strip.setStyleSheet(strip_css)
-            # Tab groups are created and destroyed dynamically while dragging.
-            # Re-evaluate the title bar after every such layout change so a
-            # newly standalone dock immediately regains native close controls.
-            if dock.isFloating() or not self.tabifiedDockWidgets(dock):
-                dock.setTitleBarWidget(None)
-            else:
-                dock.setTitleBarWidget(dock._workspace_drag_strip)
+    def _fit_all_block(self) -> str | None:
+        """Why "Fit all" cannot start now (None: it can)."""
+        panel = self._rig_panel
+        if not (MainWindow._is_rig_ui(self) and panel.is_active and panel.rigged_mesh is not None):
+            return "Load a rigged model first."
+        if self._cmb_fit_scope.currentData() == "bone":
+            return "Fit all fits the whole object: set the fit scope to Full Object."
+        if MainWindow._is_work_running(self) or not panel._btn_workflow.isEnabled():
+            return "Wait until the running job has finished."
+        return None
 
-    def _close_workspace_dock_tab(
-            self, tab_bar: QtWidgets.QTabBar, index: int) -> None:
-        """Close the dock represented by one of Qt's generated dock tabs."""
-        if index < 0 or index >= tab_bar.count():
+    def _on_fit_all(self) -> None:
+        """The whole chain in one go: base pose, then motion; ends on the Export step."""
+        reason = MainWindow._fit_all_block(self)
+        if reason is not None:
+            self._status.showMessage(reason)
             return
-        title = tab_bar.tabText(index)
-        dock = next(
-            (candidate for candidate in self._dock_widgets.values()
-             if candidate.windowTitle() == title),
-            None,
-        )
-        if dock is None:
-            return
-        dock.close()
-        self._schedule_workspace_dock_tab_style()
+        MainWindow._show_step(self, "fit")
+        self._fit_all_active = True
+        self._fit_all_motion_before = getattr(self, "_joint_function", None)
+        self._rig_panel._btn_workflow.click()
+        if not MainWindow._is_work_running(self):
+            self._fit_all_active = False       # refused (e.g. no joint ranges): message shown
+        MainWindow._refresh_workflow_state(self)
 
-    def _arrange_default_workspace(self) -> None:
-        """Restore the initial three-column workspace with two tab groups."""
-        docks = self._dock_widgets
-        for dock in docks.values():
-            if dock.isFloating():
-                dock.setFloating(False)
-            self.removeDockWidget(dock)
-            dock.show()
-
-        self.addDockWidget(QtCore.Qt.LeftDockWidgetArea, docks["scene"])
-        self.addDockWidget(QtCore.Qt.RightDockWidgetArea, docks["sdf"])
-        self.addDockWidget(QtCore.Qt.RightDockWidgetArea, docks["options"])
-        self.addDockWidget(QtCore.Qt.BottomDockWidgetArea, docks["dashboard"])
-        self.addDockWidget(QtCore.Qt.RightDockWidgetArea, docks["mesh"])
-        self.addDockWidget(QtCore.Qt.BottomDockWidgetArea, docks["runs"])
-        self.addDockWidget(QtCore.Qt.BottomDockWidgetArea, docks["morph_curves"])
-        self.addDockWidget(QtCore.Qt.BottomDockWidgetArea, docks["pose_error"])
-        self.addDockWidget(QtCore.Qt.RightDockWidgetArea, docks["smplx"])
-        for dock in docks.values():
-            dock.setFloating(False)
-
-        self.splitDockWidget(
-            docks["scene"], docks["sdf"], QtCore.Qt.Horizontal)
-        self.splitDockWidget(
-            docks["sdf"], docks["options"], QtCore.Qt.Horizontal)
-        self.splitDockWidget(
-            docks["sdf"], docks["dashboard"], QtCore.Qt.Vertical)
-        self.tabifyDockWidget(docks["sdf"], docks["mesh"])
-        self.tabifyDockWidget(docks["mesh"], docks["smplx"])
-        self.tabifyDockWidget(docks["dashboard"], docks["runs"])
-        self.tabifyDockWidget(docks["dashboard"], docks["morph_curves"])
-        self.tabifyDockWidget(docks["dashboard"], docks["pose_error"])
-
-        docks["sdf"].raise_()
-        docks["dashboard"].raise_()
-        self._schedule_workspace_dock_tab_style()
-        if self.isVisible():
-            QtCore.QTimer.singleShot(0, self._resize_default_workspace)
-
-    def _resize_default_workspace(self) -> None:
-        """Apply useful ratios after the window has reached its real size."""
-        docks = self._dock_widgets
-        self.resizeDocks(
-            [docks["scene"], docks["sdf"], docks["options"]],
-            [1000, 460, 320], QtCore.Qt.Horizontal)
-        self.resizeDocks(
-            [docks["sdf"], docks["dashboard"]],
-            [420, 580], QtCore.Qt.Vertical)
-
-    def _restore_workspace_layout(self) -> bool:
-        state = self._layout_settings.value("workspace/dockState")
-        if isinstance(state, QtCore.QByteArray) and not state.isEmpty():
-            return bool(self.restoreState(state, 1))
+    def _follow_fit_all(self, busy: bool, step: str) -> bool:
+        """Show the chain's stage while it runs; open Export when it is done (True: step changed)."""
+        if not getattr(self, "_fit_all_active", False):
+            return False
+        if busy:
+            if step == "fit" and self._pose_corrective_worker is not None:
+                MainWindow._show_step(self, "motion")      # the base is done: motion runs
+                return True
+            return False
+        # Between the stages (bone assignment after the base fit) the app is
+        # idle for an instant: decide once the event loop has moved on.
+        QtCore.QTimer.singleShot(250, self, lambda: MainWindow._end_fit_all_if_idle(self))
         return False
 
-    def _saved_layout_has_dock(self, object_name: str) -> bool:
-        """Whether the saved dock state mentions *object_name*.
+    def _end_fit_all_if_idle(self) -> None:
+        if not getattr(self, "_fit_all_active", False) or MainWindow._is_work_running(self):
+            return
+        self._fit_all_active = False
+        motion = getattr(self, "_joint_function", None)
+        if motion is not None and motion is not getattr(self, "_fit_all_motion_before", None):
+            self._motion_done_seen = True
+            MainWindow._show_step(self, "export")
+        else:
+            MainWindow._refresh_workflow_state(self)
 
-        QMainWindow.saveState stores object names as QDataStream QStrings
-        (UTF-16 big-endian).
+    def _refresh_workflow_state(self) -> None:
+        """Step marks, primary action and the info cards from the app state."""
+        if not hasattr(self, "_step_bar"):
+            return
+        panel = self._rig_panel
+        rig = MainWindow._is_rig_ui(self)
+        bar = self._step_bar
+        bar.set_done("mesh", self._last_mesh_result is not None)
+        fitted = (panel.bone_local is not None) if rig else (self._ellipsoids is not None)
+        bar.set_done("fit", bool(fitted))
+        bar.set_done("motion", rig and getattr(self, "_joint_function", None) is not None)
+
+        busy = MainWindow._is_work_running(self)
+        self._btn_stop_top.setVisible(busy)
+        if busy:
+            # Workers finish without touching a watched button sometimes
+            # (e.g. the SDF finalize); look again shortly.
+            self._workflow_poll_timer.start()
+        step = bar.current() or "fit"
+        if MainWindow._follow_fit_all(self, busy, step):
+            return
+        motion_done = bar.is_done("motion")
+        if (motion_done and not getattr(self, "_motion_done_seen", False) and not busy
+                and step == "motion"):
+            # The joint functions are fitted: the exports come next.
+            self._motion_done_seen = True
+            MainWindow._show_step(self, "export")
+            return
+        if not busy:
+            self._motion_done_seen = motion_done
+        target = MainWindow._primary_target(self)
+        self._btn_step_action.setVisible(step != "export")
+        self._btn_step_action.setText(MainWindow._primary_text(self, step))
+        chain_block = MainWindow._fit_all_block(self)
+        self._btn_fit_all.setVisible(rig and step != "export")
+        self._btn_fit_all.setEnabled(chain_block is None)
+        motion = ("the joint functions on random poses"
+                  if getattr(panel, "morph_method", "direct") == "direct"
+                  else "the morph poses")
+        self._btn_fit_all.setToolTip(
+            chain_block if chain_block is not None and not getattr(self, "_fit_all_active", False)
+            else f"Fit everything in one go: the base pose, then {motion}; the primitive set is "
+                 "saved and the Export step opens.")
+        ready = not MainWindow._is_fit_running(self) and MainWindow._figure_export_ready(self)
+        for button, _chip in getattr(self, "_figure_exports", {}).values():
+            button.setEnabled(ready)
+            button.setToolTip("" if ready else "Fit the base pose first (Fit step).")
+        if step == "mesh":
+            enabled = not busy
+        else:
+            enabled = target is not None and target.isEnabled() and not busy
+        self._btn_step_action.setEnabled(enabled)
+        self._btn_step_action.setToolTip(target.toolTip() if target is not None else
+                                         "Go on to the fit settings")
+        MainWindow._update_model_info(self)
+
+    _WORK_ATTRS = ("_sdf_worker", "_opt_worker", "_pose_corrective_worker",
+                   "_region_sdf_worker", "_region_fit_worker", "_batched_worker",
+                   "_detail_zone_stage", "_bonesep_ctl",
+                   "_pending_systematic_after_sdf", "_pending_full_fit_after_sdf")
+
+    def _is_work_running(self) -> bool:
+        """Whether an SDF, fit or pose job is running or queued.
+
+        The Stop button is not a reliable signal: it stays enabled after a
+        finished mesh SDF.
         """
-        state = self._layout_settings.value("workspace/dockState")
-        if not isinstance(state, QtCore.QByteArray):
-            return False
-        return object_name.encode("utf-16-be") in bytes(state)
+        if getattr(self, "_sdf_finalize_active", False):
+            return True
+        if getattr(self, "_api_job_id", None) is not None:
+            return True
+        if any(getattr(self, name, None) is not None for name in MainWindow._WORK_ATTRS):
+            return True
+        return bool(getattr(self._rig_panel, "_pose_training_running", False))
+
+    _FIT_ATTRS = ("_opt_worker", "_pose_corrective_worker", "_region_fit_worker", "_batched_worker",
+                  "_detail_zone_stage", "_bonesep_ctl", "_pending_systematic_after_sdf",
+                  "_pending_full_fit_after_sdf")
+
+    def _is_fit_running(self) -> bool:
+        """Whether a job that changes the primitives runs or waits (SDF previews do not count)."""
+        if getattr(self, "_api_job_id", None) is not None:
+            return True
+        if any(getattr(self, name, None) is not None for name in MainWindow._FIT_ATTRS):
+            return True
+        return bool(getattr(self._rig_panel, "_pose_training_running", False))
+
+    def _update_model_info(self) -> None:
+        panel = self._rig_panel
+        name = getattr(self, "_current_mesh_name", "") or ""
+        verts = getattr(self, "_base_verts", None)
+        faces = getattr(self, "_base_faces", None)
+        if verts is None:
+            text = "No mesh loaded"
+        else:
+            text = f"<b>{name or 'Mesh'}</b><br>{len(verts):,} vertices · {len(faces):,} faces"
+            rig = panel.rigged_mesh if (MainWindow._is_rig_ui(self) and panel.is_active) else None
+            if rig is not None:
+                text += f"<br>Rig: {rig.skeleton.num_bones} bones"
+            else:
+                text += "<br>No rig (static mesh)"
+            result = self._last_mesh_result
+            text += (f"<br>SDF ready ({result.n}³)" if result is not None
+                     else "<br>SDF not computed yet")
+        self._lbl_model_info.setText(text)
+
+        track = panel.animation_track if panel.rigged_mesh is not None else None
+        if hasattr(self, "_lbl_export_motion"):
+            self._lbl_export_motion.setText(
+                f"Motion in the files: <b>{track.name}</b> ({track.duration:.0f} s) — pick another "
+                "clip in the timeline under the view." if track is not None and track.duration > 0
+                else "No motion selected: the files show the bind pose.")
+        base = panel.bone_local
+        if base is None:
+            info = "Nothing to export yet: fit the base pose first."
+        else:
+            info = f"<b>{base.num_ellipsoids} primitives</b> on the rig's bones"
+            if getattr(self, "_joint_function", None) is not None:
+                info += "<br>Joint functions: fitted"
+            else:
+                info += "<br>No joint functions yet (Motion step)"
+            path = getattr(self, "_primitive_set_path", None)
+            if path:
+                info += f"<br>Last saved: {Path(path).name}"
+        self._lbl_export_info.setText(info)
+
+    def _on_mesh_source_changed(self) -> None:
+        smplx = self._seg_mesh_source.currentData() == "smplx"
+        self._smplx_panel.setVisible(smplx)
+        self._lbl_mesh_hint.setVisible(not smplx)
+
+    def _on_open_mesh_file(self) -> None:
+        patterns = " ".join(f"*{ext}" for ext in sorted(MESH_EXTENSIONS))
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Open mesh", str(self._mesh_dir), f"Meshes ({patterns});;All files (*)")
+        if path:
+            self._load_mesh(path)
+
+    def _on_detail_zones_toggled(self, on: bool) -> None:
+        self._settings["detail_zones"] = bool(on)
+        app_settings.save(self._settings)
+
+    def _show_analysis(self, key: str, open_drawer: bool | None = None) -> None:
+        analysis = getattr(self, "_analysis", None)
+        if analysis is not None:
+            analysis.show_page(key, open_drawer)
+
+    # ── workspace look + persistence ─────────────────────────────────────
+
+    def _style_workspace(self) -> None:
+        """Theme the workspace chrome (same palette as the former dock tabs)."""
+        if not hasattr(self, "_step_bar"):
+            return
+        colors = workspace_colors()
+        self._top_bar.setStyleSheet(
+            "QFrame#WorkspaceTopBar {"
+            f" background: {colors['bar']}; border-bottom: 1px solid {colors['border']}; }}")
+        self._rig_panel.transport_bar.setStyleSheet(
+            "QFrame#RigTransportBar {"
+            f" background: {colors['bar']}; border-top: 1px solid {colors['border']}; }}")
+        for widget in (self._step_bar, self._analysis, self._live_status,
+                       self._seg_mesh_source, self._preset_sdf, self._preset_quality,
+                       self._rig_panel._function_form_seg):
+            widget.apply_theme()
+        for section in self.findChildren(CollapsibleSection):
+            section.apply_theme()
+        style_cards(self._inspector)
+        self._btn_step_action.setStyleSheet(primary_button_style())
+        self._btn_fit_all.setStyleSheet(secondary_button_style())
+        self._btn_stop_top.setStyleSheet(stop_button_style())
+        for button, chip in getattr(self, "_figure_exports", {}).values():
+            button.setStyleSheet(primary_button_style())
+            chip.apply_theme()
+
+    def _on_analysis_open_changed(self, open_: bool) -> None:
+        """The user opened/closed the drawer: remember its height, resize."""
+        if not open_:
+            current = self._main_split.sizes()[1]
+            if current > self._analysis.header_height() + 40:
+                self._analysis_height = current
+        MainWindow._apply_analysis_sizes(self, open_)
+
+    def _apply_analysis_sizes(self, open_: bool) -> None:
+        split = self._main_split
+        total = sum(split.sizes())
+        header = self._analysis.header_height()
+        if open_:
+            height = max(160, min(int(self._analysis_height), total - 200))
+            split.setSizes([max(1, total - height), height])
+        else:
+            split.setSizes([max(1, total - header), header])
+        split.handle(1).setEnabled(open_)
+
+    def _restore_workspace_state(self) -> None:
+        settings = self._layout_settings
+        key = self._WORKSPACE_KEY
+        upper = settings.value(f"{key}/upperSplit")
+        restored = isinstance(upper, QtCore.QByteArray) and not upper.isEmpty() \
+            and self._upper_split.restoreState(upper)
+        self._workspace_sized = bool(restored)
+        try:
+            self._analysis_height = int(settings.value(f"{key}/analysisHeight", 320))
+        except (TypeError, ValueError):
+            self._analysis_height = 320
+        tab = settings.value(f"{key}/analysisTab")
+        if isinstance(tab, str):
+            self._analysis.show_page(tab)
+        open_ = str(settings.value(f"{key}/analysisOpen", "false")).lower() == "true"
+        self._analysis.set_open(open_)
+        self._main_split.handle(1).setEnabled(open_)
+        step = settings.value(f"{key}/step")
+        MainWindow._show_step(self, step if isinstance(step, str) else "mesh")
 
     def _save_workspace_layout(self) -> None:
-        if not hasattr(self, "_layout_settings"):
+        if not hasattr(self, "_layout_settings") or not hasattr(self, "_main_split"):
             return
-        self._layout_settings.setValue(
-            "workspace/dockState", self.saveState(1))
-        self._layout_settings.sync()
+        settings = self._layout_settings
+        key = self._WORKSPACE_KEY
+        settings.setValue(f"{key}/upperSplit", self._upper_split.saveState())
+        if self._analysis.is_open():
+            self._analysis_height = self._main_split.sizes()[1]
+        settings.setValue(f"{key}/analysisHeight", int(self._analysis_height))
+        settings.setValue(f"{key}/analysisOpen", bool(self._analysis.is_open()))
+        settings.setValue(f"{key}/analysisTab", self._analysis.current_key() or "dashboard")
+        settings.setValue(f"{key}/step", self._step_bar.current() or "fit")
+        settings.sync()
 
     def _reset_workspace_layout(self) -> None:
-        self._layout_settings.remove("workspace/dockState")
-        self._arrange_default_workspace()
+        """Default sizes: wide 3-D view, fixed inspector, closed analysis drawer."""
+        total = max(self._upper_split.width(), self._INSPECTOR_WIDTH * 3)
+        self._upper_split.setSizes(
+            [total - self._INSPECTOR_WIDTH, self._INSPECTOR_WIDTH])
+        self._analysis.set_open(False)
+        self._workspace_sized = True
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        if getattr(self, "_default_workspace_resize_pending", False):
+        if not getattr(self, "_workspace_sized", True):
+            QtCore.QTimer.singleShot(0, self._reset_workspace_layout)
+        if hasattr(self, "_analysis"):
+            open_ = self._analysis.is_open()
             QtCore.QTimer.singleShot(
-                0, self._apply_pending_workspace_resize)
-
-    def _apply_pending_workspace_resize(self) -> None:
-        if not getattr(self, "_default_workspace_resize_pending", False):
-            return
-        self._default_workspace_resize_pending = False
-        self._resize_default_workspace()
-
-    def _build_mesh_tab(self) -> QtWidgets.QScrollArea:
-        """Compose the 'Mesh' tab: per-mesh settings + the FBX/rig panel.
-
-        The rig panel (pose scrubbing, pose correctives, bone assignment, Unity
-        export) used to sit below the viewport; it now lives here, scrollable
-        and hidden until a rigged FBX is loaded (``_rig_panel.setVisible``).
-        """
-        container = QtWidgets.QWidget()
-        v = QtWidgets.QVBoxLayout(container)
-        v.setContentsMargins(0, 0, 0, 0)
-        v.setSpacing(4)
-        v.addWidget(self._mesh_settings)
-        v.addWidget(self._rig_panel)
-        self._rig_panel.setVisible(False)   # only when a rigged mesh is loaded
-        v.addStretch(1)
-
-        scroll = QtWidgets.QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(container)
-        return scroll
+                0, lambda: MainWindow._apply_analysis_sizes(self, open_))
 
     def _load_default_mesh(self):
         """Load T-Pose.fbx (if present) as the startup model."""
@@ -1371,100 +1875,6 @@ class MainWindow(QtWidgets.QMainWindow):
                                      lambda: theme.YELLOW, theme.set_secondary))
         self._refresh_color_swatches()
 
-    def _build_options_column(self) -> QtWidgets.QScrollArea:
-        col = QtWidgets.QWidget()
-        v = QtWidgets.QVBoxLayout(col)
-        v.setContentsMargins(6, 6, 6, 6)
-        v.setSpacing(8)
-
-        def _group(title: str) -> tuple:
-            box = QtWidgets.QGroupBox(title)
-            form = QtWidgets.QFormLayout(box)
-            form.setLabelAlignment(QtCore.Qt.AlignLeft)
-            v.addWidget(box)
-            return box, form
-
-        # Shape selector (topmost) — picks which primitive is fitted.  The
-        # shape-specific options are mounted below in a dynamic container.
-        _, shape_form = _group("Shape")
-        self._combo_shape = QtWidgets.QComboBox()
-        for s in self._shapes:
-            self._combo_shape.addItem(s.display_name, s.id)
-            if not s.available:
-                item = self._combo_shape.model().item(self._combo_shape.count() - 1)
-                item.setEnabled(False)            # greyed-out placeholder
-                self._combo_shape.setItemData(
-                    self._combo_shape.count() - 1,
-                    f"{s.display_name} — coming soon", QtCore.Qt.ToolTipRole)
-        self._combo_shape.setToolTip("Primitive type to fit to the mesh SDF")
-        self._select_shape_in_combo(self._shape)
-        self._combo_shape.currentIndexChanged.connect(self._on_shape_changed)
-        shape_form.addRow(self._combo_shape)
-
-        # Mesh
-        _, mesh_form = _group("Mesh")
-        mesh_form.addRow(self._mesh_combo)
-        mesh_btns = QtWidgets.QHBoxLayout()
-        mesh_btns.addWidget(self._btn_refresh)
-        mesh_btns.addWidget(self._btn_open_dir)
-        mesh_form.addRow(mesh_btns)
-        margin_row = QtWidgets.QHBoxLayout()
-        margin_row.addWidget(self._slider_margin)
-        margin_row.addWidget(self._lbl_margin)
-        mesh_form.addRow("SDF Margin:", margin_row)
-
-        # Mesh rotation + SDF blowup live in the "Mesh" tab (middle column).
-
-        # Training — shared controls only (count / budget / steps / symmetry).
-        _, tr_form = _group("Training")
-        self._lbl_count_row = QtWidgets.QLabel("Primitives:")
-        tr_form.addRow(self._lbl_count_row, self._spin_num_ellipsoids)
-        tr_form.addRow("Max:", self._spin_max_ellipsoids)
-        tr_form.addRow(self._chk_region_budget)
-        tr_form.addRow("Steps:", self._spin_max_steps)
-        tr_form.addRow(self._chk_symmetry)
-
-        # Shape-specific options — mounted/swapped by the shape selector.
-        self._shape_options_container = QtWidgets.QWidget()
-        self._shape_options_layout = QtWidgets.QVBoxLayout(self._shape_options_container)
-        self._shape_options_layout.setContentsMargins(0, 0, 0, 0)
-        self._shape_options_layout.setSpacing(8)
-        v.addWidget(self._shape_options_container)
-        self._mount_shape_options(self._shape)
-
-        # Rig options — only visible once a rigged FBX is loaded.
-        self._grp_rig = QtWidgets.QGroupBox("Rig (FBX)")
-        rig_form = QtWidgets.QFormLayout(self._grp_rig)
-        rig_form.setLabelAlignment(QtCore.Qt.AlignLeft)
-        rig_form.addRow(self._chk_bone_aware)
-        rig_form.addRow("Fit scope:", self._cmb_fit_scope)
-        v.addWidget(self._grp_rig)
-        self._grp_rig.setVisible(False)
-
-        # Learning rate
-        _, lr_form = _group("Learning Rate")
-        lr_form.addRow("Start:", self._spin_lr_init)
-        lr_form.addRow("End:", self._spin_lr_final)
-        lr_form.addRow("Decay k:", self._spin_lr_decay)
-
-        # Theme colours now live in the "Settings" menu (see _build_settings_menu).
-
-        # Actions
-        actions = QtWidgets.QVBoxLayout()
-        actions.addWidget(self._btn_fit)
-        actions.addWidget(self._btn_stop)
-        actions.addWidget(self._lbl_ell_count)
-        v.addLayout(actions)
-        v.addStretch(1)
-
-        self._update_primitive_labels()
-
-        scroll = QtWidgets.QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(col)
-        scroll.setMinimumWidth(260)
-        return scroll
-
     # ── shape selection ───────────────────────────────────────────────────
 
     def _select_shape_in_combo(self, shape) -> None:
@@ -1489,6 +1899,7 @@ class MainWindow(QtWidgets.QMainWindow):
         plural = noun + "s"
         self._lbl_count_row.setText(f"{plural.capitalize()}:")
         self._btn_fit.setText(f"▶ Fit {plural.capitalize()}")
+        self._schedule_workflow_refresh()
 
     def _on_shape_changed(self, index: int) -> None:
         sid = self._combo_shape.itemData(index)
@@ -1506,18 +1917,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self._update_primitive_labels()
         self._save_panel_settings()             # remember the new selection
         self._status.showMessage(f"Shape: {shape.display_name}")
-
-    def _build_view_menu(self):
-        """Expose every dock plus a one-click default-layout reset."""
-        self._view_menu = self.menuBar().addMenu("Views")
-        self._view_actions = {}
-        for dock in self._dock_widgets.values():
-            act = dock.toggleViewAction()
-            self._view_menu.addAction(act)
-            self._view_actions[dock.windowTitle()] = act
-        self._view_menu.addSeparator()
-        reset = self._view_menu.addAction("Reset Workspace Layout")
-        reset.triggered.connect(self._reset_workspace_layout)
 
     def _make_color_row(self) -> QtWidgets.QWidget:
         """A small row holding the (existing) primary/secondary swatch buttons.
@@ -1643,6 +2042,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self._chk_region_budget.blockSignals(True)
             self._chk_region_budget.setChecked(enabled)
             self._chk_region_budget.blockSignals(False)
+            self._chk_detail_zones.blockSignals(True)
+            self._chk_detail_zones.setChecked(bool(self._settings.get("detail_zones", True)))
+            self._chk_detail_zones.blockSignals(False)
             if not enabled:
                 self._viewer.clear_region_budget()
 
@@ -1860,7 +2262,7 @@ class MainWindow(QtWidgets.QMainWindow):
             if not getattr(self, "_color_dialog_active", False):
                 self._schedule_brand_icon_update()
                 self._clear_custom_ui_style()
-            self._schedule_workspace_dock_tab_style()
+            self._style_workspace()
             self._refresh_color_swatches()
             self._style_progress_bar()
         finally:
@@ -2135,9 +2537,8 @@ class MainWindow(QtWidgets.QMainWindow):
         # ── Static mesh (original behaviour) ──
         self._prepare_model_change()
         self._rig_panel.setChecked(False)  # Deactivate rig mode
-        self._rig_panel.setVisible(False)  # Hide all rig/FBX options
+        MainWindow._set_rig_ui(self, False)  # Hide rig-only steps and options
         self._viewer.remove_skeleton()     # No skeleton → hide its overlay toggle
-        self._grp_rig.setVisible(False)    # Hide bone-awareness option
         self._mesh_settings.set_region_available(False)  # no rig → no regions
         self._bone_centers = None
         self._bone_expected_counts = None
@@ -2222,10 +2623,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._morph_preview_timer.stop()
         self._pending_systematic_after_sdf = None
         self._pending_full_fit_after_sdf = None
-        self._rig_panel.setVisible(True)  # Reveal rig/FBX options
         self._rig_panel.setChecked(True)
         self._rig_panel.set_rigged_mesh(rigged)
-        self._grp_rig.setVisible(True)    # Reveal bone-awareness option
+        MainWindow._set_rig_ui(self, True)  # Reveal rig-only steps and options
         self._mesh_settings.set_region_available(True)  # enable Mesh Blowup
         self._bone_centers = self._compute_bone_centers(rigged)
         self._bone_expected_counts = self._compute_bone_expected_counts(rigged)
@@ -2656,9 +3056,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self._morph_error.clear_history()
             self._error_last_playback = None
             self._error_pending_dt = 0.0
-            dock = getattr(self, "_dock_widgets", {}).get("pose_error")
-            if dock is not None and dock.isVisible():
-                dock.raise_()
+            analysis = getattr(self, "_analysis", None)
+            if analysis is not None and analysis.is_open():
+                analysis.show_page("pose_error")
             return
         if panel.is_active and panel.rigged_mesh is not None:
             # Back to the timeline pose, whose SDF is still current.
@@ -2968,7 +3368,7 @@ class MainWindow(QtWidgets.QMainWindow):
                  else primitive_set_io.DEFAULT_PRIMITIVE_SET_DIR)
         path, _ = QtWidgets.QFileDialog.getOpenFileName(
             self, "Open primitive set", str(start if start.exists() else ""),
-            primitive_set_io.FILE_FILTER)
+            primitive_set_io.OPEN_FILE_FILTER)
         if not path:
             return
         try:
@@ -3276,7 +3676,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.start_optimization(
             num_ellipsoids=num,
             max_ellipsoids=max_count,
-            bone_aware=(self._grp_rig.isVisible()
+            bone_aware=(MainWindow._is_rig_ui(self)
                         and self._chk_bone_aware.isChecked()
                         and self._bone_centers is not None),
             bone_centers=self._bone_centers,
@@ -3529,7 +3929,8 @@ class MainWindow(QtWidgets.QMainWindow):
             optimize_radii=flags["optimize_radii"],
             optimize_rotations=flags["optimize_rotations"],
             optimize_exponents=flags["optimize_shape_exponents"],
-            radii_trust=float(self._settings.get("parameter_radii_trust_factor", 6.0)))
+            radii_trust=float(self._settings.get("parameter_radii_trust_factor", 6.0)),
+            motion=float(self._settings.get("direct_fit_motion", 3.0)) * 1e-4)
 
     def _start_direct_function_fit(self) -> None:
         """Fit the base's joint functions directly on random poses (no morph keys)."""
@@ -4588,7 +4989,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.start_optimization(
             num_ellipsoids=num,
             max_ellipsoids=max_count,
-            bone_aware=(self._grp_rig.isVisible()
+            bone_aware=(MainWindow._is_rig_ui(self)
                         and self._chk_bone_aware.isChecked()
                         and self._bone_centers is not None),
             bone_centers=self._bone_centers,
@@ -5287,7 +5688,7 @@ class MainWindow(QtWidgets.QMainWindow):
             "pose_fit_size_tolerance_pct", "pose_fit_color_span_pct", "pose_fit_growth_color",
             "pose_fit_shrink_color", "pose_fit_neutral_color",
             "pose_fit_neutral_reference", "bone_motion_poses", "direct_fit_position",
-            "direct_fit_ignore_buried", "direct_fit_fast",
+            "direct_fit_ignore_buried", "direct_fit_fast", "direct_fit_motion",
             *detail_zone_stage.SETTING_KEYS,
         }
         ignored = sorted(
@@ -5721,8 +6122,7 @@ class MainWindow(QtWidgets.QMainWindow):
             )
             self._dashboard.begin(
                 effective_num_steps, self._current_mesh_name, num_ellipsoids)
-            self._dock_widgets["dashboard"].show()
-            self._dock_widgets["dashboard"].raise_()
+            MainWindow._show_analysis(self, "dashboard")
 
             self._btn_fit.setEnabled(False)
             self._btn_stop.setEnabled(True)
@@ -7513,8 +7913,7 @@ class MainWindow(QtWidgets.QMainWindow):
             rigged = None
         if rigged is None:
             self._rig_panel.setChecked(False)
-            self._rig_panel.setVisible(False)
-            self._grp_rig.setVisible(False)
+            MainWindow._set_rig_ui(self, False)
             self._mesh_settings.set_region_available(False)
             self._bone_centers = None
             self._bone_expected_counts = None
@@ -7523,7 +7922,6 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self._precomputed_meshes = {}
         self._cancel_pending_pose_sdf()
-        self._rig_panel.setVisible(True)
         self._rig_panel.setChecked(True)
         self._rig_panel.blockSignals(True)
         self._rig_panel.set_rigged_mesh(rigged)
@@ -7531,7 +7929,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # own (Unity) poses unless the request names another source.
         self._rig_panel.select_source("native")
         self._rig_panel.blockSignals(False)
-        self._grp_rig.setVisible(True)
+        MainWindow._set_rig_ui(self, True)
         self._mesh_settings.set_region_available(True)
         self._bone_centers = self._compute_bone_centers(rigged)
         self._bone_expected_counts = self._compute_bone_expected_counts(rigged)

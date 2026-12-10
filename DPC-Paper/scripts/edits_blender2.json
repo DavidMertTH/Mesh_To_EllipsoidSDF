@@ -1,0 +1,11 @@
+[
+ ["    p.add_argument(\"--fix-root\", action=\"store_true\")\n",
+  "    p.add_argument(\"--fix-root\", action=\"store_true\")\n    p.add_argument(\"--colors\", default=\"\")             # JSON {primitive id: \"#rrggbb\"}\n"],
+ ["def primitive_material():\n    mat = bpy.data.materials.new(\"DPC primitive\")",
+  "def primitive_material(fixed=False):\n    mat = bpy.data.materials.new(\"DPC primitive\")"],
+ ["    nt.links.new(info.outputs[\"Random\"], ramp.inputs[\"Fac\"])\n    nt.links.new(ramp.outputs[\"Color\"], bsdf.inputs[\"Base Color\"])",
+  "    if fixed:                                       # per-object color (symmetric assignment)\n        nt.links.new(info.outputs[\"Color\"], bsdf.inputs[\"Base Color\"])\n    else:\n        nt.links.new(info.outputs[\"Random\"], ramp.inputs[\"Fac\"])\n        nt.links.new(ramp.outputs[\"Color\"], bsdf.inputs[\"Base Color\"])"],
+ ["    objects = list(addon.set_objects(collection).values())\n    mat = primitive_material()",
+  "    by_id = addon.set_objects(collection)\n    objects = list(by_id.values())\n    colors = json.loads(Path(a.colors).read_text()) if a.colors else None\n    mat = primitive_material(fixed=colors is not None)\n    if colors:\n        for index, obj in by_id.items():\n            obj.color = hex_rgb(colors[str(index)])"],
+ ["import argparse\n", "import argparse\nimport json\n"]
+]

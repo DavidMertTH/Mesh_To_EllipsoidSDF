@@ -961,7 +961,9 @@ class ViewportOverlay(QtWidgets.QFrame):
         )
         for i, (key, label, has_combo) in enumerate(rows, start=1):
             cb = QtWidgets.QCheckBox(label)
-            cb.setChecked(True)
+            # Only the mesh and the primitives are shown at start; the viewer's
+            # display flags (SceneViewer3D.__init__) mirror these defaults.
+            cb.setChecked(key in ("mesh", "ellipsoids"))
             cb.toggled.connect(lambda on, k=key: self.visibilityChanged.emit(k, on))
             grid.addWidget(cb, i, 0)
             self._checks[key] = cb
@@ -1274,11 +1276,11 @@ class SceneViewer3D(_BaseViewer):
 
         # ── display flags ──
         self._show_mesh = True
-        self._show_skeleton = True
-        self._show_joints = True
+        self._show_skeleton = False
+        self._show_joints = False
         self._show_ellipsoids = True
-        self._show_op_gizmos = True
-        self._show_analysis = True
+        self._show_op_gizmos = False     # also gates the detail-fit boxes
+        self._show_analysis = False
         # Independent render mode per surface object — defaults come from the
         # overlay combos (the single source of truth); the mesh starts wireframe.
         self._mesh_render_mode = ViewportOverlay._DEFAULT_MODE["mesh"]
@@ -1502,6 +1504,8 @@ class SceneViewer3D(_BaseViewer):
             self._show_op_gizmos = on
             if self._op_gizmo_item is not None:
                 self._op_gizmo_item.setVisible(on and bool(self._op_events))
+            if self._region_item is not None:
+                self._region_item.setVisible(on)
         elif key == "analysis":
             self._show_analysis = on
             if self._analysis_item is not None:
@@ -2307,6 +2311,8 @@ class SceneViewer3D(_BaseViewer):
             self._view.addItem(self._region_item)
         else:
             self._region_item.setData(pos=pts, color=color, width=2.0, mode='lines')
+        # The detail-fit boxes belong to the "Operations" layer.
+        self._region_item.setVisible(self._show_op_gizmos)
 
     def clear_region_box(self) -> None:
         if self._region_item is not None:

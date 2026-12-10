@@ -46,6 +46,10 @@ def _fmt_loss(v: float | None) -> str:
 class DashboardPanel(QtWidgets.QWidget):
     """Headline stat cards + two compact live graphs for the current fit."""
 
+    # One-line summary for the workspace top bar: (text, fraction 0..1, or -1
+    # when there is no progress to show).
+    statusChanged = QtCore.Signal(str, float)
+
     # (key, title) for each stat card, laid out left→right, top→bottom.
     _CARDS = (
         ("step", "Step"), ("loss", "Loss"), ("best", "Best loss"),
@@ -83,6 +87,8 @@ class DashboardPanel(QtWidgets.QWidget):
         self._set("phase", "PREP")
         self._set("ellipsoids", str(int(num_ellipsoids)))
         self._set("step", f"0 / {self._total}")
+        self._n_last = int(num_ellipsoids)
+        self.statusChanged.emit("Preparing fit …", 0.0)
 
     def record(self, step: int, loss: float, n_ellipsoids: int,
                radii: np.ndarray | None = None) -> None:
@@ -119,6 +125,10 @@ class DashboardPanel(QtWidgets.QWidget):
 
         self._curve_loss.setData(self._steps, self._losses)
         self._curve_count.setData(self._steps, self._counts)
+        self._n_last = int(n_ellipsoids)
+        self.statusChanged.emit(
+            f"Step {int(step)} / {self._total} · {int(n_ellipsoids)} primitives"
+            f" · {_fmt_time(eta)} left", frac)
 
     def set_phase(self, phase: str) -> None:
         self._set("phase", str(phase).upper())
@@ -142,6 +152,10 @@ class DashboardPanel(QtWidgets.QWidget):
 
     def finish(self) -> None:
         self._set("phase", "DONE")
+        elapsed = (time.monotonic() - self._t0) if self._t0 is not None else None
+        self.statusChanged.emit(
+            f"Done · {int(getattr(self, '_n_last', 0))} primitives · {_fmt_time(elapsed)}",
+            -1.0)
 
     def reset(self) -> None:
         self._total = 0
