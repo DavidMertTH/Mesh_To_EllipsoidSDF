@@ -8,12 +8,7 @@ Unions of simple analytic shapes avoid these costs \cite{hart1996sphere,quilez3d
 A composition that follows a moving character needs two things: primitives that do not span joints, so that each of them can move with its bones, and primitives that change their shape with the pose, because the skin bends, stretches and folds at the joints. The second is the harder problem and the focus of this paper. Pose space deformation \cite{lewis2000pose}, the established way to make a model pose-dependent, fits the model in example poses and interpolates between the fits. For primitives, this works poorly: each pose is fitted on its own, neighboring fits disagree, and the interpolation inherits their noise. What works is to fit the pose dependence \emph{directly}: small functions of the joint rotations, one per primitive, trained jointly against the skinned mesh in many random poses. The training target matters more than the form of the function.
 
 We present \emph{Dynamic Primitive Compositions} (\dpc): unions of convex superquadrics that are fitted automatically to a rigged mesh, move with its skeleton and change with its pose (\cref{fig:teaser,fig:overview}). A bone-aware base fit places the superquadrics in the bind pose; during the fit, they are moved with the skeleton in random poses, so that none is placed across a joint. Joint functions, polynomials or small neural networks, then make each primitive a function of the rotations of the joints near it. Fitted directly to the skinned mesh, they are 2.1--2.6 times more accurate on unseen poses than morph targets, jitter several times less in motion capture and train in under 30 seconds. With about 200 primitives, a \dpc follows unseen poses of a 1.8\,m character with a mean error of 1.0--1.4\,mm, on a Mixamo character as on four SMPL-X bodies, a quarter of the error of the best static fitting method.
-\begin{figure*}[t]
-    \centering
-    \includegraphics[width=0.5\textwidth]{fig/Concept.png}
-    \caption{Overview. (1) The base fit approximates a rigged mesh by superquadrics and attaches each to its bones (\cref{sec:basefit}). (2) Joint functions, fitted directly to the skinned mesh in random poses, predict how each primitive changes with the pose (\cref{sec:pose}). (3) At run time, each frame evaluates the joint functions, applies the changes, moves the primitives with their bones, and answers distance queries with the minimum of conservative per-primitive distances (\cref{sec:representation,sec:collision}).}
-    \label{fig:overview}
-\end{figure*}
+
 \begin{figure*}[t]
     \centering
     \includegraphics[width=0.97\textwidth]{fig/overview}
