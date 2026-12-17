@@ -34,11 +34,14 @@ def detect_mirror_plane(verts: np.ndarray, max_pts: int = 2000,
     v = np.asarray(verts, dtype=np.float64).reshape(-1, 3)
     if len(v) < 8:
         return None
+    # The plane comes from the bounding box of *all* points: a subsample's box
+    # misses single extreme vertices (SMPL-X fingertips) unevenly on the two
+    # sides and put the plane ~0.07 % of the size off the midline.
+    lo = v.min(axis=0)
+    hi = v.max(axis=0)
     if len(v) > max_pts:
         idx = np.random.default_rng(0).choice(len(v), max_pts, replace=False)
         v = v[idx]
-    lo = v.min(axis=0)
-    hi = v.max(axis=0)
     center = 0.5 * (lo + hi)
     diag = float(np.linalg.norm(hi - lo))
     if diag < 1e-9:

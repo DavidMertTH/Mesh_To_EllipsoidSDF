@@ -1259,6 +1259,9 @@ class SceneViewer3D(_BaseViewer):
         self._region_item: Optional[gl.GLLinePlotItem] = None
         # Exploded per-bone region preview (Bone-Separation verification).
         self._region_preview_item: Optional[gl.GLMeshItem] = None
+        # Detail-zone preview (fit panel): core-box outlines + tinted zone faces.
+        self._zone_line_items: list = []
+        self._zone_mesh_item: Optional[gl.GLMeshItem] = None
         self._underrep_item: Optional[gl.GLScatterPlotItem] = None
         self._region_budget_labels: list[gl.GLTextItem] = []
 
@@ -2313,6 +2316,42 @@ class SceneViewer3D(_BaseViewer):
             self._region_item.setData(pos=pts, color=color, width=2.0, mode='lines')
         # The detail-fit boxes belong to the "Operations" layer.
         self._region_item.setVisible(self._show_op_gizmos)
+
+    def show_detail_zones(self, boxes, mesh=None) -> None:
+        """Draw the detail-zone preview.
+
+        ``boxes``: [(lo, hi, rgba, width)] core-box outlines, one line item
+        per width.  ``mesh``: (vertices, faces, face_rgba) of the faces inside
+        the cores, drawn translucent over the normal mesh, or None.
+        """
+        self.clear_detail_zones()
+        by_width: dict = {}
+        for lo, hi, rgba, width in boxes:
+            segs = self._box_segments(np.asarray(lo, np.float32), np.asarray(hi, np.float32))
+            pos, col = by_width.setdefault(float(width), ([], []))
+            pos.append(segs)
+            col.append(np.tile(np.asarray(rgba, np.float32), (len(segs), 1)))
+        for width, (pos, col) in sorted(by_width.items()):
+            item = gl.GLLinePlotItem(pos=np.concatenate(pos), color=np.concatenate(col),
+                                     width=width, mode='lines', antialias=True)
+            item.setGLOptions('translucent')
+            self._view.addItem(item)
+            self._zone_line_items.append(item)
+        if mesh is not None:
+            verts, faces, face_rgba = mesh
+            item = _build_mesh_item(np.ascontiguousarray(verts, np.float32),
+                                    np.ascontiguousarray(faces), RENDER_TRANSPARENT,
+                                    face_colors=np.ascontiguousarray(face_rgba, np.float32))
+            self._zone_mesh_item = item
+            self._view.addItem(item)
+
+    def clear_detail_zones(self) -> None:
+        for item in self._zone_line_items:
+            self._view.removeItem(item)
+        self._zone_line_items = []
+        if self._zone_mesh_item is not None:
+            self._view.removeItem(self._zone_mesh_item)
+            self._zone_mesh_item = None
 
     def clear_region_box(self) -> None:
         if self._region_item is not None:

@@ -640,6 +640,7 @@ def extract_rig_data(path: Path) -> FbxRigData:
     # ── Parse Geometry → extract mesh ──
     num_verts = 0
     mesh_data: Optional[FbxMeshData] = None
+    mesh_geometry_id: Optional[int] = None
 
     for obj in objects.children:
         if obj.name == "Geometry":
@@ -681,6 +682,7 @@ def extract_rig_data(path: Path) -> FbxRigData:
                                     geometry_to_world=geometry_to_world,
                                     model_fbx_id=model_id,
                                 )
+                                mesh_geometry_id = geometry_id
                 if mesh_data is not None:
                     break  # Found usable mesh
 
@@ -707,6 +709,32 @@ def extract_rig_data(path: Path) -> FbxRigData:
             cluster_to_bone[parent_id] = child_id
         elif conn_type == "OO" and parent_id in bone_infos and child_id in cluster_ids:
             cluster_to_bone[child_id] = parent_id
+
+    # Only the clusters of the Skin(s) deforming the chosen geometry: in a file
+    # with several skinned meshes (body + eyes/teeth/eyelashes) the other
+    # meshes' clusters index *their own* vertices, and applying them to the
+    # body would add e.g. Head weight to the body's first few thousand vertices.
+    # Files without Skin → Geometry links keep every cluster (old behaviour).
+    if mesh_geometry_id is not None and deformer_ids:
+        mesh_skins = set()
+        for conn_type, child_id, parent_id in conn_list:
+            if conn_type != "OO":
+                continue
+            if child_id in deformer_ids and parent_id == mesh_geometry_id:
+                mesh_skins.add(child_id)
+            elif parent_id in deformer_ids and child_id == mesh_geometry_id:
+                mesh_skins.add(parent_id)
+        if mesh_skins:
+            cluster_to_skin: Dict[int, int] = {}
+            for conn_type, child_id, parent_id in conn_list:
+                if conn_type != "OO":
+                    continue
+                if child_id in cluster_ids and parent_id in deformer_ids:
+                    cluster_to_skin[child_id] = parent_id
+                elif parent_id in cluster_ids and child_id in deformer_ids:
+                    cluster_to_skin[parent_id] = child_id
+            cluster_ids = {cid: node for cid, node in cluster_ids.items()
+                           if cluster_to_skin.get(cid) in mesh_skins}
 
     for cluster_id, cluster_node in cluster_ids.items():
         bone_id = cluster_to_bone.get(cluster_id, -1)

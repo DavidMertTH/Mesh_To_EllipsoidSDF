@@ -82,6 +82,7 @@ from humanoid_joint_limits import apply_humanoid_joint_limits
 from region_budget import build_mesh_region_budget
 from widgets import SdfSlicePanel
 from optimization import OptimizationWorker
+import detail_zone_preview
 import detail_zone_stage
 from pose_correctives import PoseCorrectiveLibrary, PoseCorrectiveWorker
 from native_morph import NativeMorphDriver
@@ -1230,6 +1231,24 @@ class MainWindow(QtWidgets.QMainWindow):
         self._chk_detail_zones.toggled.connect(
             lambda on: MainWindow._on_detail_zones_toggled(self, on))
         v.addWidget(self._chk_detail_zones)
+        self._zone_preview = detail_zone_preview.ZonePreviewPanel(
+            compute=lambda: detail_zone_preview.compute_preview(
+                self, *MainWindow._primitive_budget(self)),
+            get_excluded=lambda verts: detail_zone_stage.excluded_zone_points(self, verts),
+            set_excluded=lambda points, verts: detail_zone_stage.set_excluded_zone_points(
+                self, points, verts),
+            show=self._viewer.show_detail_zones,
+            clear=self._viewer.clear_detail_zones)
+        self._zone_preview.setVisible(self._chk_detail_zones.isChecked())
+        v.addWidget(self._zone_preview)
+        self._zone_preview_timer = QtCore.QTimer(self)
+        self._zone_preview_timer.setSingleShot(True)
+        self._zone_preview_timer.setInterval(200)
+        self._zone_preview_timer.timeout.connect(self._zone_preview.refresh)
+        for signal in (self._spin_num_ellipsoids.valueChanged,
+                       self._spin_max_ellipsoids.valueChanged,
+                       self._chk_symmetry.toggled):
+            signal.connect(lambda *_: self._zone_preview_timer.start())
         self._lbl_ell_count.setStyleSheet("color: gray;")
         v.addWidget(self._lbl_ell_count)
 
@@ -1637,6 +1656,19 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_detail_zones_toggled(self, on: bool) -> None:
         self._settings["detail_zones"] = bool(on)
         app_settings.save(self._settings)
+        MainWindow._sync_zone_preview(self)
+
+    def _sync_zone_preview(self) -> None:
+        """Show the zone preview with the detail-zone switch; redraw it with new settings."""
+        panel = getattr(self, "_zone_preview", None)
+        if panel is None:
+            return
+        on = bool(self._settings.get("detail_zones", True))
+        panel.setVisible(on)
+        if not on:
+            panel.button.setChecked(False)
+        else:
+            panel.refresh()
 
     def _show_analysis(self, key: str, open_drawer: bool | None = None) -> None:
         analysis = getattr(self, "_analysis", None)
@@ -2045,6 +2077,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._chk_detail_zones.blockSignals(True)
             self._chk_detail_zones.setChecked(bool(self._settings.get("detail_zones", True)))
             self._chk_detail_zones.blockSignals(False)
+            MainWindow._sync_zone_preview(self)
             if not enabled:
                 self._viewer.clear_region_budget()
 
@@ -3216,6 +3249,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._morph_preview_timer.stop()
         self._rig_panel.stop_animation(notify=False)
         self._cancel_pending_pose_sdf()
+        if getattr(self, "_zone_preview", None) is not None:
+            self._zone_preview.invalidate()      # redrawn when the new SDF is ready
 
     def _start_systematic_after_sdf(self):
         rig = self._pending_systematic_after_sdf
@@ -3923,6 +3958,7 @@ class MainWindow(QtWidgets.QMainWindow):
             poses=values["poses"], steps=values["steps"], coverage=values["coverage"],
             hidden=values.get("hidden", 0), auto_stop=values.get("auto_stop", True),
             split=values.get("split", 0),
+            base_method=values.get("base_method", "bind"),
             ignore_buried=bool(self._settings.get("direct_fit_ignore_buried", True)),
             fast=bool(self._settings.get("direct_fit_fast", True)),
             optimize_centers=bool(self._settings.get("direct_fit_position", True)),
@@ -3930,7 +3966,10 @@ class MainWindow(QtWidgets.QMainWindow):
             optimize_rotations=flags["optimize_rotations"],
             optimize_exponents=flags["optimize_shape_exponents"],
             radii_trust=float(self._settings.get("parameter_radii_trust_factor", 6.0)),
-            motion=float(self._settings.get("direct_fit_motion", 3.0)) * 1e-4)
+            motion=float(self._settings.get("direct_fit_motion", 3.0)) * 1e-4,
+            mirror_weight=float(self._settings.get("direct_fit_mirror", 1.0)),
+            exponent_trust=float(self._settings.get("direct_fit_exponent_trust", 1.25)),
+            tip_weight=float(self._settings.get("direct_fit_tip_weight", 1.0)))
 
     def _start_direct_function_fit(self) -> None:
         """Fit the base's joint functions directly on random poses (no morph keys)."""
@@ -4773,6 +4812,8 @@ class MainWindow(QtWidgets.QMainWindow):
             if self._sdf_finalize_generation != finalize_generation:
                 return
             self._sdf_finalize_active = False
+            if api_job_id is None and getattr(self, "_zone_preview", None) is not None:
+                self._zone_preview_timer.start()
             # Chain into the fit when an API job is waiting for its SDF grid.
             if api_job_id is not None:
                 self._progress_end()
@@ -5001,6 +5042,9 @@ class MainWindow(QtWidgets.QMainWindow):
         """Budget of the next full-object fit after reserving detail zones."""
         total_num, total_max = MainWindow._primitive_budget(self)
         self._detail_zone_plan_pending = None
+        preview = getattr(self, "_zone_preview", None)
+        if preview is not None and preview.active:
+            preview.button.setChecked(False)     # the fit draws its own primitives
         try:
             num, max_count, plan = detail_zone_stage.plan_full_fit(self, total_num, total_max)
         except Exception as exc:          # zones are an optional refinement
@@ -5689,6 +5733,7 @@ class MainWindow(QtWidgets.QMainWindow):
             "pose_fit_shrink_color", "pose_fit_neutral_color",
             "pose_fit_neutral_reference", "bone_motion_poses", "direct_fit_position",
             "direct_fit_ignore_buried", "direct_fit_fast", "direct_fit_motion",
+            "direct_fit_mirror", "direct_fit_exponent_trust", "direct_fit_tip_weight",
             *detail_zone_stage.SETTING_KEYS,
         }
         ignored = sorted(

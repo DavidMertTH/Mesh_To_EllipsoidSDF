@@ -56,6 +56,8 @@ class RecordingMesh:
     submeshes: list[dict]
     frames_offset: int              # absolute file offset of the (frames, V, 3) float32 block
     note: str = ""
+    face_colors: np.ndarray | None = None   # (T, 4) linear RGBA per triangle (optional)
+    face_colors_name: str = ""
 
     @property
     def triangles(self) -> np.ndarray:
@@ -237,12 +239,17 @@ def read_recording(path) -> Recording:
             uv = read(entry["uv_offset"], "<f4", 2 * v).reshape(v, 2) if entry.get("uv_offset", -1) >= 0 else None
             colors = (read(entry["colors_offset"], "<f4", 4 * v).reshape(v, 4)
                       if entry.get("colors_offset", -1) >= 0 else None)
+            face_colors = None
+            if entry.get("face_colors_offset", -1) >= 0:
+                t = indices.size // 3
+                face_colors = read(entry["face_colors_offset"], "<f4", 4 * t).reshape(t, 4)
             recording.meshes.append(RecordingMesh(
                 name=str(entry.get("name", "Mesh")), kind=str(entry.get("kind", "simulation")),
                 path=str(entry.get("path", "")), vertex_count=v,
                 indices=indices.reshape(-1, 3), uv=uv, colors=colors,
                 submeshes=list(entry.get("submeshes", [])),
-                frames_offset=blob + int(entry["frames_offset"]), note=str(entry.get("note", ""))))
+                frames_offset=blob + int(entry["frames_offset"]), note=str(entry.get("note", "")),
+                face_colors=face_colors, face_colors_name=str(entry.get("face_colors_name", "") or "FaceColor")))
     primitives = header.get("primitives", {}) or {}
     recording.primitive_items = list(primitives.get("items", []))
     if recording.primitive_items:

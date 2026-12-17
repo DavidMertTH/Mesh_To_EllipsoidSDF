@@ -290,6 +290,87 @@ class DirectMorphFitTest(unittest.TestCase):
         self.assertLess(calm_loss, before)
         self.assertLess(calm_motion, .5 * free_motion)
 
+    def test_exponent_trust_bounds_the_pose_deltas_and_the_export(self):
+        fit = dmf.DirectFunctionFit(torch, self.rig, self.library.base, self.library.base_pose, device=DEVICE,
+                                    exponent_trust=1.25)
+        with torch.no_grad():
+            fit.W.normal_(0, 5.0)
+        idx = torch.arange(len(self.poses), device=DEVICE)
+        with torch.no_grad():
+            d = fit.deltas(self.data.features[idx])
+        bound = float(np.log(1.25))
+        self.assertLessEqual(float(d[..., 9:11].abs().max()), bound + 1e-6)
+        self.assertGreater(float(d[..., 9:11].abs().max()), .5 * bound, "the random weights reach the bound")
+        model = fit.to_model(self.data)
+        for pose in self.poses:
+            ratio = model.evaluate(pose).shape_exponents / self.library.base.shape_exponents
+            self.assertTrue(np.all(ratio <= 1.25 + 1e-4) and np.all(ratio >= 1 / 1.25 - 1e-4))
+        free = dmf.DirectFunctionFit(torch, self.rig, self.library.base, self.library.base_pose, device=DEVICE)
+        self.assertEqual(free.log_exponent_trust, 0.0)
+        self.assertEqual(dmf.DirectFitSettings().exponent_trust, 0.0)
+        with self.assertRaises(ValueError):
+            dmf.DirectFitSettings(exponent_trust=-1.0)
+
+    def test_tip_samples_catch_an_end_outside_the_skin(self):
+        base = self.library.base
+        long = BoneLocalEllipsoids(local_centers=base.local_centers, local_radii=base.local_radii * [4, 1, 1],
+                                   local_rotations=base.local_rotations, bone_assignments=base.bone_assignments,
+                                   attachment_joints=base.attachment_joints,
+                                   attachment_weights=base.attachment_weights, primitive_type=base.primitive_type,
+                                   shape_exponents=base.shape_exponents)
+        data = dmf.build_pose_data(torch, self.rig, long, self.library.base_pose, self.poses[:3], device=DEVICE,
+                                   surface=200, near=200, wide=200, scale=.01, log=None, keep_vertices=True)
+        self.assertEqual(tuple(data.vertices.shape), (3, len(self.rig.vertices), 3))
+        fit = dmf.DirectFunctionFit(torch, self.rig, long, self.library.base_pose, device=DEVICE)
+        with self.assertRaises(ValueError):
+            fit.mine_tips(self.data, .01)                     # no skinned meshes kept
+        tips = fit.mine_tips(data, .01, slots=8, tolerance=1.0)
+        self.assertEqual(tuple(tips.points.shape), (3, 8, 3))
+        valid = tips.weight > 0
+        self.assertTrue(bool(valid.any()), "the 0.6 m end pokes out of the skin")
+        self.assertTrue(bool((tips.targets[valid] > .01).all()))
+        idx = torch.arange(3, device=DEVICE)
+        with torch.no_grad():
+            c, q, log_r, log_e, _ = fit.posed(data, idx)
+            union, _ = dmf.union_distance(torch, tips.points, c, q, log_r.exp(), log_e.exp())
+            # Each probe sits at its primitive-local coordinates, its skin anchor lies |SDF| below it.
+            prim = tips.prim
+            R = dmf.quat_matrix(torch, torch.gather(q, 1, prim[..., None].expand(-1, -1, 4)))
+            r = torch.gather(log_r.exp(), 1, prim[..., None].expand(-1, -1, 3))
+            x = torch.einsum("smij,smj->smi", R, tips.local * r) + torch.gather(c, 1, prim[..., None].expand(-1, -1, 3))
+            below = tips.anchor + tips.targets[..., None] * tips.normal
+        self.assertTrue(bool((union[valid] < 1e-4).all()), "mined points lie in or on the primitive")
+        self.assertLess(float((x - tips.points)[valid].abs().max()), 1e-4)
+        self.assertLess(float((below - tips.points)[valid].abs().max()), 1e-4)
+        fit.refresh_candidates(data)
+
+        def tip_part():
+            with torch.no_grad():
+                fit.tip_weight = 0.0
+                plain, _, _ = fit.geometry(data, idx, .01)
+                fit.tip_weight = 1.0
+                with_tips, _, _ = fit.geometry(data, idx, .01)
+            return float(with_tips - plain)
+
+        before_flight = tip_part()
+        self.assertGreater(before_flight, 0.0)
+        # Shrinking and flying away from the skin must not pay off: the probes move with the
+        # primitive (fixed world points let a primitive escape the sample band, SMPL-X 2026-12-14).
+        k = int(torch.argmax(tips.targets[0] * tips.weight[0]))
+        i, n = int(tips.prim[0, k]), tips.normal[0, k]
+        data.offset[:, i] += 3.0 * float(log_r[0, i].exp().max()) * n
+        fit._base_logr[i] += float(np.log(.3))
+        self.assertGreater(tip_part(), before_flight)
+        # A second round rewrites the same tensors (a captured step keeps reading them).
+        before = tips.points.data_ptr()
+        self.assertIs(fit.mine_tips(data, .01, slots=8), tips)
+        self.assertEqual(tips.points.data_ptr(), before)
+        self.assertEqual(tips.rounds, 2)
+        # Remapping for another primitive set keeps the meshes, not the tips.
+        remapped = dmf.remap_pose_data(data, self.rig, long)
+        self.assertIs(remapped.vertices, data.vertices)
+        self.assertIsNone(remapped.tips)
+
     def test_settings_check_form_and_auto_stop(self):
         self.assertEqual(dmf.DirectFitSettings().motion, 0.0)
         with self.assertRaises(ValueError):
@@ -862,6 +943,16 @@ class DirectFitWorkflowTest(unittest.TestCase):
         self.assertEqual(dmf.DirectFitSettings().motion, 0.0)
         host._settings = {"direct_fit_motion": 0.0}
         self.assertEqual(MainWindow._direct_fit_settings(host).motion, 0.0)
+        # The app bounds the exponent deltas and mines tip samples by default; scripts keep both off.
+        self.assertEqual(app_settings.defaults()["direct_fit_exponent_trust"], 1.25)
+        self.assertEqual(app_settings.defaults()["direct_fit_tip_weight"], 1.0)
+        host._settings = {}
+        settings = MainWindow._direct_fit_settings(host)
+        self.assertEqual((settings.exponent_trust, settings.tip_weight), (1.25, 1.0))
+        host._settings = {"direct_fit_exponent_trust": 0.0, "direct_fit_tip_weight": 0.0}
+        settings = MainWindow._direct_fit_settings(host)
+        self.assertEqual((settings.exponent_trust, settings.tip_weight), (0.0, 0.0))
+        self.assertEqual(dmf.DirectFitSettings().tip_weight, 0.0)
         form = self.panel._cmb_function_form
         self.assertEqual(form.currentData(), 32, "32 units by default")
         self.assertEqual([form.itemData(i) for i in range(form.count())], [0, 16, 32])
@@ -957,6 +1048,42 @@ class DirectFitWorkflowTest(unittest.TestCase):
         self.run_fit(host)
         self.app.processEvents()
         self.assertIs(self.panel.bone_local, source, "off fits the unsplit base again")
+
+    @unittest.skipUnless(DEVICE == "cuda", "the multi-pose rounds are slow on the CPU")
+    def test_multi_pose_layout_installs_a_new_base_and_reruns_from_the_source(self):
+        import multi_pose_base as mpb
+        source = several_primitives()
+        host = self.host(PoseCorrectiveLibrary(source, [], base_pose=Pose.t_pose()))
+        panel = self.panel
+        self.assertEqual(panel.direct_fit_values()["base_method"], "bind", "the bind-pose base is the default")
+        self.assertTrue(panel.is_setting_row_visible(panel._cmb_base_method))
+        self.assertIn("function_base_method", [key for key, _w, _k in panel.pose_tool_setting_specs()])
+        panel._spin_function_split.setValue(0)
+        method = panel._cmb_base_method
+        method.setCurrentIndex(method.findData("multi_pose"))
+        self.assertEqual(MainWindow._direct_fit_settings(host).base_method, "multi_pose")
+        small = dict(poses=12, validation_poses=4, samples_per_kind=600, maintain=1, maintain_rounds=1,
+                     maintain_every=30, steps=40, final_bind_refit=30, stop_window=0)
+        with mock.patch.dict(mpb.PRESETS, {"multi_pose": {**mpb.PRESETS["multi_pose"], **small}}):
+            worker = self.run_fit(host)
+            self.app.processEvents()
+            base = panel.bone_local
+            self.assertIsNot(base, source)
+            self.assertEqual(base.num_ellipsoids, source.num_ellipsoids, "the rounds keep the count")
+            self.assertIs(base.motion_split_source, source)
+            self.assertIsNotNone(worker.multi_pose_info)
+            self.assertEqual(len(worker.multi_pose_info["rounds"]), 2)
+            self.assertIs(host._joint_function[0].base, base)
+            self.assertIn("multi-pose base layout", panel._lbl_function.text())
+            np.testing.assert_allclose(base.attachment_weights.sum(1), 1, atol=1e-5)
+
+            again = self.run_fit(host)
+            self.app.processEvents()
+            self.assertIs(again.source_base, source, "a rerun starts from the bind-pose base")
+        method.setCurrentIndex(method.findData("bind"))
+        self.run_fit(host)
+        self.app.processEvents()
+        self.assertIs(panel.bone_local, source, "bind pose fits the given base again")
 
     def test_stop_discards_the_running_fit(self):
         host = self.host(make_library(self.rig))

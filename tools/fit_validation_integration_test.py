@@ -147,6 +147,25 @@ class ValidationIntegrationTest(unittest.TestCase):
             [0, 1, 2, 3],
         )
 
+    def test_patience_zero_runs_all_steps(self) -> None:
+        """App setting 'Early stop after' 0 = off: the same flat loss never stops the fit."""
+        worker = _worker(
+            num_steps=8,
+            report_every=1,
+            validation_every=1,
+            validation_patience=0,
+            superfit=False,
+            local_fit=False,
+        )
+        with patch(
+            "optimization.evaluate_validation_loss",
+            return_value=SimpleNamespace(total=1.0),
+        ):
+            _run_direct(worker)
+        self.assertEqual(worker.validation_history[-1][0], 7)
+        with self.assertRaises(ValueError):
+            _worker(validation_patience=-1)
+
     def test_sparse_surface_fraction_above_point_eight_is_capped(self) -> None:
         values = np.concatenate((
             np.zeros(50, dtype=np.float32),

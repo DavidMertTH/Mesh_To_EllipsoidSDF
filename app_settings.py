@@ -71,6 +71,32 @@ SETTINGS_SPEC = [
              "with SuperFit every 150, 6 splits/spawns per cycle and densify\n"
              "until 60 %: −14 % Chamfer, −16 % Hausdorff-95, better on 16/16."),
         ]),
+        ("Relocation", [
+            ("relocate_at_cap", "Relocate at the cap", "bool", 0, 1, 1, 0, True,
+             "Once the primitive count reaches 'Max', split and spawn stop, so a\n"
+             "primitive the start put in the wrong place stays there (a 15-SQ\n"
+             "bunny gets 14 primitives in the body and none in the ears).\n"
+             "Relocation removes the primitive whose loss contribution is\n"
+             "smallest and spawns it again in the worst uncovered region, and\n"
+             "moves it back when the new place did not pay off.\n"
+             "ApproxBench, 10 cases with 8-30 SQ at the cap, 3 seeds: -26 %\n"
+             "Chamfer, -38 % Hausdorff-95, better on 10/10 (bunny 15: -31 %,\n"
+             "giraffe 16: -51 %, fish 16: -46 %); 150 -> 200 SQ: -1 %, same time.\n"
+             "Not used in rig (bone-aware) fits."),
+            ("relocate_per_round", "Moves per cycle", "int", 1, 20, 1, 0, 2,
+             "How many primitives may be relocated per SuperFit cycle."),
+            ("relocate_gain_ratio", "Gain / cost ratio", "float", 1.0, 10.0, 0.1, 1, 2.0,
+             "A primitive is moved only when the uncovered region's loss is at\n"
+             "least this many times the loss its removal adds."),
+            ("relocate_miss_fraction", "Miss depth (× thickness)", "float",
+             0.1, 2.0, 0.05, 2, 0.5,
+             "A surface point counts as uncovered when the primitive union lies\n"
+             "deeper inside than this share of the local feature thickness."),
+            ("relocate_min_age_rounds", "Check after (cycles)", "int", 1, 10, 1, 0, 2,
+             "A moved primitive may grow for this many cycles; then it must cover\n"
+             "at least what the removed one covered, without leaving a hole in\n"
+             "the body, or the move is undone."),
+        ]),
         ("Split", [
             ("split_per_round", "Splits per cycle", "int", 0, 50, 1, 0, 7,
              "How many oversized / bridging ellipsoids may be split per cycle."),
@@ -160,6 +186,15 @@ SETTINGS_SPEC = [
              "worse than no zone, with 16-32 primitives 2-4x better (4 figures).\n"
              "With 200 primitives a figure keeps its hand zones; with 100 or\n"
              "fewer it fits without zones. 0: every detected zone is fitted."),
+            ("detail_zone_max_core_ratio", "Zone max. core thickness", "float",
+             0.0, 50.0, 0.5, 1, 4.0,
+             "A zone whose core box cuts through a body more than this many\n"
+             "times thicker than its own features stays with the main fit\n"
+             "(ratio = 2 x deepest point in the core / zone feature diameter).\n"
+             "Hands, feet and toes: 1.8-2.6. A face on a head: 5.6-15; there the\n"
+             "seam runs across the skull, and the zone was no better than the\n"
+             "main fit (SMPL-X, 2026-12-14) while costing the body 39 SQ.\n"
+             "0: no limit."),
             ("detail_zone_voxels_per_feature", "Zone voxels per feature", "float",
              2.0, 24.0, 1.0, 1, 8.0,
              "Zone grid resolution: a zone's median feature diameter spans this\n"
@@ -233,6 +268,11 @@ SETTINGS_SPEC = [
              "Restore the checkpoint with the lowest validation loss when the\n"
              "fit finishes. Disable this to keep the final optimiser state,\n"
              "including changes made by the last local fit."),
+            ("validation_patience", "Early stop after", "int", 0, 200, 1, 0, 12,
+             "Stop the fit early when the validation loss has not improved for\n"
+             "this many validation checks in a row (one check every 100 steps,\n"
+             "counted only after growth and shape unlocks have ended).\n"
+             "0: no early stop, the fit always runs all its steps."),
         ]),
     ]),
 
@@ -352,6 +392,33 @@ SETTINGS_SPEC = [
              "rotation of the pelvis core 24° -> 12°, primitives turning more\n"
              "than 45° 28 -> 8, error +2 %; 10 = 8° / 2, error +3 %.\n"
              "0 = off (the fits before 2026-12-07)."),
+            ("direct_fit_mirror", "Mirror tie", "float", 0.0, 100.0, 0.5, 1, 1.0,
+             "Keeps left/right twins mirror images of each other on a mirror-\n"
+             "symmetric mesh. Half of the training poses are the mirror images\n"
+             "of the other half, the bind refit of the motion split keeps the\n"
+             "twins (and the midline primitives) exactly symmetric, and this\n"
+             "weight ties the twins' joint functions: a twin in a pose must\n"
+             "match the mirror image of its partner in the mirrored pose.\n"
+             "Without it the SMPL-X twins drifted up to 0.86x their smallest\n"
+             "radius apart. 0 = off (the fits before 2026-12-14)."),
+            ("direct_fit_exponent_trust", "Exponent trust factor", "float", 0.0, 4.0, 0.05, 2, 1.25,
+             "How far the joint functions may change a superquadric's shape\n"
+             "exponents in a pose: at most ×/÷ this factor of the bind value.\n"
+             "With free exponents an end that pokes out of the skin (an\n"
+             "upper-arm SQ through the shoulder when the arm moves) turns\n"
+             "into a thin point the fit samples barely meet, instead of being\n"
+             "pulled back. T-Pose rig, 3 seeds: free = 0.072 % error, worst\n"
+             "protrusion per pose 40 mm; 1.25 = 0.065 %, 26 mm; 1.1 = 0.066 %,\n"
+             "24 mm. 0 or 1 = free (the fits before 2026-12-14)."),
+            ("direct_fit_tip_weight", "Tip samples", "float", 0.0, 10.0, 0.5, 1, 1.0,
+             "Catches primitive ends far outside the skin. The fit samples lie\n"
+             "in a band of a few voxels around the skin; every 250 steps the\n"
+             "axis ends of all primitives in all training poses are checked\n"
+             "against the skinned mesh, and those outside become extra\n"
+             "samples that the primitive must not cover. With exponent trust\n"
+             "1.25: worst protrusion max 54 -> 46 mm, poses with an end more\n"
+             "than 40 mm out 10 -> 4 %, same error; training ~20 s longer.\n"
+             "3 was worse than 1. 0 = off."),
         ]),
     ]),
 

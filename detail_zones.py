@@ -52,6 +52,7 @@ class DetailZone:
     mirror_of: Optional[int] = None   # source zone this one is reflected from
     mirror_axis: Optional[int] = None
     mirror_plane: float = 0.0
+    core_ratio: float = 0.0   # thickest body in the core / median diameter (core_thickness_ratios)
 
     @property
     def center(self) -> np.ndarray:
@@ -133,7 +134,14 @@ def exact_vertex_diameters(vertices: np.ndarray, faces: np.ndarray, query: Query
         b = min(len(v), a + int(chunk))
         pts = (v[a:b, None, :] - ts[None, :, None] * n[a:b, None, :]).reshape(-1, 3)
         depth = -np.asarray(query(np.ascontiguousarray(pts))).reshape(b - a, len(ts))
-        inside = depth >= 0.95 * ts[None, :]
+        # On a coarse mesh the vertex normal leans against the faces around
+        # it (fingertips, toes: 20-30 deg on SMPL-X), so the depth grows only
+        # as t * cos(lean).  Measure that slope at the first step and compare
+        # against it; otherwise half of the SMPL-X hand and foot vertices
+        # failed at the first step and got the minimum diameter (0.04 % of
+        # the height instead of 0.5-1 %, 2026-12-14).
+        slope = np.clip(depth[:, :1] / ts[0], 0.5, 1.0)
+        inside = depth >= 0.95 * slope * ts[None, :]
         first_fail = np.argmax(~inside, axis=1)
         first_fail[inside.all(axis=1)] = len(ts)
         out[a:b] = 2.0 * ts[np.clip(first_fail - 1, 0, len(ts) - 1)]
@@ -424,6 +432,84 @@ def pair_mirrored_zones(zones: Sequence[DetailZone], vertices: np.ndarray,
         best.mirror_axis = int(axis)
         best.mirror_plane = float(plane)
         used.update((zone.index, best.index))
+
+
+def core_thickness_ratios(zones: Sequence[DetailZone], query: Query, *,
+                          resolution: int = 24) -> None:
+    """Set ``zone.core_ratio``: thickest body inside the core box / zone feature diameter.
+
+    Twice the deepest interior distance on a ``resolution``^3 lattice over the
+    core box, divided by the zone's median feature diameter.  A hand, a foot
+    or toes stay near 2 (the palm or the forefoot is about as thick as the
+    fingers or toes).  A box over a face reaches through the skull (SMPL-X:
+    5.6 for the face alone, 14.7 with the ears merged in): the seam to the main
+    fit then runs across the whole head instead of a thin limb, and the zone
+    fit was no better than the main fit there while it took the body's
+    primitives (2026-12-14).
+    """
+    for zone in zones:
+        axes = [np.linspace(zone.core_lo[k], zone.core_hi[k], int(resolution), dtype=np.float32)
+                for k in range(3)]
+        X, Y, Z = np.meshgrid(*axes, indexing="ij")
+        pts = np.ascontiguousarray(np.stack([X, Y, Z], axis=-1).reshape(-1, 3))
+        depth = max(0.0, -float(np.min(np.asarray(query(pts)))))
+        zone.core_ratio = 2.0 * depth / max(float(zone.median_diameter), 1e-12)
+
+
+def thick_core_points(zones: Sequence[DetailZone], max_ratio: float) -> list:
+    """Zone keys (core centres) of the zones whose core cuts through a thicker body.
+
+    ``max_ratio`` <= 0 keeps every zone.  For ``drop_zones``, which drops a
+    mirror pair as a whole.
+    """
+    if not max_ratio or float(max_ratio) <= 0.0:
+        return []
+    return [0.5 * (np.asarray(z.core_lo, np.float32) + np.asarray(z.core_hi, np.float32))
+            for z in zones if float(z.core_ratio) > float(max_ratio)]
+
+
+def zone_groups(zones: Sequence[DetailZone]) -> list:
+    """Zones grouped as fitted: a source zone first, then the zones mirrored from it."""
+    by_index = {z.index: z for z in zones}
+    groups: dict = {}
+    for zone in zones:
+        root = zone.mirror_of if zone.mirror_of in by_index else zone.index
+        groups.setdefault(root, []).append(zone)
+    return [sorted(g, key=lambda z: z.mirror_of is not None) for g in groups.values()]
+
+
+def zone_matches(zone: DetailZone, points) -> bool:
+    """Whether one of ``points`` (zone keys: core-box centres) lies in the zone's core box."""
+    for p in points if points is not None else ():
+        p = np.asarray(p, np.float32).reshape(3)
+        if np.all(p >= zone.core_lo) and np.all(p <= zone.core_hi):
+            return True
+    return False
+
+
+def drop_zones(zones: Sequence[DetailZone], points) -> list:
+    """The zones without those switched off by the user, re-indexed.
+
+    ``points`` are the core-box centres of the switched-off zones (they stay
+    valid when the zones are detected again with other settings).  A mirror
+    pair is fitted once, so it is kept or dropped as a whole.
+    """
+    if points is None or len(points) == 0:
+        return list(zones)
+    drop = set()
+    for group in zone_groups(zones):
+        if any(zone_matches(z, points) for z in group):
+            drop.update(z.index for z in group)
+    keep = [z for z in zones if z.index not in drop]
+    remap = {z.index: i for i, z in enumerate(keep)}
+    for zone in keep:
+        if zone.mirror_of is not None:
+            zone.mirror_of = remap.get(zone.mirror_of)
+            if zone.mirror_of is None:
+                zone.mirror_axis = None
+    for zone in keep:
+        zone.index = remap[zone.index]
+    return keep
 
 
 def find_mirror_pairs(zones: Sequence[DetailZone], vertices: np.ndarray, faces: np.ndarray,

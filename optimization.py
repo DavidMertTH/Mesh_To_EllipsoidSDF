@@ -1737,6 +1737,28 @@ def _grid_voxel_center(tid: int, origin: wp.vec3, dx: float,
 
 
 @wp.kernel
+def _sq_distance_matrix_kernel(
+    centers: wp.array(dtype=wp.vec3),
+    radii: wp.array(dtype=wp.vec3),
+    rot_flat: wp.array(dtype=wp.float32),
+    eps: wp.array(dtype=wp.float32),
+    bend: wp.array(dtype=wp.float32),
+    points: wp.array(dtype=wp.vec3),
+    out: wp.array2d(dtype=wp.float32),
+):
+    """Distance of every superquadric ``i`` at every point ``j`` (no refine)."""
+    i, j = wp.tid()
+    base = i * 4
+    q = wp.normalize(wp.quat(
+        rot_flat[base + 0], rot_flat[base + 1],
+        rot_flat[base + 2], rot_flat[base + 3]))
+    be = i * 2
+    out[i, j] = _bent_sq_distance(
+        points[j], centers[i], radii[i], q,
+        eps[be], eps[be + 1], bend[be], bend[be + 1])
+
+
+@wp.kernel
 def _sq_union_argmin_points(
     centers: wp.array(dtype=wp.vec3),
     radii: wp.array(dtype=wp.vec3),
@@ -3297,6 +3319,13 @@ class OptimizationWorker(QtCore.QThread):
         spawn_per_round: int = 3,
         spawn_underrep: bool = True,
         spawn_fill_budget: bool = False,
+        relocate_at_cap: bool = False,
+        relocate_per_round: int = 2,
+        relocate_gain_ratio: float = 2.0,
+        relocate_min_age_rounds: int = 2,
+        relocate_eval_samples: int = 24576,
+        relocate_miss_fraction: float = 0.5,
+        relocate_void_tolerance: float = 0.015,
         split_enabled: bool = True,
         split_per_round: int = 7,
         split_margin_vox: float = 0.5,
@@ -3593,10 +3622,12 @@ class OptimizationWorker(QtCore.QThread):
             if validation_every is not None
             else max(5 * int(report_every), 100),
         )
-        if validation_patience is not None and int(validation_patience) <= 0:
-            raise ValueError("validation_patience must be positive or None")
+        if validation_patience is not None and int(validation_patience) < 0:
+            raise ValueError("validation_patience must be non-negative or None")
+        # None or 0: no early stop, the fit runs all its steps (app setting
+        # "Early stop after", 0 = off).
         self._validation_patience = (
-            None if validation_patience is None else int(validation_patience))
+            None if not validation_patience else int(validation_patience))
         if not np.isfinite(validation_min_delta) or float(validation_min_delta) < 0.0:
             raise ValueError("validation_min_delta must be finite and non-negative")
         self._validation_min_delta = float(validation_min_delta)
@@ -3671,6 +3702,25 @@ class OptimizationWorker(QtCore.QThread):
         # severity floor when too few regions reach it, so the primitive budget
         # does not stay unused on shapes the detectors consider "covered".
         self._spawn_fill_budget = bool(spawn_fill_budget)
+        # At the primitive cap no split/spawn can happen, so a primitive the
+        # start put in the wrong place stays there.  Relocation removes the
+        # primitive whose loss contribution is smallest and spawns it again in
+        # the worst uncovered cluster when that cluster costs ``gain_ratio``
+        # times more (see ``_plan_relocations``).
+        self._relocate_at_cap = bool(relocate_at_cap)
+        self._relocate_per_round = max(0, int(relocate_per_round))
+        self._relocate_gain_ratio = max(1.0, float(relocate_gain_ratio))
+        self._relocate_min_age_rounds = max(0, int(relocate_min_age_rounds))
+        self._relocate_eval_samples = max(1024, int(relocate_eval_samples))
+        self._relocate_miss_fraction = max(0.0, float(relocate_miss_fraction))
+        self._relocate_void_tolerance = max(0.0, float(relocate_void_tolerance))
+        self._relocation_inside_cache = None
+        self._relocation_eval_cache = None
+        self._relocation_births: dict[int, int] = {}
+        self._relocation_log: list[tuple] = []
+        self._relocation_pending: list[dict] = []
+        self._relocation_tabu: list[tuple] = []
+        self._relocation_pins: list[tuple] = []
         self._split_enabled = split_enabled
         self._split_per_round = split_per_round
         self._split_margin_vox = split_margin_vox
@@ -3819,8 +3869,6 @@ class OptimizationWorker(QtCore.QThread):
         self._thickness_flat = None     # dilated flat thickness (built lazily)
         self._thickness_margin_np = None
         self._thickness_margin_source_id = None
-        self._spawn_thickness_np = None
-        self._spawn_thickness_source_id = None
         self._flat_weight = flat_weight
         self._flat_min_ratio = flat_min_ratio
         # Needle limit: longest / median axis.  Capsules are long by design
@@ -6315,6 +6363,49 @@ class OptimizationWorker(QtCore.QThread):
             return _sq_signed_distance_batch(c, r, q, e, p, b)
         return self._ellipsoid_sdf_np_batch(c, r, q, p)
 
+    def _primitive_sdf_matrix(
+        self,
+        centers: np.ndarray,
+        radii: np.ndarray,
+        rotations: np.ndarray,
+        points: np.ndarray,
+        eps: np.ndarray | None = None,
+        bend: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """``(E, P)`` primitive distances, on the GPU for superquadrics.
+
+        Same first-order distance as :meth:`_primitive_sdf_np_batch` (the
+        Warp function of the training loss), for the relocation passes that
+        evaluate every primitive at tens of thousands of points each round:
+        with 200 superquadrics the NumPy matrix took ~0.5 s per call.
+        """
+        c = np.ascontiguousarray(centers, dtype=np.float32).reshape(-1, 3)
+        p = np.ascontiguousarray(points, dtype=np.float32).reshape(-1, 3)
+        if (not self._superquadric or len(c) == 0 or len(p) == 0
+                or not wp.get_device(device).is_cuda):
+            return self._primitive_sdf_np_batch(c, radii, rotations, p, eps, bend)
+        e, b = self._shape_state_np(len(c), eps, bend)
+        wp_c = wp.array(c, dtype=wp.vec3, device=device)
+        wp_r = wp.array(np.ascontiguousarray(radii, dtype=np.float32).reshape(-1, 3),
+                        dtype=wp.vec3, device=device)
+        wp_q = wp.array(np.ascontiguousarray(rotations, dtype=np.float32).reshape(-1),
+                        dtype=wp.float32, device=device)
+        wp_e = wp.array(np.ascontiguousarray(e, dtype=np.float32).reshape(-1),
+                        dtype=wp.float32, device=device)
+        wp_b = wp.array(np.ascontiguousarray(b, dtype=np.float32).reshape(-1),
+                        dtype=wp.float32, device=device)
+        out = np.empty((len(c), len(p)), dtype=np.float32)
+        chunk = max(1, min(len(p), 33_554_432 // len(c)))      # ≤ 128 MiB a launch
+        for start in range(0, len(p), chunk):
+            stop = min(start + chunk, len(p))
+            wp_p = wp.array(p[start:stop], dtype=wp.vec3, device=device)
+            wp_out = wp.empty((len(c), stop - start), dtype=wp.float32, device=device)
+            wp.launch(_sq_distance_matrix_kernel, dim=(len(c), stop - start),
+                      inputs=[wp_c, wp_r, wp_q, wp_e, wp_b, wp_p, wp_out],
+                      device=device, record_tape=False)
+            out[:, start:stop] = wp_out.numpy()
+        return out
+
     def _primitive_sdf_np(
         self,
         center: np.ndarray,
@@ -6414,6 +6505,41 @@ class OptimizationWorker(QtCore.QThread):
             k = np.abs(np.asarray(bend, dtype=np.float64).reshape(2))
             bound += 0.5 * float(np.linalg.norm(k)) * float(r[2] * r[2])
         return bound
+
+    def _primitive_reach(
+        self,
+        radii: np.ndarray,
+        eps: np.ndarray | None = None,
+        bend: np.ndarray | None = None,
+    ) -> float:
+        """Distance from the centre to the farthest surface point.
+
+        Unlike :meth:`_primitive_bound_radius` (the corner of the bounding
+        box, up to √3 too large for an ellipsoid) this is the true size of
+        the shape: the largest radius for an ellipsoid, the box corner only
+        for a box-like superquadric, plus the bend offset.
+        """
+        r = np.abs(np.asarray(radii, dtype=np.float64).reshape(3))
+        if not self._superquadric or eps is None:
+            return float(np.max(r))
+        e1, e2 = np.clip(np.asarray(eps, dtype=np.float64).reshape(2), 1.0e-3, 10.0)
+        # Parameter grid through the axes and the diagonals (π/4 multiples).
+        eta = np.linspace(-0.5 * np.pi, 0.5 * np.pi, 17)
+        omega = np.linspace(-np.pi, np.pi, 33)
+        ce, se = np.cos(eta)[:, None], np.sin(eta)[:, None]
+        co, so = np.cos(omega)[None, :], np.sin(omega)[None, :]
+
+        def spow(v, p):
+            return np.sign(v) * np.abs(v) ** p
+
+        x = r[0] * spow(ce, e1) * spow(co, e2)
+        y = r[1] * spow(ce, e1) * spow(so, e2)
+        z = np.broadcast_to(r[2] * spow(se, e1), x.shape)
+        if bend is not None:
+            k = np.asarray(bend, dtype=np.float64).reshape(2)
+            x = x + 0.5 * k[0] * z * z
+            y = y + 0.5 * k[1] * z * z
+        return float(np.sqrt(np.max(x * x + y * y + z * z)))
 
     def _primitive_aabbs(
         self,
@@ -7271,12 +7397,56 @@ class OptimizationWorker(QtCore.QThread):
         thick = self._thickness_np
         if thick is None:
             return None
-        if (self._spawn_thickness_np is None
-                or self._spawn_thickness_source_id != id(thick)):
-            self._spawn_thickness_np = dilate_zeros(
-                np.asarray(thick, dtype=np.float32), iters=3)
-            self._spawn_thickness_source_id = id(thick)
-        return self._grid_values(self._spawn_thickness_np, points)
+        return self._dilated_values_at(thick, points, iters=3)
+
+    _L1_SHELLS: dict[int, np.ndarray] = {}
+
+    @classmethod
+    def _l1_shell(cls, d: int) -> np.ndarray:
+        """Voxel offsets ``(dz, dy, dx)`` at Manhattan distance exactly ``d``."""
+        shell = cls._L1_SHELLS.get(int(d))
+        if shell is None:
+            r = np.arange(-d, d + 1)
+            o = np.stack(np.meshgrid(r, r, r, indexing="ij"), axis=-1).reshape(-1, 3)
+            shell = o[np.abs(o).sum(axis=1) == d].astype(np.int64)
+            cls._L1_SHELLS[int(d)] = shell
+        return shell
+
+    def _dilated_values_at(self, field: np.ndarray, world_pts: np.ndarray,
+                           iters: int) -> np.ndarray:
+        """``dilate_zeros(field, iters)`` read at points, without the full grid.
+
+        ``iters`` rounds of the 6-neighbour max fill a zero voxel with the
+        largest value among the non-zero voxels at the smallest Manhattan
+        distance (at most ``iters``), so only those shells are read.  Dilating
+        the whole 512³ thickness field took ~6 s and several 400 MB copies.
+        """
+        field = np.asarray(field)
+        pts = np.asarray(world_pts, dtype=np.float32).reshape(-1, 3)
+        q = (pts - self._origin) / float(self._dx)
+        hi = np.array([self._nx - 1, self._ny - 1, self._nz - 1])
+        ijk = np.clip(np.floor(q).astype(np.int64), 0, hi)
+        x, y, z = ijk[:, 0], ijk[:, 1], ijk[:, 2]
+        values = np.asarray(field[z, y, x], dtype=np.float32).copy()
+        todo = np.flatnonzero(values == 0.0)
+        shape = np.array(field.shape, dtype=np.int64)
+        for d in range(1, int(iters) + 1):
+            if len(todo) == 0:
+                break
+            off = self._l1_shell(d)
+            zz = z[todo, None] + off[None, :, 0]
+            yy = y[todo, None] + off[None, :, 1]
+            xx = x[todo, None] + off[None, :, 2]
+            valid = ((zz >= 0) & (zz < shape[0]) & (yy >= 0) & (yy < shape[1])
+                     & (xx >= 0) & (xx < shape[2]))
+            near = np.where(valid, field[np.clip(zz, 0, shape[0] - 1),
+                                         np.clip(yy, 0, shape[1] - 1),
+                                         np.clip(xx, 0, shape[2] - 1)], 0.0)
+            near = np.where(near != 0.0, near, -np.inf).max(axis=1)
+            found = np.isfinite(near)
+            values[todo[found]] = near[found]
+            todo = todo[~found]
+        return values
 
     def _inward_normal_at(self, point: np.ndarray) -> np.ndarray | None:
         """Unit vector into the mesh (negative target-SDF gradient), if reliable."""
@@ -8669,6 +8839,465 @@ class OptimizationWorker(QtCore.QThread):
                 out_q.astype(np.float32), out_e.astype(np.float32),
                 out_b.astype(np.float32), n_merged)
 
+    def _relocation_eval_set(self):
+        """Fixed points from the training distribution (target, thickness).
+
+        The same stratified sampler as the validation hold-out, only larger, so
+        loss sums over these points are sums of the training objective.
+        """
+        if self._relocation_eval_cache is None:
+            saved = self._validation_sample_size
+            try:
+                self._validation_sample_size = int(self._relocate_eval_samples)
+                sample = self._build_validation_sample()
+            finally:
+                self._validation_sample_size = saved
+            pts = np.ascontiguousarray(sample.points, dtype=np.float32).reshape(-1, 3)
+            target = np.asarray(sample.values, dtype=np.float32).reshape(-1)
+            thick = (None if sample.thickness is None
+                     else np.asarray(sample.thickness, dtype=np.float32).reshape(-1))
+            # Feature size per point for the miss test: surface points read
+            # the thickness of the feature they belong to (dilated field).
+            feature = (np.zeros(len(pts), np.float32) if thick is None
+                       else np.array(thick, dtype=np.float32, copy=True))
+            grown = self._spawn_thickness_at(pts)
+            if grown is not None:
+                feature = np.maximum(feature, np.asarray(grown, np.float32).reshape(-1))
+            known = feature > 0.0
+            fill = float(np.median(feature[known])) if np.any(known) else 0.0
+            feature[~known] = fill
+            self._relocation_eval_cache = (pts, target, thick, feature)
+        return self._relocation_eval_cache
+
+    def _relocation_inside_points(self) -> np.ndarray:
+        """Voxel centres deeper inside the mesh than the training band (cached)."""
+        if self._relocation_inside_cache is None:
+            band = float(self._surface_band_vox) * float(self._dx)
+            flat = np.flatnonzero(self._sdf_target_np.ravel() < -band)
+            count = min(len(flat), int(self._relocate_eval_samples) // 3)
+            if count > 0:
+                rng = np.random.default_rng(0x5EED)
+                flat = rng.choice(flat, count, replace=False)
+                self._relocation_inside_cache = self._grid_points_from_flat(
+                    flat.astype(np.int64)).astype(np.float32)
+            else:
+                self._relocation_inside_cache = np.empty((0, 3), np.float32)
+        return self._relocation_inside_cache
+
+    @staticmethod
+    def _point_spacing(points: np.ndarray, probes: int = 512) -> float:
+        """Median distance to the 4th-nearest neighbour (sampled probes)."""
+        pts = np.asarray(points, dtype=np.float32).reshape(-1, 3)
+        if len(pts) < 5:
+            return 0.0
+        rng = np.random.default_rng(0)
+        sel = (rng.choice(len(pts), probes, replace=False)
+               if len(pts) > probes else np.arange(len(pts)))
+        d2 = np.sum((pts[sel, None, :] - pts[None, :, :]) ** 2, axis=2)
+        d2.sort(axis=1)
+        return float(np.sqrt(np.median(d2[:, 4])))
+
+    @staticmethod
+    def _cell_components(points: np.ndarray, link: float) -> np.ndarray:
+        """Connected components of points whose cells (size ``link``) touch.
+
+        Points closer than ``link`` always share a component; points further
+        apart than ``2·√3·link`` never touch directly.
+        """
+        pts = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+        if len(pts) == 0:
+            return np.empty(0, dtype=np.int64)
+        cells = np.floor(pts / max(float(link), 1.0e-12)).astype(np.int64)
+        uniq, inverse = np.unique(cells, axis=0, return_inverse=True)
+        inverse = np.asarray(inverse).reshape(-1)
+        index = {tuple(c): i for i, c in enumerate(uniq.tolist())}
+        offsets = [(a, b, c) for a in (-1, 0, 1) for b in (-1, 0, 1)
+                   for c in (-1, 0, 1) if (a, b, c) != (0, 0, 0)]
+        comp = np.full(len(uniq), -1, dtype=np.int64)
+        n_comp = 0
+        for start in range(len(uniq)):
+            if comp[start] >= 0:
+                continue
+            comp[start] = n_comp
+            stack = [start]
+            while stack:
+                cur = stack.pop()
+                cx, cy, cz = uniq[cur]
+                for ox, oy, oz in offsets:
+                    nb = index.get((int(cx + ox), int(cy + oy), int(cz + oz)))
+                    if nb is not None and comp[nb] < 0:
+                        comp[nb] = n_comp
+                        stack.append(nb)
+            n_comp += 1
+        return comp[inverse]
+
+    def _relocation_young_rows(self, n: int, step: int) -> np.ndarray:
+        """Rows born less than ``relocate_min_age_rounds`` SuperFit rounds ago."""
+        ids = getattr(self, "_primitive_ids", None)
+        young = np.zeros(n, dtype=bool)
+        if ids is None or len(ids) != n:
+            return young
+        births = self._relocation_births
+        first_round = not births
+        parents = getattr(self, "_primitive_id_parent", None) or {}
+        for row, pid in enumerate(np.asarray(ids, dtype=np.int64)):
+            if int(pid) not in births:
+                # A fresh id copied from an existing row (the symmetric layout
+                # rebuilds a mirror from its source every round) inherits that
+                # row's age; counting it as new kept up to 6 of 15 horse
+                # primitives "young" for the whole fit, which blocked every
+                # cluster next to them (a missing leg pair was never fixed).
+                parent = parents.get(int(pid))
+                seen: set[int] = set()
+                while parent is not None and parent not in births and parent not in seen:
+                    seen.add(parent)
+                    parent = parents.get(parent)
+                if parent is not None and parent in births:
+                    births[int(pid)] = births[parent]
+            born = births.setdefault(int(pid), 0 if first_round else int(step))
+            young[row] = (int(step) - born) < (
+                self._relocate_min_age_rounds * max(1, int(self._superfit_every)))
+        return young
+
+    def _relocation_groups(self, centers) -> list[np.ndarray] | None:
+        """Rows that move together: single rows, or mirror pairs under symmetry.
+
+        Under symmetry the population is ``[on_plane | source | mirror]`` and
+        only ``source`` + its mirror can be moved (an on-plane row frees one
+        slot, but a mirrored spawn needs two).  ``None`` when the arrays do not
+        follow that layout (rows were deleted earlier in this round).
+        """
+        n = len(centers)
+        if not (self._symmetry_enabled and self._sym_axis is not None):
+            return [np.array([i]) for i in range(n)]
+        n_op, n_so = int(self._sym_n_op), int(self._sym_n_so)
+        if n_so <= 0 or n != n_op + 2 * n_so:
+            return None
+        a, plane = int(self._sym_axis), float(self._sym_plane)
+        src = np.asarray(centers[n_op:n_op + n_so], dtype=np.float64).copy()
+        src[:, a] = 2.0 * plane - src[:, a]
+        mir = np.asarray(centers[n_op + n_so:], dtype=np.float64)
+        if float(np.max(np.linalg.norm(src - mir, axis=1))) > 2.0 * float(self._dx):
+            return None
+        return [np.array([n_op + k, n_op + n_so + k]) for k in range(n_so)]
+
+    @staticmethod
+    def _relocation_fallback(sdf, alive, groups):
+        """Per point: the nearest live value, the value without the nearest
+        primitive's group, and that group's index (``len(groups)`` for rows
+        outside every group, i.e. on-plane rows under symmetry).
+
+        ``sdf`` is the (rows, points) matrix of primitive values.  The
+        fallback is the next live primitive outside the group (the
+        third-nearest when the second is the mirror partner).
+        """
+        n = len(sdf)
+        row_group = np.full(n, len(groups), dtype=np.int64)
+        partner = np.full(n, -1, dtype=np.int64)
+        for g, rows in enumerate(groups):
+            row_group[rows] = g
+            if len(rows) == 2:
+                partner[rows[0]], partner[rows[1]] = rows[1], rows[0]
+        live = np.where(np.asarray(alive, bool)[:, None], sdf, np.inf)
+        k3 = min(3, n)
+        idx3 = np.argpartition(live, k3 - 1, axis=0)[:k3]
+        val3 = np.take_along_axis(live, idx3, axis=0)
+        order3 = np.argsort(val3, axis=0)
+        idx3 = np.take_along_axis(idx3, order3, axis=0)
+        val3 = np.take_along_axis(val3, order3, axis=0)
+        first = idx3[0]
+        fallback = (np.where(idx3[1] == partner[first], val3[2], val3[1])
+                    if k3 >= 3 else val3[1])
+        fallback = np.where(np.isfinite(fallback), fallback, 10.0)
+        return val3[0], fallback, row_group[first]
+
+    def _relocation_group_costs(self, sdf, alive, groups, target, thick) -> np.ndarray:
+        """Loss increase when each group is removed (``inf`` for dead groups).
+
+        Points whose nearest live primitive is in the group fall back to the
+        nearest live primitive outside it (:meth:`_relocation_fallback`).
+        Rows outside every group (on-plane under symmetry) are never removed.
+        """
+        nearest, fallback, bins = self._relocation_fallback(sdf, alive, groups)
+        delta = (self._fit_loss_np(fallback, target, thick)
+                 - self._fit_loss_np(nearest, target, thick))
+        cost = np.bincount(bins, weights=delta, minlength=len(groups) + 1)[:len(groups)]
+        dead = [g for g, rows in enumerate(groups) if not np.all(alive[rows])]
+        cost[dead] = np.inf
+        return cost
+
+    def _relocation_verify_steps(self) -> int:
+        return max(1, self._relocate_min_age_rounds) * max(1, int(self._superfit_every))
+
+    def _undo_failed_relocations(self, centers, radii, rotations, eps, bend, lineage, step):
+        """Move a relocated primitive back when its new place did not pay off.
+
+        ``relocate_min_age_rounds`` rounds after a move, the spawned primitive
+        (the youngest one next to the spawn seed) must cover at least the loss
+        the removed primitive covered (both measured like
+        :meth:`_relocation_group_costs`).  Otherwise it is removed again and
+        the old primitive comes back with its old parameters; the spot is
+        remembered and never used again in this fit.  This catches clusters no
+        single convex primitive can cover (a curved handle: the spawn becomes
+        a short stick) and wrong targets (holes of open meshes).
+
+        The move is undone as well when the body now has a hole where the
+        removed primitive was: deep interior samples it covered that were
+        covered at the move and are not any more (more than
+        ``relocate_void_tolerance`` of them).  Training samples only the
+        surface band, so such a cavity is never filled again (bunny, 30 SQ:
+        3.3 % of the interior samples, Hausdorff-95 ×7; moves that paid off
+        left at most 0.6 %, which the neighbours fill later).  Then the spawn
+        spot stays open for later moves, and the restored primitive is pinned
+        (never moved again).
+
+        Returns the arrays, the lineage and the number of undone moves.
+        """
+        n = len(centers)
+        eps, bend = self._shape_state_np(n, eps, bend)
+        self._relocation_young_rows(n, step)          # registers births
+        pending = self._relocation_pending
+        if not pending:
+            return centers, radii, rotations, eps, bend, lineage, 0
+        verify = self._relocation_verify_steps()
+        due = [p for p in pending if step - p["step"] >= verify]
+        if not due:
+            return centers, radii, rotations, eps, bend, lineage, 0
+        due_ids = {id(p) for p in due}
+        groups = self._relocation_groups(centers)
+        ids = getattr(self, "_primitive_ids", None)
+        if groups is None or ids is None or len(ids) != n:
+            if all(step - p["step"] >= 2 * verify for p in due):
+                self._relocation_pending = [p for p in pending if id(p) not in due_ids]
+            return centers, radii, rotations, eps, bend, lineage, 0
+        self._relocation_pending = [p for p in pending if id(p) not in due_ids]
+        pts, target, thick, _feature = self._relocation_eval_set()
+        sdf = self._primitive_sdf_matrix(centers, radii, rotations, pts, eps, bend)
+        cost = self._relocation_group_costs(sdf, np.ones(n, bool), groups, target, thick)
+        inside_pts = self._relocation_inside_points()
+        covered_now = (np.min(self._primitive_sdf_matrix(
+            centers, radii, rotations, inside_pts, eps, bend), axis=0) < 0.0
+            if len(inside_pts) else np.zeros(0, dtype=bool))
+        births = np.array([self._relocation_births.get(int(i), 0) for i in ids])
+        row_group = np.full(n, -1, dtype=np.int64)
+        for g, rows in enumerate(groups):
+            row_group[rows] = g
+        drop: list[int] = []
+        restore: list[tuple] = []
+        n_undone = 0
+        for p in due:
+            born_after = np.flatnonzero((births > p["step"]) & (row_group >= 0))
+            if len(born_after) == 0:
+                self._relocation_tabu.append((p["seed"], p["tabu_radius"]))
+                continue
+            d = np.linalg.norm(centers[born_after] - p["seed"][None], axis=1)
+            row = int(born_after[int(np.argmin(d))])
+            g = int(row_group[row])
+            realized = float(cost[g])
+            hole = 0
+            if p.get("inside_cover") is not None and len(covered_now):
+                opened = np.flatnonzero(p["inside_cover"] & ~covered_now)
+                if len(opened):
+                    c, r, q, e, b = p["params"]
+                    old_sdf = self._primitive_sdf_matrix(c, r, q, inside_pts[opened], e, b)
+                    hole = int(np.count_nonzero(np.min(old_sdf, axis=0) < 0.0))
+            paid_off = realized >= float(p["cost"])
+            no_hole = hole <= self._relocate_void_tolerance * len(covered_now)
+            self._relocation_log.append(
+                ("verify", int(step), int(p["step"]), realized, float(p["cost"]), hole,
+                 bool(paid_off and no_hole)))
+            if paid_off and no_hole:
+                continue
+            if paid_off:
+                # The new place was good; the old one must stay covered.
+                c_old, r_old = p["params"][0], p["params"][1]
+                for k in range(len(c_old)):
+                    self._relocation_pins.append(
+                        (np.asarray(c_old[k], np.float32), float(np.max(np.abs(r_old[k])))))
+            else:
+                self._relocation_tabu.append((p["seed"], p["tabu_radius"]))
+            drop.extend(int(r) for r in groups[g])
+            restore.append(p["params"])
+            n_undone += 1
+        if not n_undone:
+            return centers, radii, rotations, eps, bend, lineage, 0
+        keep = np.ones(n, dtype=bool)
+        keep[np.asarray(drop, dtype=int)] = False
+        parts = [(centers[keep], radii[keep], rotations[keep], eps[keep], bend[keep])]
+        parts += [tuple(np.asarray(v, np.float32) for v in params) for params in restore]
+        centers, radii, rotations, eps, bend = (
+            np.concatenate([part[k] for part in parts], axis=0).astype(np.float32)
+            for k in range(5))
+        n_restored = sum(len(params[0]) for params in restore)
+        lineage = np.concatenate([lineage[keep], np.full(n_restored, -1, dtype=np.int64)])
+        return centers, radii, rotations, eps, bend, lineage, n_undone
+
+    def _plan_relocations(self, centers, radii, rotations, eps, bend, step):
+        """Pick primitives to move from where they are least useful to where
+        the fit misses most, for a population that is at its cap.
+
+        All values are sums of the training objective (:meth:`_fit_loss_np`)
+        over a fixed sample of the training distribution
+        (:meth:`_relocation_eval_set`):
+
+        * the *cost* of a primitive (a mirror pair under symmetry) is the loss
+          increase when it is removed (:meth:`_relocation_group_costs`);
+        * a *miss cluster* is a connected set of points where the union lies
+          deeper inside the target surface than ``relocate_miss_fraction`` of
+          the local feature thickness (at least two voxels); its *gain* is the
+          loss on those points, i.e. what a primitive covering it could win
+          (plus its mirror cluster under symmetry, which the mirrored spawn
+          covers too).
+
+        The worst cluster gets the cheapest primitive when its gain is at least
+        ``relocate_gain_ratio`` times that cost; up to ``relocate_per_round``
+        moves per round, costs re-evaluated after each removal.  Primitives
+        born in the last ``relocate_min_age_rounds`` rounds are not moved; a
+        cluster next to one is skipped (it is still growing into it), and so
+        is a cluster at a spot where a move was undone
+        (:meth:`_undo_failed_relocations`).  Clusters below 1 % of the total
+        loss are ignored.
+
+        Returns ``(moves, regions)``: per move the removed rows, and the spawn
+        regions in the format of :meth:`_detect_worst_regions`.
+        """
+        empty = ([], [])
+        n = len(centers)
+        k_max = int(self._relocate_per_round)
+        if n < 3 or k_max <= 0:
+            return empty
+        groups = self._relocation_groups(centers)
+        if not groups:
+            return empty
+        pts, target, thick, feature = self._relocation_eval_set()
+        if len(pts) == 0:
+            return empty
+        eps, bend = self._shape_state_np(n, eps, bend)
+        dx = float(self._dx)
+        sdf = self._primitive_sdf_matrix(centers, radii, rotations, pts, eps, bend)
+        inside_pts = self._relocation_inside_points()
+        self._relocation_inside_cover = (np.min(self._primitive_sdf_matrix(
+            centers, radii, rotations, inside_pts, eps, bend), axis=0) < 0.0
+            if len(inside_pts) else None)
+        young = self._relocation_young_rows(n, step)
+        sym = self._symmetry_enabled and self._sym_axis is not None
+
+        union = np.min(sdf, axis=0)
+        loss = self._fit_loss_np(union, target, thick)
+        band = float(self._surface_band_vox) * dx
+        # Missed: the union surface lies further inside than a share of the
+        # local feature thickness (an uncovered ear, not the few voxels every
+        # coarse approximation is off by).
+        miss_depth = np.maximum(2.0 * dx, self._relocate_miss_fraction * feature)
+        under = ((union - target) > miss_depth) & (target < band)
+        if int(np.count_nonzero(under)) < 8:
+            return empty
+        u_idx = np.flatnonzero(under)
+        u_pts = pts[u_idx]
+        link = max(3.0 * dx, 1.5 * self._point_spacing(u_pts))
+        labels = self._cell_components(u_pts, link)
+        n_comp = int(labels.max()) + 1
+        gains = np.bincount(labels, weights=loss[u_idx], minlength=n_comp)
+        total = float(np.sum(loss))
+        floor = 0.01 * total
+
+        def near_labels(points, radius) -> np.ndarray:
+            """Cluster labels with a member within ``radius`` of any point."""
+            points = np.asarray(points, dtype=np.float32).reshape(-1, 3)
+            hit = np.zeros(len(u_pts), dtype=bool)
+            for chunk in np.array_split(points, max(1, len(points) // 256)):
+                if len(chunk) == 0:
+                    continue
+                d2 = np.sum((u_pts[None, :, :] - chunk[:, None, :]) ** 2, axis=2)
+                hit |= np.any(d2 <= float(radius) ** 2, axis=0)
+            return np.unique(labels[hit])
+
+        # A young primitive next to a cluster is still growing into it; an
+        # undone move marks a spot no primitive could use.
+        blocked = np.zeros(n_comp, dtype=bool)
+        for row in np.flatnonzero(young):
+            reach = float(np.max(np.abs(radii[row]))) + link
+            blocked[near_labels(centers[row], reach)] = True
+        for tabu_seed, tabu_radius in self._relocation_tabu:
+            blocked[near_labels(tabu_seed, max(float(tabu_radius), link))] = True
+        movable = np.array([not np.any(young[rows]) for rows in groups], dtype=bool)
+        for pin_c, pin_r in self._relocation_pins:
+            near = np.linalg.norm(centers - pin_c[None], axis=1) < 0.5 * max(pin_r, dx)
+            for g, rows in enumerate(groups):
+                if np.any(near[rows]):
+                    movable[g] = False
+
+        alive = np.ones(n, dtype=bool)
+        used = np.zeros(n_comp, dtype=bool)
+        moves: list[np.ndarray] = []
+        regions: list[dict] = []
+        skipped: list[tuple] = []          # (cluster, reason) for the debug record
+        for comp in np.argsort(-gains, kind="stable"):
+            if len(regions) >= k_max:
+                break
+            if float(gains[comp]) < floor:
+                break
+            if blocked[comp] or used[comp]:
+                continue
+            members = u_idx[labels == comp]
+            mirror_comps = np.empty(0, dtype=np.int64)
+            if sym:
+                a, plane = int(self._sym_axis), float(self._sym_plane)
+                mirrored = pts[members].copy()
+                mirrored[:, a] = 2.0 * plane - mirrored[:, a]
+                mirror_comps = near_labels(mirrored, link)
+                mirror_comps = mirror_comps[mirror_comps != comp]
+            if np.any(blocked[mirror_comps]):
+                skipped.append((int(comp), "mirror cluster blocked"))
+                continue
+            gain = float(gains[comp]) + float(np.sum(gains[mirror_comps]))
+            if int(np.count_nonzero(alive)) < 3:
+                break
+            cost = self._relocation_group_costs(sdf, alive, groups, target, thick)
+            cost[~movable] = np.inf
+            g = int(np.argmin(cost))
+            if not np.isfinite(cost[g]) or gain < self._relocate_gain_ratio * max(
+                    float(cost[g]), 0.0):
+                skipped.append((int(comp), f"gain {gain:.0f} vs cost {float(cost[g]):.0f}"
+                                f" ({int(np.count_nonzero(movable & np.isfinite(cost)))} movable)"))
+                break
+            # Seed: the interior cluster point farthest from the current union
+            # (middle of the uncovered part), else the farthest point moved
+            # one voxel under the surface.
+            inside = members[target[members] < 0.0]
+            pick = inside if len(inside) else members
+            p = int(pick[np.argmax(union[pick] - target[pick])])
+            seed = pts[p].astype(np.float32).copy()
+            if target[p] >= 0.0:
+                inward = self._inward_normal_at(seed)
+                if inward is None:
+                    skipped.append((int(comp), "no inward normal"))
+                    used[comp] = True
+                    continue
+                seed = (seed + inward * np.float32(float(target[p]) + dx)).astype(np.float32)
+            extent = float(np.max(np.linalg.norm(pts[members] - seed[None], axis=1)))
+            pool = self._interior_ball_pool(seed, self._region_radius_vox)
+            regions.append(dict(
+                seed_world=seed,
+                sample_world=pts[p].astype(np.float32).copy(),
+                pool_flat=pool.astype(np.int32),
+                seed_depth=float(max(-self._grid_value(self._sdf_target_np, seed), 0.0)),
+                severity=gain,
+                rank_score=gain,
+                seed_thickness=(None if thick is None else float(thick[p])),
+                relocation_cost=float(cost[g]),
+                relocation_extent=max(extent, link),
+            ))
+            used[comp] = True
+            used[mirror_comps] = True
+            alive[groups[g]] = False
+            moves.append(np.asarray(groups[g], dtype=int))
+        self._relocation_debug = dict(
+            total=total, link=link, groups=len(groups), skipped=skipped,
+            top=[(float(gains[c]), bool(blocked[c]), int(np.count_nonzero(labels == c)))
+                 for c in np.argsort(-gains, kind="stable")[:6]])
+        return moves, regions
+
     def _detect_redundant_ellipsoids(
         self, centers, radii, rotations, k_max, eps=None, bend=None,
     ) -> np.ndarray:
@@ -8740,8 +9369,12 @@ class OptimizationWorker(QtCore.QThread):
               small margin) — catches a huge primitive sitting outside that only
               clips the mesh with one tip (the ellipsoid probe misses these for
               boxy / bent superquadrics);
-          (c) oversized — a radius larger than 60 % of the grid extent, which can
-              only ever be a runaway blob covering everything.
+          (c) oversized — farther than 60 % of the grid extent from its centre
+              (:meth:`_primitive_reach`), which can only ever be a runaway blob
+              covering everything.  Not the bounding-box corner: that is √3
+              times the radius of a round shape and deleted the body
+              ellipsoid of a 16-SQ teapot (radius 39 % of the extent), leaving
+              a cavity no later step fills.
 
         (b)+(c) are what kill the "very large primitives far outside the mesh"
         that the radial pseudo-distance fails to penalise.
@@ -8770,7 +9403,7 @@ class OptimizationWorker(QtCore.QThread):
         for i in range(n_ell):
             r_i = radii[i].astype(np.float32)
             # (c) oversized runaway
-            if self._primitive_bound_radius(r_i, bend[i]) > max_radius:
+            if self._primitive_reach(r_i, eps[i], bend[i]) > max_radius:
                 outside.append(int(i))
                 continue
             # (b) centre clearly outside the mesh
@@ -10723,6 +11356,51 @@ class OptimizationWorker(QtCore.QThread):
             n_merged = 0
         n_fused += n_merged
 
+        # ── 0d) Relocate at the cap ─────────────────────────────────────
+        # With the population at ``max_ellipsoids`` nothing below can add a
+        # primitive, so a misplaced start (both ears of a 15-SQ bunny left
+        # without a primitive while the body has 14) is never repaired.  Move
+        # the cheapest primitives to the worst uncovered clusters instead, and
+        # move them back when the new place did not pay off.
+        reloc_regions: list[dict] = []
+        # Not in bone-aware fits: their population follows bone caps, joint
+        # lanes and mirror ties that relocation was not built or tested for.
+        if (densify_active and self._relocate_at_cap and self._spawn_underrep
+                and not self._bone_aware):
+            (centers, radii, rotations, eps, bend, lineage,
+             n_undone) = self._undo_failed_relocations(
+                centers, radii, rotations, eps, bend, lineage, step)
+            n_fused += int(n_undone)
+            # Under symmetry a spawn needs room for itself and its mirror.
+            room_needed = (2 if (self._symmetry_enabled and self._sym_axis is not None)
+                           else 1)
+            verify_by = step + self._relocation_verify_steps()
+            if (int(self._max_ellipsoids) - len(centers) < room_needed
+                    and verify_by < self._densify_until_frac * ns):
+                moves, reloc_regions = self._plan_relocations(
+                    centers, radii, rotations, eps, bend, step)
+                if moves:
+                    reloc_idx = np.sort(np.concatenate(moves))
+                    for rows, reg in zip(moves, reloc_regions):
+                        self._relocation_pending.append(dict(
+                            step=int(step),
+                            seed=np.asarray(reg["seed_world"], np.float32).copy(),
+                            tabu_radius=float(reg["relocation_extent"]),
+                            cost=float(reg["relocation_cost"]),
+                            inside_cover=getattr(self, "_relocation_inside_cover", None),
+                            params=tuple(np.asarray(v[rows], np.float32).copy()
+                                         for v in (centers, radii, rotations, eps, bend))))
+                    _record('delete', reloc_idx, centers, radii)
+                    keep = np.ones(len(centers), dtype=bool)
+                    keep[reloc_idx] = False
+                    centers, radii, rotations = centers[keep], radii[keep], rotations[keep]
+                    eps, bend = eps[keep], bend[keep]
+                    lineage = lineage[keep]
+                    n_fused += int(len(reloc_idx))
+                    self._relocation_log.append(
+                        ("move", int(step), [float(r['severity']) for r in reloc_regions],
+                         [float(r['relocation_cost']) for r in reloc_regions]))
+
         # ── Analysis snapshot for the 3-D viewport ──────────────────────
         # Run the three densify detectors on the post-fuse/merge population and
         # publish *what they flag*, independent of which mechanisms are enabled
@@ -10791,7 +11469,8 @@ class OptimizationWorker(QtCore.QThread):
         #    threshold repairs them instead of deleting useful thin coverage.
         targets, seen = [], set()
         joint_cuts: dict = {}
-        if self._split_enabled:
+        # Slots freed by relocation belong to the relocation targets.
+        if self._split_enabled and not reloc_regions:
             # Bone-aware: primitives spanning a mobile joint are cut at that
             # joint first, so each half can follow its own bone.
             joint_order, joint_cuts = (
@@ -10828,7 +11507,9 @@ class OptimizationWorker(QtCore.QThread):
             # The worst-first viz regions are a superset; the action path only
             # needs the top-``n_dens`` (greedy peak order is identical).
             regions = viz_regions[:n_dens] if n_dens > 0 else []
-            if self._spawn_fill_budget and len(regions) < n_dens:
+            if reloc_regions:
+                regions = reloc_regions[:max(0, budget - len(targets))]
+            elif self._spawn_fill_budget and len(regions) < n_dens:
                 regions = self._fill_spawn_regions(
                     centers, radii, rotations, regions, n_dens, eps, bend)
             split_tgts, spawn_regions = self._densify_regions(
@@ -11823,6 +12504,9 @@ class OptimizationWorker(QtCore.QThread):
         primitive_ids = np.arange(num_e, dtype=np.int64)
         next_primitive_id = int(num_e)
         self._primitive_ids = primitive_ids.copy()
+        # New id -> the id it was copied from, when two rows descend from the
+        # same old row (a mirror rebuilt from its source): not a new primitive.
+        self._primitive_id_parent = {}
 
         def _snapshot_opts():
             return {
@@ -11846,6 +12530,7 @@ class OptimizationWorker(QtCore.QThread):
                         out[new_row] = candidate
                         claimed.add(candidate)
                         continue
+                    self._primitive_id_parent[int(next_primitive_id)] = candidate
                 out[new_row] = next_primitive_id
                 next_primitive_id += 1
             return out

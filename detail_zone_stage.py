@@ -5,7 +5,10 @@ A full-object fit with detail zones runs like this:
 1. ``plan_full_fit`` (before the fit) measures exact feature diameters,
    detects zones thinner than the global grid can resolve, pairs
    mirror-symmetric zones and splits the primitive budget between the main fit
-   and the zones (area / diameter^1.25 each).
+   and the zones (area / diameter^1.25 each).  The fit panel's zone preview
+   (``detail_zone_preview``) shows the same detection and split before the
+   fit; zones the user unticks there are dropped (``excluded_zone_points``)
+   and their region stays with the main fit.
 2. ``carve_global_target`` removes every zone core from the main fit's target
    (CSG "mesh minus core box").  The main fit therefore spends no primitives
    inside a zone and keeps its primitives out of it.
@@ -69,13 +72,16 @@ SETTING_KEYS = (
     "detail_zone_growth", "detail_zone_seam_vox", "detail_zone_pad_vox",
     "detail_zone_closed_target", "detail_zone_stitch_steps", "detail_zone_morph_poses",
     "detail_zone_relative", "detail_zone_morph_stitch_steps", "detail_zone_reuse_unchanged",
-    "detail_zone_seams",
+    "detail_zone_seams", "detail_zone_max_core_ratio",
 )
 DEFAULT_PAD_VOX = 4.0
 DEFAULT_RELATIVE = 0.24
 DEFAULT_STITCH_STEPS = 300
 # A zone gets at least this many primitives or none (``allocate_detail_zones(min_useful)``).
 DEFAULT_MIN_PRIMITIVES = 20
+# A zone whose core cuts through a body more than this many times thicker than
+# its features stays with the main fit (``dz.core_thickness_ratios``).
+DEFAULT_MAX_CORE_RATIO = 4.0
 
 
 def _setting(settings: dict, key: str, default):
@@ -170,6 +176,119 @@ def zone_worker_kwargs(window) -> dict:
             if isinstance(_json_value(v), (int, float, bool, str, type(None), list, dict))}
 
 
+class ZoneDetection:
+    """Detail zones of the loaded mesh before the budget split (``detect_window_zones``)."""
+
+    def __init__(self, vertices, faces, diameters, dx: float, zones: list, seconds: float):
+        self.vertices = vertices
+        self.faces = faces
+        self.diameters = diameters
+        self.dx = float(dx)
+        self.zones = zones
+        self.seconds = float(seconds)
+
+
+def _cached_diameters(window, vertices: np.ndarray, faces: np.ndarray, query) -> np.ndarray:
+    """``exact_vertex_diameters`` once per mesh (the preview and the fit share it)."""
+    key = (vertices.shape, faces.shape, float(np.asarray(vertices[::97], np.float64).sum()),
+           float(np.asarray(faces[::89], np.float64).sum()))
+    cached = getattr(window, "_detail_zone_diameters", None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    diameters = dz.exact_vertex_diameters(vertices, faces, query)
+    window._detail_zone_diameters = (key, diameters)
+    return diameters
+
+
+def detect_window_zones(window) -> tuple:
+    """Detect the zones of the loaded mesh with the current settings.
+
+    Returns ``(ZoneDetection, "")`` or ``(None, reason)``.  Zones switched
+    off by the user (``excluded_zone_points``) are still listed here; the
+    fit drops them in ``plan_full_fit``.
+    """
+    settings = getattr(window, "_settings", {}) or {}
+    result = window._last_mesh_result
+    geometry = window._viewer.mesh_geometry()
+    sdf = window._sdf
+    if result is None or geometry is None or sdf is None or not sdf.is_ready:
+        return None, "the mesh SDF is not computed yet"
+    if abs(float(window._mesh_settings.blowup_fraction())) > 0.0:
+        return None, "SDF blowup is active"
+    vertices = np.asarray(geometry[0], np.float32)
+    faces = np.asarray(geometry[1], np.int64)
+    sdf_vertices = getattr(sdf, "_verts", None)
+    if (sdf_vertices is None or len(sdf_vertices) != len(vertices)
+            or not np.allclose(np.asarray(sdf_vertices[:64]), vertices[:64], atol=1e-5)):
+        return None, "the displayed mesh differs from the SDF mesh"
+    query = lambda points: sdf.query_points(np.ascontiguousarray(points, np.float32))  # noqa: E731
+    t0 = time.perf_counter()
+    dx = float(result.dx)
+    diameters = _cached_diameters(window, vertices, faces, query)
+    zones = dz.detect_detail_zones(
+        vertices, faces, diameters, dx,
+        threshold_vox=float(settings.get("detail_zone_threshold_vox", 1.5)),
+        relative=float(_setting(settings, "detail_zone_relative", DEFAULT_RELATIVE)),
+        pad_vox=seam_settings(settings)["pad_vox"])
+    if zones:
+        dz.narrow_thick_seams(zones, query, dx)
+        dz.core_thickness_ratios(zones, query)
+        if window._effective_symmetry_enabled():
+            dz.find_mirror_pairs(zones, vertices, faces, query, dx)
+    return ZoneDetection(vertices, faces, diameters, dx, zones, time.perf_counter() - t0), ""
+
+
+def mesh_key(vertices) -> tuple:
+    """Identity of a mesh for the zone switches (they belong to one model)."""
+    v = np.asarray(vertices, np.float64)
+    return (len(v), round(float(v[::97].sum()), 5))
+
+
+def excluded_zone_points(window, vertices=None) -> list:
+    """Core-box centres of the zones the user switched off (zone preview).
+
+    The switches belong to the mesh they were made on
+    (``_detail_zone_excluded_mesh``); on another mesh none is off.
+    """
+    points = list(getattr(window, "_detail_zone_excluded", None) or [])
+    owner = getattr(window, "_detail_zone_excluded_mesh", None)
+    if points and vertices is not None and owner is not None and owner != mesh_key(vertices):
+        return []
+    return points
+
+
+def set_excluded_zone_points(window, points, vertices) -> None:
+    window._detail_zone_excluded = [np.asarray(p, np.float32).reshape(3) for p in points]
+    window._detail_zone_excluded_mesh = mesh_key(vertices) if vertices is not None else None
+
+
+def max_core_ratio(window) -> float:
+    settings = getattr(window, "_settings", {}) or {}
+    return float(_setting(settings, "detail_zone_max_core_ratio", DEFAULT_MAX_CORE_RATIO))
+
+
+def drop_thick_zones(window, zones: list) -> list:
+    """Zones without those whose core cuts through a thicker body (mirror pairs as a whole)."""
+    thick = dz.thick_core_points(zones, max_core_ratio(window))
+    if not thick:
+        return zones
+    kept = dz.drop_zones(zones, thick)
+    print(f"[DetailZones] {len(zones) - len(kept)} zone(s) left to the main fit: the core cuts "
+          f"through a body more than {max_core_ratio(window):g}x thicker than the zone's features")
+    return kept
+
+
+def allocate_window_zones(window, found: ZoneDetection, zones: list, num: int, max_count: int):
+    """``allocate_detail_zones`` with the window's settings."""
+    settings = getattr(window, "_settings", {}) or {}
+    return dz.allocate_detail_zones(
+        zones, found.vertices, found.faces, found.diameters, found.dx, num, max_count,
+        weight=float(settings.get("detail_zone_budget", 1.0)),
+        growth=float(settings.get("detail_zone_growth") if settings.get("detail_zone_growth") is not None else 0.1),
+        min_useful=int(_setting(settings, "detail_zone_min_primitives", DEFAULT_MIN_PRIMITIVES)),
+        settings={key: settings.get(key) for key in SETTING_KEYS})
+
+
 def plan_full_fit(window, num: int, max_count: int) -> tuple[int, int, object]:
     """Detect zones for the loaded mesh and split the budget.
 
@@ -182,43 +301,21 @@ def plan_full_fit(window, num: int, max_count: int) -> tuple[int, int, object]:
         return num, max_count, None
     if window._api_job_id is not None or getattr(window, "_api_batch_pipeline", False):
         return num, max_count, None
-    result = window._last_mesh_result
-    geometry = window._viewer.mesh_geometry()
-    sdf = window._sdf
-    if result is None or geometry is None or sdf is None or not sdf.is_ready:
-        return num, max_count, None
-    if abs(float(window._mesh_settings.blowup_fraction())) > 0.0:
-        print("[DetailZones] skipped: SDF blowup is active")
-        return num, max_count, None
-    vertices = np.asarray(geometry[0], np.float32)
-    faces = np.asarray(geometry[1], np.int64)
-    sdf_vertices = getattr(sdf, "_verts", None)
-    if (sdf_vertices is None or len(sdf_vertices) != len(vertices)
-            or not np.allclose(np.asarray(sdf_vertices[:64]), vertices[:64], atol=1e-5)):
-        print("[DetailZones] skipped: displayed mesh differs from the SDF mesh")
-        return num, max_count, None
-    query = lambda points: sdf.query_points(np.ascontiguousarray(points, np.float32))  # noqa: E731
-    t0 = time.perf_counter()
     try:
-        diameters = dz.exact_vertex_diameters(vertices, faces, query)
-        zones = dz.detect_detail_zones(
-            vertices, faces, diameters, float(result.dx),
-            threshold_vox=float(settings.get("detail_zone_threshold_vox", 1.5)),
-            relative=float(_setting(settings, "detail_zone_relative", DEFAULT_RELATIVE)),
-            pad_vox=seam_settings(settings)["pad_vox"])
+        found, reason = detect_window_zones(window)
+        if found is None:
+            if reason and reason != "the mesh SDF is not computed yet":
+                print(f"[DetailZones] skipped: {reason}")
+            return num, max_count, None
+        zones = dz.drop_zones(found.zones, excluded_zone_points(window, found.vertices))
+        if len(zones) < len(found.zones):
+            print(f"[DetailZones] {len(found.zones) - len(zones)} zone(s) switched off in the preview")
+        zones = drop_thick_zones(window, zones)
         if not zones:
             return num, max_count, None
-        dz.narrow_thick_seams(zones, query, float(result.dx))
-        if window._effective_symmetry_enabled():
-            dz.find_mirror_pairs(zones, vertices, faces, query, float(result.dx))
-        plan = dz.allocate_detail_zones(
-            zones, vertices, faces, diameters, float(result.dx), num, max_count,
-            weight=float(settings.get("detail_zone_budget", 1.0)),
-            growth=float(settings.get("detail_zone_growth") if settings.get("detail_zone_growth") is not None else 0.1),
-            min_useful=int(_setting(settings, "detail_zone_min_primitives", DEFAULT_MIN_PRIMITIVES)),
-            settings={key: settings.get(key) for key in SETTING_KEYS})
-        plan.vertices = vertices
-        plan.faces = faces
+        plan = allocate_window_zones(window, found, zones, num, max_count)
+        plan.vertices = found.vertices
+        plan.faces = found.faces
         plan.jobs = _zone_jobs(window, plan)
         # Zones without a fit stay with the main fit, and so does their share.
         plan.global_max = plan.total_max - int(sum(z.reserve for z in plan.zones))
@@ -229,7 +326,7 @@ def plan_full_fit(window, num: int, max_count: int) -> tuple[int, int, object]:
     if not plan.jobs:
         return num, max_count, None
     print(f"[DetailZones] {len(zones)} zone(s), {len(plan.jobs)} to fit "
-          f"({time.perf_counter() - t0:.2f} s): budgets {[z.reserve for z in zones]}, "
+          f"({found.seconds:.2f} s): budgets {[z.reserve for z in zones]}, "
           f"main fit {plan.global_num}/{plan.global_max}")
     return plan.global_num, plan.global_max, plan
 

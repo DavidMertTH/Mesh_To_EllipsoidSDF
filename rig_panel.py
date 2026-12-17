@@ -442,6 +442,31 @@ class RigModePanel(QtWidgets.QGroupBox):
             "'Fit steps' is the maximum (most fits stop at ~3000-3600).\n"
             "Off: the learning rate follows a cosine over all 'Fit steps'.")
         form.addRow("Auto-stop:", self._chk_function_autostop)
+        self._cmb_base_method = QtWidgets.QComboBox()
+        self._cmb_base_method.addItem("Bind pose", "bind")
+        self._cmb_base_method.addItem("Multi-pose", "multi_pose")
+        self._cmb_base_method.addItem("Multi-pose shapes", "multi_pose_shape")
+        self._cmb_base_method.setToolTip(
+            "Layout of the base before its joint functions are fitted.\n"
+            "Bind pose: the base as fitted at the bind pose.\n"
+            "Multi-pose: fit the base on the bind pose and random poses at once, with the "
+            "primitives following their bones rigidly. Three rounds remove the 10 primitives "
+            "that cover the least skin in all poses and halve the 10 with the most error "
+            "(mirror twins together, same primitive count); each primitive also learns which "
+            "bones it follows. The shapes are then refitted at the bind pose.\n"
+            "Multi-pose shapes: the same, but the shapes stay fitted to all poses "
+            "(bind pose 75 % of the weight). Best when the primitives move without joint "
+            "functions.\n"
+            "Measured with joint functions (T-Pose rig, 3 seeds): Multi-pose random poses "
+            "−12 %, clips −12 %, bind pose −20 %; Multi-pose shapes −11 % / −11 % / ±0, "
+            "without joint functions −44 % in motion. SMPL-X: −17 %. Takes ~20-30 s more; "
+            "a rerun starts again from the bind-pose base.")
+        self._base_method_seg = segmented_for_combo(
+            self._cmb_base_method, ["Bind pose", "Multi-pose", "Multi-pose shapes"])
+        self._cmb_base_method.setParent(self)
+        self._cmb_base_method.hide()
+        self._row_widgets[self._cmb_base_method] = self._base_method_seg
+        form.addRow("Base layout:", self._base_method_seg)
         self._spin_function_split = QtWidgets.QSpinBox()
         self._spin_function_split.setRange(0, 500)
         self._spin_function_split.setSingleStep(10)
@@ -515,6 +540,7 @@ class RigModePanel(QtWidgets.QGroupBox):
         show(self._spin_function_steps, direct)
         show(self._cmb_function_form, direct)
         show(self._chk_function_autostop, direct)
+        show(self._cmb_base_method, direct)
         show(self._spin_function_split, direct)
         if direct:
             self._lbl_workflow_hint.setText(
@@ -757,7 +783,8 @@ class RigModePanel(QtWidgets.QGroupBox):
         return (self._cmb_joint, self._btn_edit_joint, self._btn_workflow,
                 self._btn_fit_base, self._btn_fit_morphs, self._spin_morph_steps,
                 self._cmb_morph_method, self._spin_function_poses, self._spin_function_steps,
-                self._cmb_function_form, self._chk_function_autostop, self._spin_function_split,
+                self._cmb_function_form, self._chk_function_autostop, self._cmb_base_method,
+                self._spin_function_split,
                 self._spin_sweep_step, self._spin_sweep_coverage,
                 self._spin_sweep_passes, self._chk_sweep_roots, self._btn_load_morph,
                 self._cmb_clip, self._btn_new_motion, self._btn_play, self._btn_stop_anim,
@@ -778,6 +805,7 @@ class RigModePanel(QtWidgets.QGroupBox):
             ("function_form", self._cmb_function_form, "combo_data"),
             ("function_auto_stop", self._chk_function_autostop, "bool"),
             ("function_split", self._spin_function_split, "int"),
+            ("function_base_method", self._cmb_base_method, "combo_data"),
             ("morph_preview", self._chk_morph_preview, "bool"),
             ("morph_context", self._spin_morph_context, "int"),
             ("morph_falloff", self._spin_morph_falloff, "float"),
@@ -816,6 +844,7 @@ class RigModePanel(QtWidgets.QGroupBox):
                 "hidden": int(self._cmb_function_form.currentData() or 0),
                 "auto_stop": bool(self._chk_function_autostop.isChecked()),
                 "split": int(self._spin_function_split.value()),
+                "base_method": str(self._cmb_base_method.currentData() or "bind"),
                 "coverage": float(self._spin_sweep_coverage.value()) / 100.0}
 
     def set_function_fit_info(self, text: str, path=None) -> None:

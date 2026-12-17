@@ -1144,6 +1144,26 @@ def _recording_material(name, color, texture):
     return material
 
 
+def _face_color_material(attribute):
+    """Material that shows a per-face colour attribute (reused for the same attribute name)."""
+    name = f"EllipSDF {attribute}"
+    material = bpy.data.materials.get(name)
+    if material is not None and material.get("ellipsdf_face_colors"):
+        return material
+    material = bpy.data.materials.new(name)
+    material["ellipsdf_face_colors"] = True
+    material.use_nodes = True
+    tree = material.node_tree
+    bsdf = next((n for n in tree.nodes if n.bl_idname == 'ShaderNodeBsdfPrincipled'), None)
+    if bsdf is not None:
+        bsdf.inputs["Roughness"].default_value = 0.8
+        node = tree.nodes.new('ShaderNodeVertexColor')
+        node.layer_name = attribute
+        node.location = (bsdf.location.x - 260, bsdf.location.y)
+        tree.links.new(node.outputs["Color"], bsdf.inputs["Base Color"])
+    return material
+
+
 def _child_collection(parent, name):
     collection = bpy.data.collections.new(name)
     parent.children.link(collection)
@@ -1174,11 +1194,27 @@ def _build_recording_mesh(recording, mesh, collection, cache_dir, frame_start):
     if mesh.colors is not None:
         attribute = data.color_attributes.new("Color", 'BYTE_COLOR', 'POINT')
         attribute.data.foreach_set("color_srgb", np.clip(mesh.colors, 0, 1).astype(np.float32).ravel())
+    face_name = None
+    if mesh.face_colors is not None and len(mesh.face_colors) == count:
+        # One colour per triangle (e.g. the self-collision patches of SelfCcdPatchView), linear like on screen.
+        face_name = mesh.face_colors_name or "FaceColor"
+        attribute = data.color_attributes.new(face_name, 'FLOAT_COLOR', 'FACE')
+        attribute.data.foreach_set("color", np.clip(mesh.face_colors, 0, None).astype(np.float32).ravel())
+        try:
+            data.color_attributes.active_color_name = face_name
+            data.color_attributes.render_color_index = data.color_attributes.find(face_name)
+        except (AttributeError, TypeError):
+            pass
     data.update()
     data.validate(clean_customdata=False)
     for sub in mesh.submeshes:
         data.materials.append(_recording_material(sub.get("material", ""), sub.get("color", [1, 1, 1, 1]),
                                                   sub.get("texture", "")))
+    if face_name:
+        # Shown with its own material; the Unity materials stay in the other slots.
+        data.materials.append(_face_color_material(face_name))
+        data.polygons.foreach_set("material_index", np.full(count, len(data.materials) - 1, dtype=np.int32))
+        data.update()
     obj = bpy.data.objects.new(mesh.name, data)
     collection.objects.link(obj)
     obj["ellipsdf_recording"] = str(recording.path)

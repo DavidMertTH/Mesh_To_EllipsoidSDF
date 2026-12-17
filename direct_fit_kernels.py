@@ -15,7 +15,8 @@ registers:
 * ``multi_mesh_sdf``: exact mesh SDF of points of several posed meshes in one
   launch.  The winding-number query is occupancy-bound (18k points cost
   nearly as much as 36k), so batching poses is much cheaper than one query
-  per pose.
+  per pose.  ``multi_mesh_closest`` also returns the closest mesh points (the
+  skin anchors of the tip samples).
 * ``ray_distances``: first hit along many rays (the inward rays of the
   rest-mesh feature thickness, ``direct_morph_fit.face_thickness``).
 
@@ -132,6 +133,28 @@ def _multi_mesh_sdf_kernel(meshes: wp.array(dtype=wp.uint64), points: wp.array(d
 
 
 @wp.kernel
+def _multi_mesh_closest_kernel(meshes: wp.array(dtype=wp.uint64), points: wp.array(dtype=wp.vec3),
+                               per_mesh: int, mesh_count: int, use_winding: int, out: wp.array(dtype=float),
+                               closest_out: wp.array(dtype=wp.vec3)):
+    tid = wp.tid()
+    mesh = meshes[(tid // per_mesh) % mesh_count]
+    p = points[tid]
+    if use_winding == 1:
+        q = wp.mesh_query_point_sign_winding_number(mesh, p, 1.0e6, 2.0, 0.5)
+    else:
+        q = wp.mesh_query_point(mesh, p, 1.0e6)
+    if q.result == 0:
+        out[tid] = 1.0e6
+        closest_out[tid] = p
+        return
+    closest = wp.mesh_eval_position(mesh, q.face, q.u, q.v)
+    d = wp.length(p - closest)
+    s = -1.0 if q.sign < 0.0 else 1.0
+    out[tid] = d * s
+    closest_out[tid] = closest
+
+
+@wp.kernel
 def _ray_kernel(mesh: wp.uint64, origins: wp.array(dtype=wp.vec3), directions: wp.array(dtype=wp.vec3),
                 max_t: float, out: wp.array(dtype=float)):
     tid = wp.tid()
@@ -200,6 +223,20 @@ def multi_mesh_sdf(torch, mesh_ids, points, per_mesh: int, use_winding: bool):
                           int(per_mesh), len(mesh_ids), int(bool(use_winding))],
                   outputs=[wp.from_torch(out)], stream=_stream(torch))
     return out
+
+
+def multi_mesh_closest(torch, mesh_ids, points, per_mesh: int, use_winding: bool):
+    """``multi_mesh_sdf`` plus the closest mesh point of every point ``(M, 3)``."""
+    out = torch.empty(int(points.shape[0]), dtype=torch.float32, device=points.device)
+    closest = torch.empty((int(points.shape[0]), 3), dtype=torch.float32, device=points.device)
+    if len(out):
+        ids = torch.tensor([int(i) - (1 << 64) if int(i) >= 1 << 63 else int(i) for i in mesh_ids],
+                           dtype=torch.int64).to(points.device)
+        wp.launch(_multi_mesh_closest_kernel, dim=len(out),
+                  inputs=[wp.from_torch(ids, dtype=wp.uint64), wp.from_torch(points.contiguous(), dtype=wp.vec3),
+                          int(per_mesh), len(mesh_ids), int(bool(use_winding))],
+                  outputs=[wp.from_torch(out), wp.from_torch(closest, dtype=wp.vec3)], stream=_stream(torch))
+    return out, closest
 
 
 def ray_distances(vertices, faces, origins, directions, max_t: float, device="cuda"):

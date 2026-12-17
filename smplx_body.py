@@ -91,6 +91,12 @@ POSES: dict[str, dict[str, tuple[float, float, float]]] = {
 }
 POSE_LABELS = {"t_pose": "T-Pose", "a_pose": "A-Pose", "arms_down": "Arms down",
                "arms_forward": "Arms forward", "walk": "Walk", "sit": "Sit"}
+# Named body shapes (betas) for the SMPL-X tab's preset list.  Exact values;
+# the tab shows and uses them rounded to three decimals, like typed betas.
+BETA_PRESETS = {
+    "NOA": (0.5938547, -0.0605865, -1.0419961, -0.09146766, 0.20920765,
+            0.42644984, 0.01209542, 0.08338758, 0.09670408, 0.13208485),
+}
 HANDS = {"relaxed": 1.0, "flat": 0.0, "fist": 2.2}   # multiple of the mean hand pose
 
 
@@ -451,7 +457,10 @@ def _rounded_betas(betas) -> np.ndarray:
     if betas is not None:
         values = np.asarray(betas, np.float64)[:NUM_BETAS]
         b[:len(values)] = values
-    return np.round(b, 2)
+    # Three decimals, as the SMPL-X panel's number fields; for slider values
+    # (multiples of 0.01) this gives the same floats, hence the same ids, as
+    # the former two-decimal rounding.
+    return np.round(b, 3)
 
 
 def body_id(gender: str, betas=None) -> str:
@@ -467,6 +476,7 @@ def body_id(gender: str, betas=None) -> str:
 def body_label(gender: str, betas=None) -> str:
     """Display name for the mesh selector."""
     b = _rounded_betas(betas)
-    nonzero = [f"β{i} {v:+.2f}" for i, v in enumerate(b) if v != 0.0]
+    nonzero = [f"β{i} {v:+.2f}" if round(v, 2) == v else f"β{i} {v:+.3f}"
+               for i, v in enumerate(b) if v != 0.0]
     shape = ", ".join(nonzero[:3]) + (" …" if len(nonzero) > 3 else "")
     return f"SMPL-X {gender}" + (f" ({shape})" if shape else " (mean)")

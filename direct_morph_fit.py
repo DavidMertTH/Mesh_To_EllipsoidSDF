@@ -46,6 +46,27 @@ where two body parts overlap (folds, arms pressed into the chest).  Together
 this lowered the error on visible skin of the T-Pose rig by 26 % (knee 32 %,
 hip 21 %, chest 53 %; 2026-11-26, neural 32, 3500 steps).
 
+Pointy ends (2026-12-14): the samples lie in a band of a few ``scale`` around
+the skin.  When a joint moves, the far end of a long primitive (the shoulder
+end of an upper-arm SQ) can poke 5-12 cm out, where almost no sample lies;
+with free exponents the fit then raises ε to its maximum, so the end becomes
+a thin point the samples miss, instead of pulling it back (its extent along
+the axis does not depend on ε).  ``exponent_trust`` bounds the exponent deltas
+per pose and ``DirectFunctionFit.mine_tips`` adds the axis ends outside the
+skin as one-sided samples.  App pipeline on the T-Pose rig (split 40, 2 seeds):
+worst protrusion per pose 44 -> 25 mm, poses with an end > 40 mm out 94 -> 7 %,
+error -3 %, fit 35 -> 77 s.  The first version kept the mined points fixed in
+the world; a primitive could escape them by shrinking and moving away from
+the skin, out of the sample band, and every round mined its new ends again:
+on SMPL-X, foot and upper-arm SQs flew 7-30 cm outside the body in most poses.
+The probes now move with their primitive and pay their height above the
+skin's tangent plane, so moving away costs more, and one sits on the axis end
+itself.  Joint functions refitted on four saved bases (app settings, no split;
+worst protrusion per pose, mean): SMPL-X NOA neutral 113 -> 19 mm with 1.4 -> 0
+stray SQs per pose and error -5 %; female mean and female NOA 0 stray SQs
+(saved fits 2.9 and 2.0), 17 and 19 mm; T-Pose 18 mm (no tips 31 mm), error
+unchanged.  Mining costs ~1-2 s per round (every 500 steps).
+
 Speed (``fast``, CUDA only; 2026-11-27, T-Pose rig, 207 SQ, 800 poses, neural
 32): a whole fit took ~110-135 s, now ~12 s with the same test error
 (0.0577-0.0581 vs 0.0582/0.0592 % of height on 60 fresh poses).  The torch
@@ -94,6 +115,14 @@ GRAPH_WARMUP = 3
 # Motion penalty: surface motion of an exponent change per unit of log exponent,
 # relative to the primitive size (e 1 -> 0.5 moves the 45° point by ~0.19 r).
 MOTION_EXPONENT_FACTOR = 0.3
+# Tip samples probe the six axis ends of every superquadric at these shares of
+# its radius.  Their position does not depend on the exponents, so a pointier
+# end cannot dodge them.  Probes toward the corners (which move with the
+# exponents) measured no better on the T-Pose rig (2026-12-14).  Since the probes
+# move with their primitive, one sits on the axis end itself (a fixed point there
+# lay on the surface and could not act): worst protrusion per pose -15 to -20 % on
+# four bodies against (.9, .7, .5), error unchanged.
+TIP_FRACTIONS = (1.0, .75, .5)
 
 
 class DirectFitCanceled(RuntimeError):
@@ -256,9 +285,37 @@ class PoseData:
     seconds: float = 0.0
     surface: int = 0          # the first ``surface`` points of every pose lie on the mesh
     keep: object | None = None  # (S, P) 1 = from visible skin, 0 = from buried skin (None: all)
+    mirror: object | None = None  # (S,) long: index of each pose's mirror image (``mirror_tie``), None: no tie
+    # Skinned mesh of every pose (``keep_vertices``), for the tip samples (``DirectFunctionFit.mine_tips``).
+    vertices: object | None = None      # (S, V, 3)
+    mesh_indices: object | None = None  # (3F,) int32 face indices, shared by every pose
+    winding: bool = True
+    tips: "TipSamples | None" = None
 
     def __len__(self):
         return int(self.features.shape[0])
+
+
+@dataclass
+class TipSamples:
+    """Probes of the primitives' axis ends that lie outside the skin (see ``DirectFunctionFit.mine_tips``).
+
+    A probe belongs to one primitive (``prim``) at fixed primitive-local
+    coordinates (``local``, in units of its radii), so it moves with the
+    primitive; ``anchor`` and ``normal`` are the closest skin point and the
+    outward direction found when it was mined (the skin's tangent plane).
+    Fixed size per pose, rewritten in place, so a captured training step keeps reading them.
+    """
+    points: object            # (S, M, 3) probe positions when mined
+    targets: object           # (S, M) exact mesh SDF then (> tolerance where weight is 1)
+    weight: object            # (S, M) 1 = mined probe, 0 = empty slot
+    prim: object              # (S, M) long: primitive of the probe
+    local: object             # (S, M, 3) probe in primitive axes, in units of the radii
+    anchor: object            # (S, M, 3) closest skin point
+    normal: object            # (S, M, 3) unit outward direction (probe - anchor)
+    rounds: int = 0
+    last_count: float = 0.0   # mean mined points per pose in the last round
+    last_max: float = 0.0     # deepest mined point (mesh SDF) in the last round
 
 
 def pose_rotation_logs(skeleton, base_pose, pose):
@@ -280,7 +337,8 @@ def visible_skin(computer, points, normals, offset) -> np.ndarray:
 def build_pose_data(torch, rigged, base: BoneLocalEllipsoids, base_pose, poses, *, device="cuda",
                     surface=8000, near=8000, wide=8000, scale=0.0086, seed=0, with_samples=True,
                     skip_buried=True, winding_sign=None, log=print, should_stop=None,
-                    progress=None, fast=True, thin: "ThinSampling | None" = None) -> PoseData:
+                    progress=None, fast=True, thin: "ThinSampling | None" = None,
+                    keep_vertices: bool = False) -> PoseData:
     """Joint features, pose maps and (optionally) SDF samples of *poses*.
 
     ``scale`` is the length unit of the offsets (about one voxel at grid 256):
@@ -291,6 +349,8 @@ def build_pose_data(torch, rigged, base: BoneLocalEllipsoids, base_pose, poses, 
     two body parts overlap count as inside (ray parity calls them outside).
     ``thin`` (``ThinSampling``) draws more samples on thin parts and narrows
     the offsets there; None = area-uniform with the global offsets.
+    ``keep_vertices`` keeps every skinned mesh on the device (``PoseData.vertices``,
+    needed by the tip samples; ~12 bytes per vertex and pose).
 
     ``fast`` (on CUDA) samples on the GPU and queries the mesh SDF of
     ``SAMPLE_GROUP`` poses per launch, with the outward side of every face
@@ -303,11 +363,12 @@ def build_pose_data(torch, rigged, base: BoneLocalEllipsoids, base_pose, poses, 
         return _build_pose_data_fast(torch, rigged, base, base_pose, poses, device=device, surface=surface,
                                      near=near, wide=wide, scale=scale, seed=seed, skip_buried=skip_buried,
                                      winding=winding, log=log, should_stop=should_stop, progress=progress,
-                                     thin=thin)
+                                     thin=thin, keep_vertices=keep_vertices)
     started = time.perf_counter()
     skeleton = rigged.skeleton
     transform = RigWorldTransform(skeleton, base)
     features, linear, offset, prefix, points, targets, keep = [], [], [], [], [], [], []
+    kept_vertices = []
     computer = SdfComputer(device=device, winding_sign=winding) if with_samples else None
     faces = np.asarray(rigged.faces, np.int32)
     rng = np.random.default_rng(seed)
@@ -328,6 +389,8 @@ def build_pose_data(torch, rigged, base: BoneLocalEllipsoids, base_pose, poses, 
         verts = deform_mesh(rigged.vertices, rigged.skin_joints, rigged.skin_weights,
                             skeleton.compute_skin_matrices(pose))
         computer.set_mesh(np.asarray(verts, np.float32), faces)
+        if keep_vertices:
+            kept_vertices.append(np.asarray(verts, np.float32))
         total = surface + near + wide
         if thin is None:
             pts, nrm = surface_samples(verts, faces, total, seed=int(rng.integers(1 << 30)))
@@ -361,6 +424,10 @@ def build_pose_data(torch, rigged, base: BoneLocalEllipsoids, base_pose, poses, 
     data.seconds = time.perf_counter() - started
     data.surface = int(surface) if with_samples else 0
     data.keep = t(keep) if with_samples and skip_buried else None
+    if kept_vertices:
+        data.vertices = t(kept_vertices)
+        data.mesh_indices = torch.as_tensor(faces.reshape(-1), dtype=torch.int32, device=device)
+        data.winding = winding
     return data
 
 
@@ -514,7 +581,8 @@ def _surface_samples_torch(torch, vertices, faces, count, generator, factor=None
 
 
 def _build_pose_data_fast(torch, rigged, base, base_pose, poses, *, device, surface, near, wide, scale, seed,
-                          skip_buried, winding, log, should_stop, progress, thin=None) -> PoseData:
+                          skip_buried, winding, log, should_stop, progress, thin=None,
+                          keep_vertices=False) -> PoseData:
     """``build_pose_data`` with samples on the GPU (see its ``fast`` notes)."""
     import warp as wp
     started = time.perf_counter()
@@ -543,6 +611,8 @@ def _build_pose_data_fast(torch, rigged, base, base_pose, poses, *, device, surf
     generator = torch.Generator(device=device)
     generator.manual_seed(int(seed))
     features, linear, offset, prefix = [], [], [], []
+    vertices = (torch.empty((count, len(rigged.vertices), 3), dtype=torch.float32, device=device)
+                if keep_vertices else None)
     with wp.ScopedStream(wp.stream_from_torch(torch.cuda.current_stream())):
         for first in range(0, count, SAMPLE_GROUP):
             group = poses[first:first + SAMPLE_GROUP]
@@ -561,6 +631,8 @@ def _build_pose_data_fast(torch, rigged, base, base_pose, poses, *, device, surf
                 verts = deform_mesh(rigged.vertices, rigged.skin_joints, rigged.skin_weights,
                                     skeleton.compute_skin_matrices(pose))
                 v = torch.as_tensor(np.asarray(verts, np.float32), device=device)
+                if vertices is not None:
+                    vertices[s] = v
                 mesh = wp.Mesh(points=wp.from_torch(v, dtype=wp.vec3), indices=wp.from_torch(indices),
                                support_winding_number=use_winding)
                 meshes.append((mesh, v))
@@ -592,6 +664,8 @@ def _build_pose_data_fast(torch, rigged, base, base_pose, poses, *, device, surf
     data.seconds = time.perf_counter() - started
     data.surface = int(surface)
     data.keep = keep
+    if vertices is not None:
+        data.vertices, data.mesh_indices, data.winding = vertices, indices, use_winding
     return data
 
 
@@ -775,7 +849,7 @@ class DirectFunctionFit:
     def __init__(self, torch, rigged, base: BoneLocalEllipsoids, base_pose: Pose | None, *,
                  varying=None, optimize_centers=True, optimize_radii=True,
                  optimize_rotations=True, optimize_exponents=True, radii_trust=6.0,
-                 hidden=0, init_seed=0, device="cuda", fast=True):
+                 hidden=0, init_seed=0, device="cuda", fast=True, exponent_trust=0.0):
         self.torch, self.rigged, self.base, self.device = torch, rigged, base, device
         self.fast = bool(fast) and kernels.available(device) and torch.cuda.is_available()
         self.cuda_graph = self.fast
@@ -846,6 +920,16 @@ class DirectFunctionFit:
         self.planned_steps = 0          # last step of the running fit (auto-stop may lower it)
         self.learning_rates = []
         self.plateau_step = None        # validation step at which the auto-stop fired
+        self.mirror_weight = 0.0        # weight of ``mirror_penalty`` (``set_mirror``; 0 = twins independent)
+        self._mirror = None
+        self.tip_weight = 0.0           # weight of the mined tip samples in ``geometry`` (``train`` sets it)
+        self.tip_tolerance = 1.0        # free height of a tip probe above the skin, in scale units (``mine_tips``)
+        self.tip_history = []           # (step, mined points per pose, deepest point in scale units)
+        # Pose deltas of the exponents stay within ×/÷ exponent_trust (<= 1: only the
+        # global ε range).  Free exponents let an end that pokes out of the skin
+        # turn into a thin point the samples miss instead of retracting it;
+        # 1.25 measured -10 % error and -34 % worst protrusion (T-Pose, 2026-12-14).
+        self.log_exponent_trust = float(np.log(exponent_trust)) if exponent_trust and exponent_trust > 1 else 0.0
 
     def parameters(self, fit_bias=False) -> list:
         """The tensors the optimiser changes (and the checkpoint keeps)."""
@@ -871,6 +955,10 @@ class DirectFunctionFit:
             raw = torch.einsum("snf,nfo->sno", x, W) + bias[None]
         raw = raw * self._out_mask[None]
         t = self.log_trust
+        if self.log_exponent_trust > 0:
+            te = self.log_exponent_trust
+            return self.torch.cat([raw[..., :3], raw[..., 3:6].clamp(-t, t), raw[..., 6:9],
+                                   raw[..., 9:11].clamp(-te, te)], -1)
         return self.torch.cat([raw[..., :3], raw[..., 3:6].clamp(-t, t), raw[..., 6:]], -1)
 
     def posed(self, data: PoseData, idx, W=None, bias=None):
@@ -954,13 +1042,146 @@ class DirectFunctionFit:
         miss = torch.relu(union / scale) * (T < 0)
         terms = huber + outside_weight * protrude ** 2 + miss_weight * miss ** 2
         if data.keep is None:
-            geometry = terms.mean()
+            norm = float(terms.numel())
+            geometry = terms.sum() / norm
         else:                                   # buried skin samples do not count
             keep = data.keep[idx]
-            geometry = (keep * terms).sum() / keep.sum().clamp_min(1.0)
+            norm = keep.sum().clamp_min(1.0)
+            geometry = (keep * terms).sum() / norm
+        tips = data.tips
+        if tips is not None and self.tip_weight > 0:
+            # Axis-end probes outside the skin: each probe moves with its primitive and pays
+            # its height above the skin's tangent plane beyond the tolerance, squared like
+            # the outside term (each like one sample).  Moving the primitive away from the
+            # skin costs more, so the fit pulls the end back instead of letting it flee.
+            prim = tips.prim[idx]                                                   # (S, M)
+            c_p = torch.gather(c, 1, prim[..., None].expand(-1, -1, 3))
+            q_p = torch.gather(q, 1, prim[..., None].expand(-1, -1, 4))
+            r_p = torch.gather(log_r, 1, prim[..., None].expand(-1, -1, 3)).exp()
+            x = torch.einsum("smij,smj->smi", quat_matrix(torch, q_p), tips.local[idx] * r_p) + c_p
+            height = ((x - tips.anchor[idx]) * tips.normal[idx]).sum(-1)
+            pen = torch.relu(height / scale - self.tip_tolerance) ** 2
+            geometry = geometry + self.tip_weight * (tips.weight[idx] * pen).sum() / norm
         if with_deltas:
             return geometry, union, log_r, d
         return geometry, union, log_r
+
+    def mine_tips(self, data: PoseData, scale, *, slots=1024, tolerance=1.0, group=16):
+        """Refill ``data.tips``: axis-end probes of the posed primitives that lie outside the skin.
+
+        The training samples lie in a band around the skin (normal offsets of
+        σ = 0.5 and 3 ``scale``).  A primitive end that pokes out further
+        than that (an upper-arm SQ through the top of the shoulder, measured
+        up to ~12 ``scale`` on the T-Pose rig) meets almost no sample, and the
+        fit can hide the rest of it by raising the exponent to its maximum:
+        the end turns into a thin point that the samples miss, while its
+        extent along the axis, which does not depend on the exponents, stays.
+        Probes on the six axis ends of every primitive at 100, 75 and 50 % of
+        its extent (``TIP_FRACTIONS``) catch these ends; the ``slots`` deepest
+        probes per pose with mesh SDF above ``tolerance`` × ``scale`` are kept
+        with their primitive, their local coordinates and the skin's tangent
+        plane at the closest point (``geometry`` makes each pay its height
+        above that plane beyond the tolerance).
+
+        The probes move with their primitive.  Fixed world points (the first
+        version, 2026-12-14 morning) only said "the union must not be here":
+        a primitive could also shrink and move away from them, outside the
+        sample band, where every new round mined its new ends again and
+        pushed it further — on SMPL-X, foot and upper-arm SQs ended up
+        7-30 cm outside the body in most poses.  Needs ``data.vertices``.
+        """
+        torch = self.torch
+        if data.vertices is None:
+            raise ValueError("Tip samples need the skinned meshes (build_pose_data(keep_vertices=True))")
+        count, n = len(data), self.base.num_ellipsoids
+        slots = int(slots)
+        fractions = len(TIP_FRACTIONS)
+        per_pose = n * 6 * fractions
+        slots = min(slots, per_pose)
+        self.tip_tolerance = float(tolerance)
+        tips = data.tips
+        if tips is None or tuple(tips.points.shape[:2]) != (count, slots):
+            dev = data.features.device
+            z = lambda *shape, dtype=torch.float32: torch.zeros(shape, dtype=dtype, device=dev)  # noqa: E731
+            tips = data.tips = TipSamples(z(count, slots, 3), z(count, slots), z(count, slots),
+                                          z(count, slots, dtype=torch.long), z(count, slots, 3),
+                                          z(count, slots, 3), z(count, slots, 3))
+        # Axis ends ±r_x, ±r_y, ±r_z: the same for every exponent.
+        axes = torch.cat([torch.eye(3, device=self.device), -torch.eye(3, device=self.device)])       # (6, 3)
+        frac = torch.tensor(TIP_FRACTIONS, dtype=torch.float32, device=self.device)
+        unit = (axes[:, None, :] * frac[None, :, None]).reshape(-1, 3)                  # (6F, 3) local / radii
+        owner = torch.arange(n, device=self.device).repeat_interleave(len(unit))       # (P,)
+        unit_all = unit.repeat(n, 1)                                                    # (P, 3)
+        mined, deepest = 0.0, 0.0
+        with torch.no_grad():
+            for first in range(0, count, group):
+                idx = torch.arange(first, min(first + group, count), device=self.device)
+                c, q, log_r, _, _ = self.posed(data, idx)
+                local = unit[None, None] * log_r.exp()[:, :, None, :]                # (G, N, 6F, 3)
+                R = quat_matrix(torch, q)                                           # (G, N, 3, 3)
+                world = torch.einsum("gnij,gndj->gndi", R, local) + c[:, :, None, :]
+                points = world.reshape(len(idx), -1, 3).contiguous()                # (G, P, 3)
+                sdf, closest = self._mesh_sdf(data, idx, points, closest=True)      # (G, P), (G, P, 3)
+                score = torch.where(sdf > float(tolerance) * float(scale), sdf, torch.full_like(sdf, -1.0))
+                top, pick = score.topk(slots, dim=1)
+                at = lambda a: torch.gather(a, 1, pick[..., None].expand(-1, -1, a.shape[-1]))  # noqa: E731
+                chosen, anchor = at(points), at(closest)
+                normal = chosen - anchor
+                normal = normal / normal.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+                valid = (top > 0).float()
+                tips.points[idx] = chosen
+                tips.targets[idx] = top.clamp_min(0.0)
+                tips.weight[idx] = valid
+                tips.prim[idx] = owner[pick]
+                tips.local[idx] = unit_all[pick]
+                tips.anchor[idx] = anchor
+                tips.normal[idx] = normal
+                mined += float(valid.sum())
+                deepest = max(deepest, float(top.max()))
+        tips.rounds += 1
+        tips.last_count = mined / max(1, count)
+        tips.last_max = deepest
+        return tips
+
+    def _mesh_sdf(self, data: PoseData, idx, points, closest=False):
+        """Exact mesh SDF ``(G, P)`` of ``points (G, P, 3)`` against the skinned meshes of poses *idx*.
+
+        ``closest`` also returns the closest skin points ``(G, P, 3)``.
+        """
+        torch = self.torch
+        G, P = int(points.shape[0]), int(points.shape[1])
+        if self.fast:
+            import warp as wp
+            with wp.ScopedStream(wp.stream_from_torch(torch.cuda.current_stream())):
+                meshes = [wp.Mesh(points=wp.from_torch(data.vertices[int(s)].contiguous(), dtype=wp.vec3),
+                                  indices=wp.from_torch(data.mesh_indices), support_winding_number=data.winding)
+                          for s in idx.tolist()]
+                ids = [m.id for m in meshes]
+                if closest:
+                    sdf, near = kernels.multi_mesh_closest(torch, ids, points.reshape(-1, 3), P, data.winding)
+                else:
+                    sdf = kernels.multi_mesh_sdf(torch, ids, points.reshape(-1, 3), P, data.winding)
+                torch.cuda.current_stream().synchronize()     # the meshes must outlive the launch
+            return (sdf.view(G, P), near.view(G, P, 3)) if closest else sdf.view(G, P)
+        computer = SdfComputer(device=self.device, winding_sign=data.winding)
+        faces = data.mesh_indices.cpu().numpy().reshape(-1, 3)
+        out, near = [], []
+        for g, s in enumerate(idx.tolist()):
+            computer.set_mesh(data.vertices[s].cpu().numpy(), faces)
+            p = points[g].cpu().numpy().astype(np.float32)
+            d = computer.query_points(p)
+            out.append(d)
+            if closest:
+                # Gradient by central differences; the closest point lies |d| along it.
+                h = np.float32(1e-4 * max(1e-6, float(np.ptp(data.vertices[s].cpu().numpy(), axis=0).max())))
+                grad = np.stack([computer.query_points(p + h * e) - computer.query_points(p - h * e)
+                                 for e in np.eye(3, dtype=np.float32)], -1)
+                grad /= np.maximum(np.linalg.norm(grad, axis=-1, keepdims=True), 1e-12)
+                near.append(p - d[:, None] * grad)
+        sdf = torch.as_tensor(np.stack(out), dtype=torch.float32, device=points.device)
+        if closest:
+            return sdf, torch.as_tensor(np.stack(near), dtype=torch.float32, device=points.device)
+        return sdf
 
     def motion_penalty(self, d, scale):
         """Mean squared surface motion of the primitives against their bind shape, in ``scale`` units².
@@ -978,6 +1199,44 @@ class DirectFunctionFit:
         # The weights live on the device already: a captured step cannot copy from the host.
         size = (self._size / float(scale)) ** 2 * self.motion_scale
         return ((d ** 2 * self._motion_weights).sum(-1) * size[None]).mean()
+
+    def set_mirror(self, pairs, weight: float = 1.0) -> None:
+        """Tie the twins of *pairs* (``mirror_tie.MirrorPairs`` of this base) with ``mirror_penalty``."""
+        torch = self.torch
+        if pairs is None or not len(pairs) or weight <= 0:
+            self.mirror_weight, self._mirror = 0.0, None
+            return
+        t = lambda a, dtype=torch.float32: torch.as_tensor(np.asarray(a), dtype=dtype, device=self.device)  # noqa: E731
+        self._mirror = dict(source=t(pairs.source, torch.long), target=t(pairs.target, torch.long),
+                            perm=t(pairs.perm, torch.long), sign=t(pairs.sign), reflect=t(pairs.reflect),
+                            shift=t(pairs.shift))
+        self.mirror_weight = float(weight)
+
+    def mirror_penalty(self, data: PoseData, idx, scale):
+        """Mean squared difference, in ``scale`` units², between every twin in pose ``s`` and the
+        mirror image of its partner in the mirror pose ``data.mirror[s]`` (``set_mirror``).
+
+        Centres count directly, rotations, radii and exponents through the
+        surface motion they cause (size × change, exponents a third of that),
+        as in ``motion_penalty``.  On a mirror-symmetric rig the true motion
+        satisfies this exactly, so it only removes what the twins learned from
+        their own (random) samples.  On-plane primitives are their own twin.
+        """
+        torch, m = self.torch, self._mirror
+        c, q, log_r, log_e, _ = self.posed(data, idx)
+        cm, qm, log_rm, log_em, _ = self.posed(data, data.mirror[idx])
+        s, t = m["source"], m["target"]
+        c_src = cm[:, s] * m["reflect"] + m["shift"]
+        R_src = quat_matrix(torch, qm[:, s]) * m["reflect"][:, None]                 # reflect world rows
+        perm = m["perm"][None, :, None, :].expand(R_src.shape[0], -1, 3, -1)
+        R_src = torch.gather(R_src, -1, perm) * m["sign"][None, :, None, :]           # twin axis convention
+        r_src = torch.gather(log_rm[:, s], -1, m["perm"][None].expand(log_rm.shape[0], -1, -1))
+        size = (self._size[t] / float(scale))[None]
+        center = (((c[:, t] - c_src) / float(scale)) ** 2).sum(-1)
+        rotation = .5 * ((quat_matrix(torch, q[:, t]) - R_src) ** 2).sum((-1, -2)) * size ** 2
+        radii = ((log_r[:, t] - r_src) ** 2).sum(-1) * size ** 2
+        exponents = ((log_e[:, t] - log_em[:, s]) ** 2).sum(-1) * (MOTION_EXPONENT_FACTOR * size) ** 2
+        return (center + rotation + radii + exponents).mean()
 
     def hidden_weights(self, data: PoseData):
         """``(N,)`` motion-penalty scale per primitive: 1 when it never defines the surface, 0 when fully visible.
@@ -1050,8 +1309,13 @@ class DirectFunctionFit:
               steps=3000, batch=8, lr=3e-3, ridge=1e-4, refresh_every=1000, eval_every=250,
               fit_bias=False, outside_weight=1.0, miss_weight=1.0, seed=0, log=print,
               should_stop=None, progress=None, evaluated=None, stop_window=0, stop_gain=0.01,
-              stop_tail=0, motion=0.0, motion_hidden=False):
+              stop_tail=0, motion=0.0, motion_hidden=False, tip_weight=0.0, tip_every=500,
+              tip_slots=1024, tip_tolerance=1.0):
         """Adam over minibatches of poses; keeps the coefficients with the best validation loss.
+
+        ``tip_weight`` > 0 adds the mined tip samples (``mine_tips``, every
+        ``tip_every`` steps, training poses only; needs ``keep_vertices``):
+        primitive ends far outside the skin, which the sample band does not reach.
 
         ``fit_bias=False`` (default) keeps the base exactly at the bind pose
         (all features are zero there), so only pose-dependent changes are
@@ -1099,6 +1363,17 @@ class DirectFunctionFit:
         for target in (data, validation):
             if target is not None and target.candidates is None:
                 self.refresh_candidates(target)
+        self.tip_weight = float(tip_weight)
+        self.tip_history = []
+
+        def mine(step):
+            # Training poses only: the validation loss stays the plain sample loss, so
+            # checkpoints and the auto-stop compare like with like across mining rounds.
+            self.mine_tips(data, scale, slots=tip_slots, tolerance=tip_tolerance)
+            self.tip_history.append((step, data.tips.last_count, data.tips.last_max / float(scale)))
+
+        if self.tip_weight > 0:
+            mine(0)
         # In place: a captured step reads this tensor.
         self.motion_scale.copy_(self.hidden_weights(data) if motion > 0 and motion_hidden and data.surface
                                 else torch.ones_like(self.motion_scale))
@@ -1122,6 +1397,8 @@ class DirectFunctionFit:
             loss = geometry + self.regularizer(log_r, ridge=ridge)
             if motion > 0:
                 loss = loss + float(motion) * self.motion_penalty(d, scale)
+            if self.mirror_weight > 0 and data.mirror is not None:
+                loss = loss + self.mirror_weight * self.mirror_penalty(data, idx, scale)
             loss.backward()
             optimizer.step()
             with torch.no_grad():
@@ -1176,6 +1453,8 @@ class DirectFunctionFit:
                 self.refresh_candidates(data)
                 if validation is not None:
                     self.refresh_candidates(validation)
+            if self.tip_weight > 0 and tip_every and step % int(tip_every) == 0 and step < self.planned_steps:
+                mine(step)
             if step % eval_every == 0 or step == self.planned_steps:
                 train_loss = float(last)
                 stats = (self.validation_stats(validation, scale, outside_weight=outside_weight,
@@ -1252,6 +1531,9 @@ class DirectFunctionFit:
         low, high = np.minimum(lo - .1 * span, 0), np.maximum(hi + .1 * span, 0)
         low[:, 3:6] = np.maximum(low[:, 3:6], -self.log_trust)
         high[:, 3:6] = np.minimum(high[:, 3:6], self.log_trust)
+        if self.log_exponent_trust > 0:
+            low[:, 9:11] = np.maximum(low[:, 9:11], -self.log_exponent_trust)
+            high[:, 9:11] = np.minimum(high[:, 9:11], self.log_exponent_trust)
         active = np.flatnonzero(self.active)
         contexts, outputs, weights, hidden = [], [], [], []
         for i, joints in enumerate(self.contexts):
@@ -1435,6 +1717,8 @@ def remap_pose_data(data: PoseData, rigged, base: BoneLocalEllipsoids) -> PoseDa
     out = PoseData(data.features, t([m[0] for m in maps]), t([m[1] for m in maps]), t([m[2] for m in maps]),
                    data.points, data.targets, poses=list(data.poses))
     out.seconds, out.surface, out.keep = data.seconds, data.surface, data.keep
+    out.vertices, out.mesh_indices, out.winding = data.vertices, data.mesh_indices, data.winding
+    out.mirror = data.mirror
     return out
 
 
@@ -1480,7 +1764,8 @@ class _BindPoseRefit(DirectFunctionFit):
 
 def refit_bind_pose(torch, rigged, base: BoneLocalEllipsoids, base_pose, *, scale, device="cuda", fast=True,
                     steps=REFIT_STEPS, samples=REFIT_SAMPLES, sets=REFIT_SETS, radii_trust=6.0,
-                    skip_buried=True, seed=21, should_stop=None, thin=None, free=None) -> BoneLocalEllipsoids:
+                    skip_buried=True, seed=21, should_stop=None, thin=None, free=None,
+                    mirror=None) -> BoneLocalEllipsoids:
     """*base* refitted to the skinned mesh at the bind pose (all parameters, dense samples).
 
     Used after ``split_primitives``.  The same geometry loss as the direct
@@ -1488,10 +1773,17 @@ def refit_bind_pose(torch, rigged, base: BoneLocalEllipsoids, base_pose, *, scal
     rig it also lowered the bind error of an unsplit base (0.0459 -> 0.0414 %
     of height on fresh samples).  ``free`` (indices): only these primitives
     change; the others keep the base fit.  ``thin``: see ``ThinSampling``.
+    ``mirror`` (``mirror_tie.MirrorPairs`` of *base*): half of the sample
+    sets are the mirror images of the other half, so twins see mirrored
+    samples, and the result is made exactly mirror-symmetric
+    (``mirror_tie.symmetrize``; fixed primitives keep their values).
     """
-    data = build_pose_data(torch, rigged, base, base_pose, [base_pose] * int(sets), device=device,
-                           surface=samples, near=samples, wide=samples, scale=scale, seed=seed,
+    data = build_pose_data(torch, rigged, base, base_pose,
+                           [base_pose] * (max(1, int(sets) // 2) if mirror is not None else int(sets)),
+                           device=device, surface=samples, near=samples, wide=samples, scale=scale, seed=seed,
                            skip_buried=skip_buried, log=None, should_stop=should_stop, fast=fast, thin=thin)
+    if mirror is not None:
+        data = _with_mirrored_samples(torch, data, mirror)
     fit = _BindPoseRefit(torch, rigged, base, base_pose, radii_trust=radii_trust, device=device, fast=fast,
                          free=free)
     fit.refresh_candidates(data, k=24)
@@ -1507,7 +1799,26 @@ def refit_bind_pose(torch, rigged, base: BoneLocalEllipsoids, base_pose, *, scal
         optimizer.step()
         if (step + 1) % 200 == 0 and step + 1 < steps:
             fit.refresh_candidates(data, k=24)
-    return fit.baked()
+    if mirror is None:
+        return fit.baked()
+    from mirror_tie import symmetrize
+    fixed = None if free is None else np.setdiff1d(np.arange(base.num_ellipsoids), np.asarray(free, np.int64))
+    return symmetrize(rigged, fit.baked(), base_pose, mirror, fixed=fixed)
+
+
+def _with_mirrored_samples(torch, data: PoseData, mirror) -> PoseData:
+    """*data* (static sample sets of one symmetric pose) plus the mirror image of every set.
+
+    The skinned mesh is mirror-symmetric there, so a reflected sample keeps its target SDF.
+    """
+    reflect = torch.as_tensor(mirror.reflect, dtype=data.points.dtype, device=data.points.device)
+    shift = torch.as_tensor(mirror.shift, dtype=data.points.dtype, device=data.points.device)
+    twice = lambda a: None if a is None else torch.cat([a, a], 0)   # noqa: E731
+    out = PoseData(twice(data.features), twice(data.linear), twice(data.offset), twice(data.prefix),
+                   torch.cat([data.points, data.points * reflect + shift], 0), twice(data.targets),
+                   poses=list(data.poses) * 2)
+    out.seconds, out.surface, out.keep = data.seconds, data.surface, twice(data.keep)
+    return out
 
 
 # ── app worker ──────────────────────────────────────────────────────────────
@@ -1569,6 +1880,39 @@ class DirectFitSettings:
     # 0.8 % of height out of the skin -> 0.07 %, pointy SQs 32 -> 20, fresh
     # poses -1.5 %).
     refit_split_only: bool = True
+    # Mirror tie (``mirror_tie``) on a mirror-symmetric mesh: half of the training
+    # poses are the mirror images of the other half, the bind refit of the motion
+    # split keeps twins exact mirror images, and ``mirror_penalty`` (this weight)
+    # ties the twins' joint functions.  0 = twins independent (scripts; the app's
+    # default ``direct_fit_mirror`` is 1, fits before 2026-12-14 had none).
+    mirror_weight: float = 0.0
+    # Tip samples (``DirectFunctionFit.mine_tips``): every ``tip_every`` steps the
+    # ``tip_slots`` deepest axis-end probes per pose more than ``tip_tolerance`` ×
+    # scale outside the skin are kept with their primitive; each pays its height
+    # above the skin beyond the tolerance, squared, with weight ``tip_weight``.
+    # 0 = off (scripts; the app sets 1).  Fixed-point version, T-Pose rig with
+    # exponent_trust 1.25, 3 seeds: worst protrusion per pose 26 -> 24 mm, max 54 ->
+    # 46 mm, poses with an end > 40 mm out 10 -> 4 %, error unchanged; training ~+17 s.
+    # Probes that move with the primitive (2026-12-14): see the module notes; every
+    # 500 instead of 250 steps measured the same on four bodies at half the mining
+    # time (mining ~1-2 s per round for 200-240 SQ and 1000 poses).
+    tip_weight: float = 0.0
+    tip_every: int = 500
+    tip_slots: int = 1024
+    tip_tolerance: float = 1.0
+    # Pose deltas of the exponents within ×/÷ exponent_trust; <= 1 = free (only the
+    # global ε range).  T-Pose rig, 3 seeds (2026-12-14): free 0.0721 % of height,
+    # worst protrusion per pose 40 mm; 1.25: 0.0646 %, 26 mm; frozen: 0.0672 %, 23 mm.
+    # Off here so the paper scripts stay as they were; the app sets 1.25.
+    exponent_trust: float = 0.0
+    # Base layout before the joint functions (``multi_pose_base``): "bind" = the base as fitted;
+    # "multi_pose" = remove unused primitives and halve the worst in three rounds fitted on the
+    # bind pose and random poses at once, learn which bones each primitive follows, then refit
+    # the shapes at the bind pose; "multi_pose_shape" = the same with the shapes kept fitted to
+    # all poses (75 % bind weight), best when the primitives are used without joint functions.
+    # T-Pose rig, 3 seeds (2026-12-15): random poses -12 %, clips -12 %, bind -20 % ("multi_pose");
+    # same primitive count, ~20 s more.
+    base_method: str = "bind"
 
     @property
     def thin(self) -> bool:
@@ -1591,8 +1935,18 @@ class DirectFitSettings:
             raise ValueError("The motion split must add between 0 and 5000 primitives")
         if not 0 <= float(self.motion) < 1e3:
             raise ValueError("The motion penalty must be between 0 and 1000")
+        if not 0 <= float(self.mirror_weight) < 1e3:
+            raise ValueError("The mirror tie must be between 0 and 1000")
+        if not 0 <= float(self.tip_weight) < 1e3 or int(self.tip_every) < 1 or int(self.tip_slots) < 1 \
+                or float(self.tip_tolerance) < 0:
+            raise ValueError("Tip samples need a weight between 0 and 1000, a positive cadence and slot count")
+        if float(self.exponent_trust) < 0:
+            raise ValueError("The exponent trust factor must not be negative (0 or 1 = free)")
         if not 0 <= float(self.thin_power) <= 2 or float(self.thin_near) < 0 or float(self.thin_wide) < 0:
             raise ValueError("Thin sampling needs a power between 0 and 2 and non-negative offset shares")
+        from multi_pose_base import BASE_METHODS
+        if self.base_method not in BASE_METHODS:
+            raise ValueError(f"Unknown base layout {self.base_method!r} (one of {', '.join(BASE_METHODS)})")
 
 
 class DirectFunctionWorker(QtCore.QThread):
@@ -1645,7 +1999,17 @@ class DirectFunctionWorker(QtCore.QThread):
         self.source_base = base
         self.base = base                      # the fitted base (a new one after a motion split)
         self.split_indices = np.zeros(0, np.int64)
+        self.multi_pose_info: dict | None = None   # ``multi_pose_base.fit_multi_pose_base`` info of this run
         self._thin: ThinSampling | None = None
+        self._mirror_plane = None             # (axis, coord) when the mirror tie is on
+        self.mirror_pairs = None              # mirror_tie.MirrorPairs of the fitted base
+
+    def _pairs(self, base):
+        """Twins of *base* for the mirror tie (None: tie off or no symmetry)."""
+        if self._mirror_plane is None:
+            return None
+        from mirror_tie import find_pairs
+        return find_pairs(self._rigged, base, self._base_pose, plane=self._mirror_plane)
 
     def request_stop(self, reason: str | None = None) -> None:
         self._stop = True
@@ -1683,8 +2047,13 @@ class DirectFunctionWorker(QtCore.QThread):
         stopped = (f" (auto-stop: plateau at {self.plateau_step:,})" if self.plateau_step is not None else "")
         split = (f" · motion split: {len(self.split_indices)} primitives halved "
                  f"({self.source_base.num_ellipsoids} → {self.base.num_ellipsoids})" if len(self.split_indices) else "")
+        layout = ""
+        if self.multi_pose_info is not None:
+            name = "multi-pose shape" if self.settings.base_method == "multi_pose_shape" else "multi-pose"
+            layout = (f" · {name} base layout ({len(self.multi_pose_info.get('rounds', [])) - 1} rounds, "
+                      f"{self.multi_pose_info.get('seconds', 0):.0f} s)")
         return (f"direct fit of {form} on {self.pose_count} random poses · {steps:,} steps{stopped} · "
-                f"{quality} · {self.result.coefficient_count:,} coefficients{split} · {self.seconds:.0f} s")
+                f"{quality} · {self.result.coefficient_count:,} coefficients{layout}{split} · {self.seconds:.0f} s")
 
     def report(self, step: int, total: int, *, latest: ValidationStats | None = None,
                **fields) -> DirectFitReport:
@@ -1697,14 +2066,34 @@ class DirectFunctionWorker(QtCore.QThread):
         return DirectFunctionFit(torch, self._rigged, base, self._base_pose, optimize_centers=s.optimize_centers,
                                  optimize_radii=s.optimize_radii, optimize_rotations=s.optimize_rotations,
                                  optimize_exponents=s.optimize_exponents, radii_trust=s.radii_trust,
-                                 hidden=s.hidden, init_seed=s.seed, device=device, fast=s.fast)
+                                 hidden=s.hidden, init_seed=s.seed, device=device, fast=s.fast,
+                                 exponent_trust=s.exponent_trust)
 
     def _train(self, fit, data, validation, scale, **callbacks) -> float:
         s = self.settings
         return fit.train(data, validation=validation, scale=scale, steps=s.steps, batch=s.batch, lr=s.lr,
                          ridge=s.ridge, eval_every=s.eval_every, log=None, should_stop=self._stopped,
                          stop_window=s.stop_window if s.auto_stop else 0, stop_gain=s.stop_gain,
-                         stop_tail=s.stop_tail, motion=s.motion, motion_hidden=s.motion_hidden, **callbacks)
+                         stop_tail=s.stop_tail, motion=s.motion, motion_hidden=s.motion_hidden,
+                         tip_weight=s.tip_weight, tip_every=s.tip_every, tip_slots=s.tip_slots,
+                         tip_tolerance=s.tip_tolerance, **callbacks)
+
+    def _multi_pose_base(self, torch, base, device, first, last):
+        """*base* with the multi-pose layout of ``settings.base_method`` (progress *first* .. *last*)."""
+        import multi_pose_base as mpb
+        s = self.settings
+        settings = mpb.preset(s.base_method, coverage=s.coverage, fast=s.fast, radii_trust=s.radii_trust,
+                              seed=31 + s.seed - 100)
+        span = last - first
+
+        def progress(done, total, message):
+            self.progress.emit(first + int(span * done / max(1, total)), self.TOTAL, message)
+
+        result, info = mpb.fit_multi_pose_base(torch, self._rigged, base, self._base_pose, settings,
+                                               device=device, log=None, plane=self._mirror_plane,
+                                               progress=progress, should_stop=self._stopped)
+        self.multi_pose_info = info
+        return result
 
     def _motion_split(self, torch, base, data, validation, scale, device, count, first, last):
         """Fit *base*, halve its ``count`` primitives with the most error in motion, refit the bind pose.
@@ -1726,7 +2115,9 @@ class DirectFunctionWorker(QtCore.QThread):
         probe = np.arange(1, min(len(data), 1 + SPLIT_PROBE_POSES))     # pose 0 is the bind pose
         mass = primitive_error_mass(fit, data, probe if len(probe) else np.arange(len(data)))
         del fit
-        chosen = choose_split(mass, mirror_partners(rigged, base, base_pose), count)
+        pairs = self._pairs(base)
+        chosen = choose_split(mass, pairs.partners() if pairs is not None
+                              else mirror_partners(rigged, base, base_pose), count)
         self.progress.emit(first + span, self.TOTAL,
                            f"Motion split: halving {len(chosen)} primitives, refitting the bind pose…")
         split = split_primitives(base, chosen)
@@ -1735,7 +2126,7 @@ class DirectFunctionWorker(QtCore.QThread):
             split = refit_bind_pose(torch, rigged, split, base_pose, scale=scale, device=device, fast=s.fast,
                                     radii_trust=s.radii_trust, skip_buried=s.ignore_buried,
                                     should_stop=self._stopped, thin=self._thin,
-                                    free=halves if s.refit_split_only else None)
+                                    free=halves if s.refit_split_only else None, mirror=self._pairs(split))
         self.split_indices = chosen
         return split
 
@@ -1749,6 +2140,14 @@ class DirectFunctionWorker(QtCore.QThread):
         rigged, base, base_pose = self._rigged, self._base, self._base_pose
         skeleton = rigged.skeleton
         poses = training_pose_set(skeleton, s.poses, coverage=s.coverage, seed=s.seed, base_pose=base_pose)
+        mirror_index = None
+        if s.mirror_weight > 0:
+            import mirror_tie
+            plane = mirror_tie.mirror_plane(rigged, base_pose)
+            mirrored = mirror_tie.mirrored_pose_set(skeleton, poses, plane) if plane is not None else None
+            if mirrored is not None:
+                self._mirror_plane = plane
+                poses, mirror_index = mirrored
         validation_poses = random_multi_axis_poses(skeleton, VALIDATION_POSES, move_probability=1.0,
                                                    coverage=s.coverage, seed=s.seed + 455)
         scale = default_scale(rigged.vertices)
@@ -1770,22 +2169,34 @@ class DirectFunctionWorker(QtCore.QThread):
         # The samples do not depend on the primitives: a motion split reuses them.
         data = build_pose_data(torch, rigged, base, base_pose, poses, device=device, surface=n, near=n,
                                wide=n, scale=scale, seed=1, skip_buried=s.ignore_buried, log=None,
-                               should_stop=self._stopped, progress=sampling(0), fast=s.fast, thin=self._thin)
+                               should_stop=self._stopped, progress=sampling(0), fast=s.fast, thin=self._thin,
+                               keep_vertices=s.tip_weight > 0)
         validation = build_pose_data(torch, rigged, base, base_pose, validation_poses, device=device,
                                      surface=n, near=n, wide=n, scale=scale, seed=2,
                                      skip_buried=s.ignore_buried, log=None, should_stop=self._stopped,
                                      progress=sampling(len(poses)), fast=s.fast)
+        if mirror_index is not None:
+            data.mirror = torch.as_tensor(mirror_index, dtype=torch.long, device=data.features.device)
         train_from = share
+        if s.base_method != "bind":
+            # The layout changes, not the samples: the pose data is remapped.
+            train_from = share + self.TOTAL // 5
+            base = self._multi_pose_base(torch, base, device, share, train_from)
+            data, validation = remap_pose_data(data, rigged, base), remap_pose_data(validation, rigged, base)
         count = split_count(s.split, base.num_ellipsoids)
         if count:
-            train_from = self.TOTAL // 2
-            split = self._motion_split(torch, base, data, validation, scale, device, count, share, train_from)
+            first, train_from = train_from, max(self.TOTAL // 2, train_from + self.TOTAL // 5)
+            split = self._motion_split(torch, base, data, validation, scale, device, count, first, train_from)
             if split is not base:
-                split.motion_split_source = base
                 base = split
                 data, validation = remap_pose_data(data, rigged, base), remap_pose_data(validation, rigged, base)
+        if base is not self._base:
+            # A rerun starts again from the given base (no second split or multi-pose layout).
+            base.motion_split_source = self._base
         self.base = base
         fit = self._new_fit(torch, base, device)
+        self.mirror_pairs = self._pairs(base)
+        fit.set_mirror(self.mirror_pairs, s.mirror_weight)
         self.progress.emit(train_from, self.TOTAL, "Finding the nearby primitives of every sample…")
         fit.refresh_candidates(data)
         fit.refresh_candidates(validation)
