@@ -1,7 +1,7 @@
 \section{Joint Functions}
 \label{sec:pose}
 
-Rigidly moved primitives cannot follow skin that bends, stretches and folds: they leave gaps on one side of a joint and protrude on the other (\cref{fig:pose-errors}, left). Bone-aware fitting reduces this error but cannot remove it. \dpc therefore makes the change $\vect{y}_i$ of every primitive (\cref{eq:changes}) a function of the pose. Which function turns out to matter less than what it is fitted to (\cref{sec:eval-pose}).
+Rigidly moved primitives cannot follow skin that bends, stretches and folds: they leave gaps on one side of a joint and protrude on the other. Bone-aware fitting reduces this error but cannot remove it. \dpc therefore makes the change $\vect{y}_i$ of every primitive (\cref{eq:changes}) a function of the pose. Which function turns out to matter less than what it is fitted to (\cref{sec:eval-pose}).
 
 \paragraph{Joint context.} A primitive only depends on the joints near it: its primary bone, that bone's parent and children, and its attachments. Bending one elbow thus cannot change the other arm, and a model trained on a limited set of poses cannot pick up spurious correlations between distant joints, as \citet{osman2020star} observed for the pose correctives of SMPL \cite{loper2015smpl}.
 

@@ -13,8 +13,8 @@ We fitted all methods to four SMPL-X bodies \cite{pavlakos2019expressive} that d
 
 \begin{figure*}[t]
     \centering
-    \includegraphics[width=0.84\textwidth]{fig/anim_gallery}
-    \caption{The four SMPL-X bodies in preset poses, approximated with a budget of $N = 64$ primitives fitted in the bind pose (SuperFit: its own count in brackets). \dpc uses neural joint functions; the other methods move each primitive rigidly with its dominant bone. Primitives that span a joint break apart at the hips, knees and shoulders; spheres do not break but are coarse already in the bind pose. Numbers: mean absolute distance error in this pose (mm, height 1.80\,m), lowest per row in bold. In the third row, Marching-Primitives is more accurate than \dpc.}
+    \includegraphics[width=\textwidth]{fig/anim_gallery}
+    \caption{One SMPL-X body (slim woman), fitted by all methods in the bind pose with a budget of $N = 128$ primitives and then posed; the primitives each method actually uses are given in brackets. \dpc uses its neural joint functions, the other methods move their primitives rigidly or blended with the skeleton, whichever is better for them. Mirror twins of \dpc share a color. \dpc is the most accurate already in the bind pose (top row); in the posed rows its error stays at about the same level, while that of most other methods grows as primitives spanning a joint break apart. Numbers: mean absolute distance error in this pose (mm, height 1.80\,m), lowest per row in bold.}
     \label{fig:anim-gallery}
 \end{figure*}
 
