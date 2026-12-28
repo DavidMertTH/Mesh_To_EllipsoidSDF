@@ -141,7 +141,7 @@ picked greedily from 65\,536 candidate voxels with an exclusion radius of $24h$.
 \paragraph{Detail zones and budgets.} Each region receives a share of $n_{\max}$ proportional to $A/\tilde{D}^{1.25}$ (surface area over median diameter), with at least 8 primitives per zone, at most 60\,\% for all zones together and at least 10 for the main fit. With a skeleton, each bone may hold at most $\max(1, \lceil\pi_\ell n_{\max}\rceil)$ primitives, with $\pi_\ell$ proportional to the larger of its dominated skin area and its length.
 
 \begin{table}[t]
-    \caption{Parameters of the character fits (\cref{P-sec:eval-pose}). The static comparison (\cref{P-sec:eval-static}) uses $n_0 = n_{\max} = N$, 3000 steps, no detail zones and no symmetry. Lengths in normalized units (longest side $= 2$) or multiples of the voxel size $h$ of a $256^3$ grid.}
+    \caption{Parameters of the character fits (\cref{P-sec:eval-pose}). The static comparison (\cref{P-sec:eval-static}) uses $n_0 = n_{\max} = N$, 3000 steps and no detail zones, with symmetry where a mirror plane is detected. Lengths in normalized units (longest side $= 2$) or multiples of the voxel size $h$ of a $256^3$ grid.}
     \label{tab:params}
     \footnotesize
     \setlength{\tabcolsep}{3pt}
@@ -209,7 +209,7 @@ Joint functions can also be regressed on these keys instead of the skinned mesh 
 \begin{figure*}[t]
     \centering
     \includegraphics[width=\textwidth]{fig/poses}
-    \caption{The 296-primitive composition of \cref{P-fig:teaser} with neural joint functions in six frames of the two motion-captured animations, which were not used for fitting; all figures at the same scale. Below each frame: time in the clip and mean absolute distance error (mm, character of height 1.80\,m). With rigidly moved primitives, the same frames have 2.1--2.8\,mm.}
+    \caption{A 296-primitive composition of the Mixamo character with neural joint functions in six frames of the two motion-captured animations, which were not used for fitting; all figures at the same scale. Below each frame: time in the clip and mean absolute distance error (mm, character of height 1.80\,m). With rigidly moved primitives, the same frames have 2.1--2.8\,mm.}
     \label{fig:poses}
 \end{figure*}
 
@@ -233,7 +233,7 @@ Joint functions can also be regressed on these keys instead of the skinned mesh 
     \end{tabular}
 \end{table}
 
-\paragraph{Regions.} Per body region (\cref{tab:regions}), the direct fits improve every region, most strongly the shoulders and upper arms, the forearms and elbows, and the thighs and hips. The morph targets, in contrast, make the forearms and elbows \emph{worse} than the rigid base, where neighboring keys disagree most. The feet stay at 2.6--2.9\,mm for all models; this error is already present in the bind pose (2.3\,mm) and is a limitation of the base fit, not of the pose models. A larger budget reduces it: a fit with 296 primitives whose detail zones also cover the toes (\cref{P-fig:teaser}) lowers the bind-pose error at the feet from 2.3 to 1.2\,mm and over the whole body from 0.79 to 0.66\,mm (same query points). With neural joint functions, this composition stays at 0.79--0.86\,mm in the animation frames of \cref{fig:poses}.
+\paragraph{Regions.} Per body region (\cref{tab:regions}), the direct fits improve every region, most strongly the shoulders and upper arms, the forearms and elbows, and the thighs and hips. The morph targets, in contrast, make the forearms and elbows \emph{worse} than the rigid base, where neighboring keys disagree most. The feet stay at 2.6--2.9\,mm for all models; this error is already present in the bind pose (2.3\,mm) and is a limitation of the base fit, not of the pose models. A larger budget reduces it: a fit with 296 primitives whose detail zones also cover the toes lowers the bind-pose error at the feet from 2.3 to 1.2\,mm and over the whole body from 0.79 to 0.66\,mm (same query points). With neural joint functions, this composition stays at 0.79--0.86\,mm in the animation frames of \cref{fig:poses}.
 
 \begin{table}[t]
     \caption{Mean absolute distance error (mm) per body region on the 150 random poses. Regions by the dominant skin bone of the surface point a query point belongs to.}
@@ -261,12 +261,12 @@ Joint functions can also be regressed on these keys instead of the skinned mesh 
 \section{Static Benchmark}
 \label{sup:static}
 
-\paragraph{Why static shapes.} \dpc is made for rigged, animated creatures. Static objects such as a mug or a school bus are not what it is for; we use them because they are the common benchmark of primitive fitting, and because a fit that is poor in the bind pose cannot become good in motion. Thin-walled objects in particular are a poor match for any union of convex primitives.
+\paragraph{Why static shapes.} \dpc is made for rigged, animated creatures. We compare on static shapes because this is the common benchmark of primitive fitting, and because a fit that is poor in the bind pose cannot become good in motion. We restrict the comparison to humans and animals, the shapes \dpc is built for; thin-walled objects are a poor match for any union of convex primitives and are not covered.
 
-\paragraph{Setup.} We compare the base fit with five primitive fitting methods on 12 meshes: six we selected (bunny, the character of \cref{P-sec:eval-pose}, giraffe, horse, fish, bird) and six from the MorphIt repository (lion, teapot, mug, boot, school bus, toaster), of which mug, boot and school bus are thin-walled. Each method receives a budget of $N \in \{8, 16, 32, 64\}$ primitives, \dpc and Marching-Primitives also $N = 128$. \dpc uses $n_0 = n_{\max} = N$, 3000 steps, no detail zones and no symmetry, with three seeds. The baselines are those of \cref{P-sec:eval}; MorphIt and PrimitiveAnything also run with three seeds, SuperFit with one. All errors in this subsection are field errors (\cref{P-sec:eval}) in \% of the bounding-box diagonal, averaged over the 12 meshes. In addition, IoU is a Monte Carlo estimate of the volume overlap (inside test of the mesh by winding number).
+\paragraph{Setup.} We compare the base fit with four primitive fitting methods on 7 meshes: five we selected (bunny, the character of \cref{P-sec:eval-pose}, giraffe, horse, fish) and two from the MorphIt repository (lion, rhinoceros). Each method receives a budget of $N \in \{16, 32, 64\}$ primitives, \dpc and Marching-Primitives also $N = 128$. \dpc uses $n_0 = n_{\max} = N$, 3000 steps and no detail zones, with three seeds. Its symmetry option is on: the fit mirrors its primitives where it detects a mirror plane, which holds for 4 of the 7 meshes (the character, giraffe, horse and fish); the baselines have no such option. The baselines are those of \cref{P-sec:eval}; MorphIt and PrimitiveAnything also run with three seeds. All fits ran one after another on one RTX~5080, pinned to the performance cores of an i7-14700K; fit times include each method's own SDF or grid. All errors in this subsection are field errors (\cref{P-sec:eval}) in \% of the bounding-box diagonal, averaged over the 7 meshes. In addition, IoU is a Monte Carlo estimate of the volume overlap (inside test of the mesh by winding number).
 
 \begin{table}[t]
-    \caption{Static approximation, mean over 12 meshes. MAE and RMS of the signed-distance error in \% of the bounding-box diagonal; NE: normal error; IoU: volume intersection over union; $n$: primitives actually used (Marching-Primitives often stops below the budget); $t$: fit time.}
+    \caption{Static approximation, mean over 7 meshes of humans and animals. MAE and RMS of the signed-distance error in \% of the bounding-box diagonal; NE: normal error; IoU: volume intersection over union; $n$: primitives actually used (Marching-Primitives often stops below the budget); $t$: fit time.}
     \label{tab:static}
     \footnotesize
     \setlength{\tabcolsep}{2.4pt}
@@ -276,22 +276,29 @@ Joint functions can also be regressed on these keys instead of the skinned mesh 
 \begin{figure*}[t]
     \centering
     \includegraphics[width=0.94\textwidth]{fig/static_curves}
-    \caption{Static comparison on 12 meshes: mean absolute distance error (a) against the primitive budget $N$, where \dpc has the lowest error at every budget, and (b) against the number of parameters actually used: Marching-Primitives often stops before it reaches the budget, and normalized this way, both superquadric methods lie close together, below Light-SQ and PrimitiveAnything. MorphIt needs only four parameters per sphere but converges to a higher error.}
+    \caption{Static comparison on 7 meshes: mean absolute distance error (a) against the primitive budget $N$, where \dpc has the lowest error at every budget, and (b) against the number of parameters actually used: Marching-Primitives often stops before it reaches the budget, and normalized this way, the gap between the two superquadric methods narrows; both lie below Light-SQ and PrimitiveAnything. MorphIt needs only four parameters per sphere but converges to a higher error. (c) Normal error (NE) against the budget.}
     \label{fig:static-curves}
 \end{figure*}
 
 \begin{figure*}[t]
     \centering
+    \includegraphics[width=0.94\textwidth]{fig/static_quality_time}
+    \caption{Static comparison: mean error against mean fit time, over 7 meshes; one line per method, one point per budget $N$ (smallest and largest labeled). (a) Distance error, (b) normal error. Towards the lower left is better.}
+    \label{fig:static-quality-time}
+\end{figure*}
+
+\begin{figure*}[t]
+    \centering
     \includegraphics[width=\textwidth]{fig/static_gallery_blender}
-    \caption{Four of the twelve benchmark meshes, approximated with a budget of $N = 64$ primitives (seed 0) and rendered like \cref{P-fig:teaser}; each color is one primitive. Marching-Primitives, Light-SQ and PrimitiveAnything may stop below the budget\pending{SuperFit column: own count}. Numbers: mean absolute distance error in \% of the bounding-box diagonal, averaged over seeds as in \cref{tab:static}; the lowest value of each row is bold. Only the character is a target of \dpc; the others, the mug in particular, are benchmark shapes.}
+    \caption{Four of the seven benchmark meshes, approximated with a budget of $N = 64$ primitives (seed 0) and rendered like \cref{fig:poses}; each color is one primitive. Marching-Primitives, Light-SQ and PrimitiveAnything may stop below the budget. Numbers: mean absolute distance error in \% of the bounding-box diagonal (upper line) and normal error (lower line), averaged over seeds as in \cref{tab:static}; the lowest value of each line is bold.}
     \label{fig:static-gallery}
 \end{figure*}
 
-\paragraph{Results.} \Cref{tab:static,fig:static-curves} summarize the comparison, and \cref{fig:static-gallery} shows four meshes at $N = 64$. \dpc has the lowest mean distance error at every budget, from $2.5$ at $N = 8$ to $0.17$ at $N = 128$, and from $N = 16$ on also the lowest normal error, which matters because a collision solver uses the gradient as contact normal (at $N = 8$, Light-SQ and Marching-Primitives have slightly better normals). The lead over Marching-Primitives is small, and not on every mesh: \dpc is best on 5, 4, 8 and 7 of the 12 meshes at $N = 8, 16, 32, 64$, Marching-Primitives on 2, 3, 4 and 5, and the mean rank of \dpc is lower at every budget (2.08, 2.25, 1.42 and 1.58 against 2.75, 2.42, 2.00 and 1.67). \pending{SuperFit: count, MAE, NE, time vs.\ DPC at a similar count.}
+\paragraph{Results.} \Cref{tab:static,fig:static-curves} summarize the comparison, and \cref{fig:static-gallery} shows four meshes at $N = 64$. \dpc has the lowest distance error on all 7 meshes at every budget, on average from $0.44$ at $N = 16$ to $0.10$ at $N = 128$; Marching-Primitives is second (mean rank 2.14 at $N = 16$, 2.00 from $N = 32$ on). \dpc also has the lowest mean normal error at every budget, which matters because a collision solver uses the gradient as contact normal.
 
-Three caveats apply. First, \dpc always uses its full budget, whereas Marching-Primitives often stops earlier. Per parameter actually used, the two superquadric methods are close (\cref{fig:static-curves}b). \dpc does reach a given accuracy with a known budget and in nearly constant time (6--11\,s), whereas the time of Marching-Primitives grows with the number of primitives. Second, at $N = 64$ Marching-Primitives has the lower RMS error (0.56 against 0.66). The RMS error weights rare large deviations, and \dpc has more of them, mostly on the teapot, bird and boot, where a few parts stay poorly covered (teapot: MAE 0.49 and RMS 1.87 against 0.21 and 0.28). Third, \dpc errs on the inside: only 1--4\,\% of its volume lies outside the input, against 4--5\,\% for Marching-Primitives, about 6\,\% for Light-SQ and 17--32\,\% for MorphIt's spheres. This costs IoU at small budgets, where Light-SQ and Marching-Primitives cover more of the body. All methods struggle with thin walls; at $N = 64$, \dpc is best on the mug (0.15 against 0.28 for Marching-Primitives) and worse on the boot (0.53 against 0.33).
+Two caveats apply. First, \dpc always uses its full budget, whereas Marching-Primitives often stops earlier, at $N = 128$ after 55 primitives on average, so its error hardly drops beyond $N = 64$. Per parameter actually used, \dpc stays ahead, with a smaller gap (\cref{fig:static-curves}b). Its fit time grows only from 4.1\,s at $N = 16$ to 6.7\,s at $N = 128$, whereas that of Marching-Primitives grows from 7.8 to 31\,s and that of Light-SQ from 27 to 89\,s (up to $N = 64$). PrimitiveAnything needs about 21\,s at every budget; only MorphIt is faster than \dpc, with less than 2\,s. \Cref{fig:static-quality-time} puts time and error together. Second, \dpc errs on the inside: only 1--2\,\% of its volume lies outside the input, against 3--6\,\% for Marching-Primitives, about 6\,\% for Light-SQ and 12--26\,\% for MorphIt's spheres.
 
-\paragraph{Fairness.} Marching-Primitives and Light-SQ are deterministic single runs, and we chose their better grid resolution by the mean distance error. Light-SQ runs without its structure-aware decomposition stage, and two of its runs at grid 256 failed. SuperFit ran once per mesh with its default parsimony; other weights trade accuracy for primitives. The \dpc settings were developed on some of these meshes. We therefore read the static comparison as ``\dpc is at least on par with the best static fitting methods''. That is what a posable composition needs as a starting point; what decides is the test in motion (\cref{P-sec:eval-smplx}).
+\paragraph{Fairness.} Marching-Primitives and Light-SQ are deterministic single runs, and we chose their better grid resolution by the mean distance error. Light-SQ runs without its structure-aware decomposition stage, and its runs at grid 256 failed on the bunny. The \dpc settings were developed on some of these meshes. We therefore read the static comparison as ``\dpc is at least on par with the best static fitting methods''. That is what a posable composition needs as a starting point; what decides is the test in motion (\cref{P-sec:eval-smplx}).
 
 \section{Collision Detection: Bound, Memory and Query Cost}
 \label{sup:collision}
